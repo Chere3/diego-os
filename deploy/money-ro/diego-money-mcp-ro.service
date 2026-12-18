@@ -1,0 +1,30 @@
+# Diego Money, fase 2: instancia MCP de SOLO LECTURA (127.0.0.1:18882, usuario MySQL wm_mcp_ro). NO instalada ni
+# habilitada: los pasos (y la reversa) están en deploy/money-ro/README.md.
+# Oneshot como diego-money.service: `up -d` / `down` con podman-compose; el contenedor se reinicia solo
+# (restart: unless-stopped) mientras el unit esté activo. Los dos archivos de $XDG_RUNTIME_DIR (0600) los escribe
+# mcp-ro-prestart.sh y se borran al detenerse.
+[Unit]
+Description=Diego Money MCP de solo lectura (diego-money-mcp-ro, 127.0.0.1:18882; nunca Funnel)
+Documentation=file:///home/user/proyectos/diego-os/deploy/money-ro/README.md
+Requires=diego-money.service
+After=diego-money.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/home/user/proyectos/diego-os/deploy/money-ro
+UMask=0077
+ExecStartPre=/home/user/proyectos/diego-os/deploy/money-ro/mcp-ro-prestart.sh
+ExecStart=/usr/sbin/podman-compose --env-file %t/diego-money-mcp-ro.compose.env -f compose.mcp-ro.yml up -d
+# Atestación al arrancar: solo se ENCOLA diego-os-attest.service (--no-block) y este unit sigue. Correrla aquí la
+# dejaba bajo el TimeoutStartSec de este unit: un verificador lento tumbaba la instancia (ExecStop hace `down`). Usa
+# los argumentos del drop-in de diego-os-attest.service (README, paso 8) y corre después de que este unit quede activo
+# (After= allá). "-": si la atestación no está instalada, la instancia arranca igual.
+ExecStartPost=-/usr/bin/systemctl --user start --no-block diego-os-attest.service
+ExecStop=/usr/sbin/podman-compose --env-file %t/diego-money-mcp-ro.compose.env -f compose.mcp-ro.yml down
+ExecStopPost=/usr/bin/rm -f %t/diego-money-mcp-ro.env %t/diego-money-mcp-ro.compose.env
+TimeoutStartSec=300
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

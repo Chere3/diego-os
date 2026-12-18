@@ -1,0 +1,27 @@
+# Diego OS: verificación fuera de banda de solo lectura de Diego Money (`diego-os attest money`). Escribe
+# ~/.local/state/diego-os/attest/money.json (carpeta 0700, archivo 0600, atómico); nunca llama una herramienta MCP
+# ni escribe en la base (podman inspect, tar de las fuentes, SELECT/SHOW en READ ONLY y el id del bearer del gateway).
+# La disparan diego-os-attest.timer (cada 6 h y al arrancar) y diego-money-mcp-ro.service al arrancar (sin esperarla).
+# NO instalada ni habilitada: ver README.md.
+# Sale 0 aunque una capa falle (el archivo ES el resultado); 1 solo si no pudo escribirlo. El verificador tiene un tope
+# propio de 240 s (DEADLINE_SECONDS, menor que TimeoutStartSec): con un podman colgado igual escribe un documento
+# fallido, que reemplaza al anterior.
+#
+# Sin sandbox de systemd a propósito: podman rootless necesita crear/entrar a su user namespace (newuidmap/newgidmap,
+# que NoNewPrivileges= rompe) y PrivateTmp=/ProtectHome= en un unit de usuario implican otro user namespace.
+[Unit]
+Description=Diego OS: atestación de solo lectura de Diego Money
+Documentation=file:///home/user/proyectos/diego-os/deploy/money-ro/README.md
+After=diego-money.service diego-money-mcp-ro.service
+
+[Service]
+Type=oneshot
+UMask=0077
+Nice=10
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Fase 1 (hoy): vacío = la app principal (whisper-money-diego_app_1, 18881). Fase 2, en un drop-in (README, paso 8),
+# así, entre comillas y con "=" (systemd parte Environment= y $VAR en los espacios; separado, el valor se pierde):
+#   Environment="DIEGO_OS_ATTEST_MONEY_ARGS=--app-container=diego-money-mcp-ro"
+Environment=DIEGO_OS_ATTEST_MONEY_ARGS=
+ExecStart=/home/user/proyectos/diego-os/.venv/bin/diego-os attest money $DIEGO_OS_ATTEST_MONEY_ARGS
+TimeoutStartSec=300

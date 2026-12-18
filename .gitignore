@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+# Nunca datos ni secretos en el repo
+*.sqlite3
+*.db
+*.dump
+*.age
+.env*
+web/node_modules/
+web/dist/
+node_modules/

@@ -1,0 +1,36 @@
+[Unit]
+Description=Read-only HTTP MCP wrapper over msteams-mcp (127.0.0.1:18883/mcp)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/user/proyectos/diego-os
+ExecStart=/home/user/proyectos/diego-os/.venv/bin/python /home/user/proyectos/diego-os/deploy/teams-ro/server.py --host 127.0.0.1 --port 18883
+Restart=on-failure
+RestartSec=10
+RestartSteps=5
+RestartMaxDelaySec=10min
+RestartPreventExitStatus=78
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=XDG_RUNTIME_DIR=%t/teams-mcp-ro
+RuntimeDirectory=teams-mcp-ro
+RuntimeDirectoryMode=0700
+UMask=0077
+MemoryMax=512M
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=%h/.teams-mcp-server %t/teams-mcp-ro
+BindReadOnlyPaths=%h/proyectos/diego-os %h/.pyenv/versions/3.12.12 %h/proyectos/msteams-mcp %h/.local/share/fnm/node-versions/v20.19.6
+BindReadOnlyPaths=%h/.config/hermes/credentials/op-service-account-token -%h/.config/op
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=default.target

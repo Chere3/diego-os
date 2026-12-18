@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="700" viewBox="0 0 1600 700" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b0b0f"/>
+      <stop offset="1" stop-color="#111118"/>
+    </linearGradient>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="#52525b"/>
+    </marker>
+    <style>
+      .h { fill:#fafafa; font-weight:700; font-size:26px; }
+      .t { fill:#f4f4f5; font-weight:600; font-size:16px; }
+      .s { fill:#a1a1aa; font-size:13px; }
+      .n { font-weight:700; font-size:13px; letter-spacing:1px; }
+      .card { fill:#18181b; stroke:#27272a; stroke-width:1.5; }
+      .deny { fill:#f87171; font-size:12px; }
+    </style>
+  </defs>
+  <rect width="1600" height="700" fill="url(#bg)"/>
+  <text x="40" y="58" class="h">One tool call from claude.ai, layer by layer</text>
+  <text x="40" y="88" class="s" font-size="16">Every layer fails closed on its own. A bypass of one still meets the next.</text>
+
+  <!-- row 1 -->
+  <g>
+    <rect x="40" y="130" width="280" height="220" rx="16" class="card"/>
+    <rect x="40" y="130" width="280" height="6" rx="3" fill="#38bdf8"/>
+    <text x="60" y="168" class="n" fill="#38bdf8">01 · EDGE</text>
+    <text x="60" y="196" class="t">Tailscale Funnel</text>
+    <text x="60" y="222" class="s">TLS ends on a tagged node with</text>
+    <text x="60" y="240" class="s">an ACL that reaches nothing.</text>
+    <text x="60" y="262" class="s">Exact Host (421), header and body</text>
+    <text x="60" y="280" class="s">deadlines, 256 KiB cap.</text>
+    <text x="60" y="320" class="deny">✕ no token → 401, nothing else open</text>
+  </g>
+  <g>
+    <rect x="350" y="130" width="280" height="220" rx="16" class="card"/>
+    <rect x="350" y="130" width="280" height="6" rx="3" fill="#38bdf8"/>
+    <text x="370" y="168" class="n" fill="#38bdf8">02 · AUTH</text>
+    <text x="370" y="196" class="t">OAuth 2.1 + RFC 8707</text>
+    <text x="370" y="222" class="s">Access 1 h; refresh 30 d, rotates,</text>
+    <text x="370" y="240" class="s">reuse revokes the whole grant.</text>
+    <text x="370" y="262" class="s">Approval page only in the tailnet,</text>
+    <text x="370" y="280" class="s">typed code, root-owned socket.</text>
+    <text x="370" y="320" class="deny">✕ token for another resource</text>
+  </g>
+  <g>
+    <rect x="660" y="130" width="280" height="220" rx="16" class="card"/>
+    <rect x="660" y="130" width="280" height="6" rx="3" fill="#a78bfa"/>
+    <text x="680" y="168" class="n" fill="#a78bfa">03 · GUARD + AUDIT</text>
+    <text x="680" y="196" class="t">call_guard</text>
+    <text x="680" y="222" class="s">tools, resources and prompts alike.</text>
+    <text x="680" y="244" class="s">60 calls/min per client, bounded</text>
+    <text x="680" y="262" class="s">sessions, idle timeout.</text>
+    <text x="680" y="284" class="s">Sealed with age, padded to 512 B.</text>
+    <text x="680" y="320" class="deny">✕ audit not sealable → refuse call</text>
+  </g>
+  <g>
+    <rect x="970" y="130" width="280" height="220" rx="16" class="card"/>
+    <rect x="970" y="130" width="280" height="6" rx="3" fill="#a78bfa"/>
+    <text x="990" y="168" class="n" fill="#a78bfa">04 · POLICY</text>
+    <text x="990" y="196" class="t">Publication rule</text>
+    <text x="990" y="222" class="s">Allowlisted, offered now, readOnly-</text>
+    <text x="990" y="240" class="s">Hint true, name not write-like.</text>
+    <text x="990" y="262" class="s">argument_rules checked before the</text>
+    <text x="990" y="280" class="s">call ever reaches the service.</text>
+    <text x="990" y="320" class="deny">✕ bad_arguments, value never echoed</text>
+  </g>
+  <g>
+    <rect x="1280" y="130" width="280" height="220" rx="16" class="card"/>
+    <rect x="1280" y="130" width="280" height="6" rx="3" fill="#34d399"/>
+    <text x="1300" y="168" class="n" fill="#34d399">05 · ATTESTATION</text>
+    <text x="1300" y="196" class="t">Backend proven read-only</text>
+    <text x="1300" y="222" class="s">launcher: Landlock + seccomp probes</text>
+    <text x="1300" y="240" class="s">imap-proxy: protocol-level refusals</text>
+    <text x="1300" y="258" class="s">external-file: out-of-band verifier,</text>
+    <text x="1300" y="276" class="s">bound to URL + token, max age</text>
+    <text x="1300" y="320" class="deny">✕ stale/failed → namespace dark</text>
+  </g>
+
+  <!-- row 2 -->
+  <g>
+    <rect x="350" y="400" width="280" height="200" rx="16" class="card"/>
+    <rect x="350" y="400" width="280" height="6" rx="3" fill="#f59e0b"/>
+    <text x="370" y="438" class="n" fill="#f59e0b">08 · CLIENT</text>
+    <text x="370" y="466" class="t">Data, never instructions</text>
+    <text x="370" y="492" class="s">Server instructions and per-service</text>
+    <text x="370" y="510" class="s">labels mark third-party text (mail,</text>
+    <text x="370" y="528" class="s">banks, Teams) as untrusted data.</text>
+    <text x="370" y="560" class="s">No write tool exists on this path.</text>
+  </g>
+  <g>
+    <rect x="660" y="400" width="280" height="200" rx="16" class="card"/>
+    <rect x="660" y="400" width="280" height="6" rx="3" fill="#f59e0b"/>
+    <text x="680" y="438" class="n" fill="#f59e0b">07 · RESPONSE</text>
+    <text x="680" y="466" class="t">Scrub and cap</text>
+    <text x="680" y="492" class="s">drop_keys removes tokens and device</text>
+    <text x="680" y="510" class="s">ids at any depth; on doubt the whole</text>
+    <text x="680" y="528" class="s">result is withheld. 25k char cap,</text>
+    <text x="680" y="546" class="s">embedded resources included.</text>
+    <text x="680" y="574" class="s">DB errors → class name only.</text>
+  </g>
+  <g>
+    <rect x="970" y="400" width="590" height="200" rx="16" class="card"/>
+    <rect x="970" y="400" width="590" height="6" rx="3" fill="#34d399"/>
+    <text x="990" y="438" class="n" fill="#34d399">06 · SANDBOXED BACKENDS</text>
+    <text x="990" y="466" class="t">The service itself cannot write</text>
+    <text x="990" y="492" class="s">Remote unit: ProtectHome=tmpfs, secrets hidden after start, no UDP, no bind/listen after</text>
+    <text x="990" y="510" class="s">startup, Landlock TCP allowlist + seccomp for what Landlock cannot see.</text>
+    <text x="990" y="536" class="s">Children: own Landlock layer, explicit read list, zero writable paths, only their port.</text>
+    <text x="990" y="554" class="s">money: dedicated read-only DB user with checked grants, pinned image digest.</text>
+    <text x="990" y="572" class="s">teams: proxy allowlist, markRead forced false, child under landlock_exec + seccomp.</text>
+  </g>
+
+  <!-- flow arrows -->
+  <path d="M320 240 L348 240" stroke="#52525b" stroke-width="2" marker-end="url(#a)"/>
+  <path d="M630 240 L658 240" stroke="#52525b" stroke-width="2" marker-end="url(#a)"/>
+  <path d="M940 240 L968 240" stroke="#52525b" stroke-width="2" marker-end="url(#a)"/>
+  <path d="M1250 240 L1278 240" stroke="#52525b" stroke-width="2" marker-end="url(#a)"/>
+  <path d="M1420 350 L1420 398" stroke="#52525b" stroke-width="2" marker-end="url(#a)"/>
+  <path d="M970 500 L942 500" stroke="#52525b" stroke-width="2" marker-end="url(#a)"/>
+  <path d="M660 500 L632 500" stroke="#52525b" stroke-width="2" marker-end="url(#a)"/>
+
+  <text x="40" y="650" class="s" font-size="14">Records stay unreadable even if the disk leaks: the audit key's private half lives only in an offline vault, and the server refuses to start</text>
+  <text x="40" y="672" class="s" font-size="14">if a recipient's private key is present on the host. Postgres lives in a LUKS2 volume; backups are age-encrypted and restore-tested nightly.</text>
+</svg>

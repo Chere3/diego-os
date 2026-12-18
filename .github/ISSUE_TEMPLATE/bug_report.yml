@@ -1,0 +1,22 @@
+name: Bug report
+description: Something behaves differently from the docs or tests.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Security issue? Please don't open an issue; see SECURITY.md."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Command or MCP call, what you expected, what you got. Remove any personal data.
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: Commit or version
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: OS, Python, Postgres, podman/docker, kernel (for Landlock).

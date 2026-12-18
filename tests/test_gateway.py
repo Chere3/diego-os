@@ -1,0 +1,1505 @@
+"""Gateway (MCP de MCPs): regla de publicación, reenvío, fallas aisladas, timeouts, auditoría sellada y caché.
+
+Los remotos son tests/fake_mcp_server.py (JSON-RPC a mano por stdio) o un transporte HTTP falso. Nada de
+aquí toca los servicios reales de Diego.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+import time
+from datetime import date
+from pathlib import Path
+
+import anyio
+import pytest
+from mcp.server.mcpserver.exceptions import ToolError
+
+from diego_os import config as dos_config
+from diego_os.adapters import kasa_energy
+from diego_os.gateway import AUDIT_CLIENT, Gateway, core, load_gateway, local, policy, remote
+from diego_os.gateway import config as gconfig
+from diego_os.gateway.config import ConfigError, load
+from diego_os.gateway.store import AuditRelay
+from diego_os.mcp_client import McpError
+
+FAKE = Path(__file__).with_name("fake_mcp_server.py")
+ALL_FAKE = ["get_weather", "list_items", "delete_item", "quiet_mutation", "set_mode", "bare_status", "risky_read",
+            "hinted_view", "odd_hint", "typo_hint", "slow_read", "crash_read", "error_read"]
+DEPLOY = Path(__file__).resolve().parents[1] / "deploy" / "gateway.toml"
+LAUNCHER = Path(__file__).resolve().parents[1] / "deploy" / "launchers" / "readonly_stdio.py"
+LANDLOCK_EXEC = LAUNCHER.with_name("landlock_exec.py")
+# Ruta de producción (la que escribe deploy/gateway.toml), aunque las pruebas corran en otra copia del repo.
+DEPLOY_LAUNCHERS = Path("/home/user/proyectos/diego-os/deploy/launchers")
+DEPLOY_READONLY = DEPLOY_LAUNCHERS / "readonly_stdio.py"
+DEPLOY_LANDLOCK_EXEC = DEPLOY_LAUNCHERS / "landlock_exec.py"
+AUDIT = Path("state") / "gateway-audit.sealed"
+
+
+def toml_list(values) -> str:
+    return "[" + ", ".join(json.dumps(str(v)) for v in values) + "]"
+
+
+def stdio_stanza(namespace: str, tools=ALL_FAKE, *, mode="normal", attest=None, timeout=5, slow=None,
+                 pidfile=None, enabled=True, command=None) -> str:
+    args = [str(FAKE), "--mode", mode, "--name", namespace]
+    if slow is not None:
+        args += ["--slow", str(slow)]
+    if pidfile is not None:
+        args += ["--pidfile", str(pidfile)]
+    lines = ["[[servers]]", f'namespace = "{namespace}"', f"enabled = {'true' if enabled else 'false'}",
+             'transport = "stdio"', f"command = {json.dumps(command or sys.executable)}",
+             f"args = {toml_list(args)}", 'env = ["HOME", "PATH"]', f"timeout_seconds = {timeout}",
+             f"tools = {toml_list(tools)}"]
+    if attest:
+        lines.append(f"attest_read_only = {json.dumps(attest)}")
+    return "\n".join(lines) + "\n"
+
+
+def write_config(tmp_path: Path, *stanzas: str, discovery=3.0, extra: str = "") -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    path = tmp_path / "gateway.toml"
+    path.write_text(
+        "[gateway]\n"
+        f"discovery_timeout_seconds = {discovery}\n"
+        f"cache_path = {json.dumps(str(tmp_path / 'cache' / 'gateway-tools.json'))}\n"
+        f"audit_path = {json.dumps(str(tmp_path / AUDIT))}\n\n"
+        + "\n".join(stanzas) + "\n" + extra, encoding="utf-8")
+    return path
+
+
+def gateway(tmp_path: Path, *stanzas: str, discovery=3.0, extra: str = "", **kwargs) -> Gateway:
+    return Gateway(load(write_config(tmp_path, *stanzas, discovery=discovery, extra=extra)), **kwargs)
+
+
+def listed(gw: Gateway) -> set[str]:
+    return {t.name for t in anyio.run(gw.list_tools)}
+
+
+def call(gw: Gateway, name: str, arguments=None):
+    result = anyio.run(gw.call_tool, name, arguments or {})
+    text = result.content[0].text if result.content else ""
+    try:
+        return result.is_error, json.loads(text)
+    except ValueError:
+        return result.is_error, text
+
+
+def status(gw: Gateway, namespace: str) -> dict:
+    data = anyio.run(gw.gateway_status)
+    return next(r for r in data["remotes"] if r["namespace"] == namespace)
+
+
+@pytest.fixture()
+def closing():
+    made: list[Gateway] = []
+    yield made.append
+    for gw in made:
+        gw.close()
+
+
+# --- regla de publicación ---------------------------------------------------------------------
+
+ALEXA_WRITES = ["alexa_core_speak_exact", "alexa_core_ensure_weekday_alarm", "alexa_announce", "set_light_power",
+                "set_light_brightness", "set_light_color", "set_device_volume", "adjust_device_volume",
+                "set_dnd_status"]
+
+
+# Escrituras reales de Diego Money (Str::snake de las clases que extienden WriteTool).
+MONEY_WRITES = ["apply_automation_rule", "categorize_transaction", "create_account", "create_automation_rule",
+                "create_balance", "create_budget", "create_category", "create_label", "create_transaction",
+                "delete_automation_rule", "delete_budget", "delete_category", "delete_label", "delete_transaction",
+                "label_transaction", "merge_transaction_splits", "split_transaction", "update_account",
+                "update_automation_rule", "update_budget", "update_category", "update_label", "update_transaction"]
+
+
+@pytest.mark.parametrize("name", ["set_mode", "delete_item", "send_email", "sendEmail", "turnOn", "alexa.speak",
+                                  "money.transfer_funds", "label_message", "plug_off", "create_transaction",
+                                  "turnon", "poweroff", "sendmessage", "deleteitem", "SETMODE", "set2_mode",
+                                  "alexa_turnon", "itemdelete", "lights.switchoff", "overwrite_file", "unsplit",
+                                  *ALEXA_WRITES, *MONEY_WRITES])
+def test_write_names_are_detected(name):
+    assert policy.looks_like_write(name)
+
+
+@pytest.mark.parametrize("name", ["get_weather", "list_items", "search_messages", "read_message",
+                                  "oralb_daily_summary", "kasa.realtime", "kasa.day", "smartlife.device_states",
+                                  "gateway_status", "get_day_full", "list_smarthome_devices", "get_dnd_status",
+                                  "alexa_core_list_echoes", "money.get_net_worth", "money.list_labels",
+                                  "money.list_categories", "money.spending_by_category", "money.search_transactions",
+                                  "proton.list_folders", "alexa.get_all_sensor_data", "get_settings",
+                                  "list_speakers", "list_payments"])
+def test_read_names_are_not_flagged(name):
+    assert not policy.looks_like_write(name)
+
+
+def test_read_only_verdict_cannot_be_overridden_by_attestation():
+    v = policy.read_only_verdict
+    assert v({"annotations": {"readOnlyHint": True}}, False) is None
+    assert v({"annotations": {"readOnlyHint": True, "destructiveHint": True}}, True) == policy.NOT_READ_ONLY
+    assert v({"annotations": {"readOnlyHint": False}}, True) == policy.NOT_READ_ONLY
+    assert v({"annotations": {"openWorldHint": True}}, True) == policy.NOT_READ_ONLY
+    assert v({}, False) == policy.NO_ANNOTATIONS and v({}, True) is None
+    assert v({"annotations": None}, True) is None and v({"annotations": {"title": "x"}}, True) is None
+    assert v({"annotations": ["readOnlyHint"]}, True) == policy.NOT_READ_ONLY
+
+
+@pytest.mark.parametrize("annotations, client_ok", [
+    ({"readOnlyHint": True, "destructiveHint": "true"}, False), ({"readOnlyHint": "true"}, False),
+    ({"readOnlyHint": True, "destructiveHint": None}, False), ({"readonlyhint": False}, False),
+    ({"read_only": True}, False), ({"title": "x", "hint": 1}, False),
+    ({"readOnlyHint": True, "idempotentHint": 1}, True),  # el cliente la aceptaría; la política no
+])
+def test_malformed_annotations_fail_closed(annotations, client_ok):
+    tool = {"name": "t", "inputSchema": {"type": "object"}, "annotations": annotations}
+    for attested in (False, True):  # ni con atestación
+        assert policy.read_only_verdict(tool, attested) == policy.BAD_ANNOTATIONS
+    assert remote.client_read_only(tool, True) is client_ok
+
+
+def test_client_lock_is_independent_of_policy():
+    ok = {"annotations": {"readOnlyHint": True, "destructiveHint": False}}
+    assert remote.client_read_only(ok, False) and remote.client_read_only({}, True)
+    assert not remote.client_read_only({}, False) and not remote.client_read_only({"annotations": "x"}, True)
+    assert not remote.client_read_only({"annotations": {"readOnlyHint": True, "destructiveHint": True}}, True)
+    assert not remote.client_read_only({"annotations": {"readOnlyHint": False}}, True)
+
+
+def test_write_tools_never_appear_even_if_allowlisted(tmp_path, closing):
+    gw = gateway(tmp_path, stdio_stanza("fake"))
+    closing(gw)
+    names = listed(gw)
+    assert {"fake.get_weather", "fake.list_items", "fake.slow_read", "fake.crash_read", "fake.error_read"} <= names
+    for hidden in ("delete_item", "quiet_mutation", "set_mode", "bare_status", "risky_read", "hinted_view",
+                   "odd_hint", "typo_hint", "hidden_read"):
+        assert f"fake.{hidden}" not in names
+    excluded = status(gw, "fake")["excluded"]
+    assert excluded == {"delete_item": "write_name", "quiet_mutation": "not_read_only", "set_mode": "write_name",
+                        "bare_status": "no_annotations", "risky_read": "not_read_only",
+                        "hinted_view": "not_read_only", "odd_hint": "bad_annotations",
+                        "typo_hint": "bad_annotations", "hidden_read": "not_allowlisted"}
+    for write in ("fake.delete_item", "fake.quiet_mutation", "fake.set_mode", "fake.hidden_read"):
+        with pytest.raises(ToolError):  # ni siquiera llamándola por nombre
+            anyio.run(gw.call_tool, write, {})
+    with pytest.raises(ToolError):
+        anyio.run(gw.call_tool, "fake.hidden_read", {})
+
+
+def test_no_annotation_tools_only_with_attestation(tmp_path, closing):
+    plain = gateway(tmp_path / "a", stdio_stanza("fake", ["bare_status", "get_weather"]))
+    attested = gateway(tmp_path / "b", stdio_stanza("fake", ["bare_status", "quiet_mutation", "set_mode", "odd_hint",
+                                                             "typo_hint", "risky_read"], attest="revisado: solo lee"))
+    closing(plain), closing(attested)
+    assert listed(plain) >= {"fake.get_weather"} and "fake.bare_status" not in listed(plain)
+    names = listed(attested)
+    assert "fake.bare_status" in names
+    for hidden in ("quiet_mutation", "set_mode", "odd_hint", "typo_hint", "risky_read"):  # no se anulan
+        assert f"fake.{hidden}" not in names
+    error, data = call(attested, "fake.bare_status")
+    assert not error and data["tool"] == "bare_status"
+
+
+def test_republished_with_original_schema_and_read_only_annotation(tmp_path, closing):
+    gw = gateway(tmp_path, stdio_stanza("fake", ["get_weather"]))
+    closing(gw)
+    tool = next(t for t in anyio.run(gw.list_tools) if t.name == "fake.get_weather")
+    assert tool.input_schema["required"] == ["city"] and tool.description == "Clima falso por ciudad."
+    assert tool.annotations.read_only_hint is True and tool.annotations.destructive_hint is False
+
+
+# --- llamadas ---------------------------------------------------------------------------------
+
+def test_calls_are_forwarded_and_results_returned(tmp_path, closing):
+    gw = gateway(tmp_path, stdio_stanza("fake"))
+    closing(gw)
+    error, data = call(gw, "fake.get_weather", {"city": "Guadalajara"})
+    assert not error and data == {"server": "fake", "tool": "get_weather", "arguments": {"city": "Guadalajara"},
+                                  "secret": "SENTINEL-RESULT"}
+    error, data = call(gw, "fake.error_read")             # el error del remoto llega tal cual, marcado
+    assert error and data["tool"] == "error_read"
+
+
+def test_dead_remote_only_breaks_its_own_tools(tmp_path, closing):
+    good = stdio_stanza("good", ["get_weather"])
+    dead = stdio_stanza("dead", ["get_weather"], mode="die")
+    missing = stdio_stanza("missing", ["get_weather"], command=str(tmp_path / "no-such-binary"))
+    gw = gateway(tmp_path, good, dead, missing)
+    closing(gw)
+    names = listed(gw)
+    assert "good.get_weather" in names and not any(n.startswith(("dead.", "missing.")) for n in names)
+    assert status(gw, "dead")["reachable"] is False and status(gw, "dead")["last_error"] == "connection"
+    assert status(gw, "missing")["reachable"] is False
+    error, data = call(gw, "good.get_weather", {"city": "x"})
+    assert not error and data["server"] == "good"
+
+
+def test_down_remote_is_listed_from_cache_and_calls_say_source_unavailable(tmp_path, closing):
+    first = gateway(tmp_path, stdio_stanza("flaky", ["get_weather", "list_items"]), stdio_stanza("good", ["list_items"]))
+    closing(first)
+    assert {"flaky.get_weather", "flaky.list_items"} <= listed(first)
+    cache = tmp_path / "cache" / "gateway-tools.json"
+    assert stat.S_IMODE(cache.stat().st_mode) == 0o600 and stat.S_IMODE(cache.parent.stat().st_mode) == 0o700
+    stored = json.loads(cache.read_text())["namespaces"]["flaky"]["tools"]
+    assert all(set(t) <= {"name", "title", "description", "inputSchema"} for t in stored)
+
+    (tmp_path / "gateway.toml").unlink()
+    later = gateway(tmp_path, stdio_stanza("flaky", ["get_weather", "list_items"], mode="die"),
+                    stdio_stanza("good", ["list_items"]))
+    closing(later)
+    names = listed(later)
+    assert {"flaky.get_weather", "flaky.list_items", "good.list_items"} <= names
+    assert status(later, "flaky")["listing"] == "cache"
+    error, data = call(later, "flaky.get_weather", {"city": "x"})
+    assert error and data == {"error": "source_unavailable", "namespace": "flaky", "reason": "unreachable"}
+    error, data = call(later, "good.list_items")
+    assert not error and data["server"] == "good"
+
+
+def test_hanging_remote_does_not_block_listing_or_other_tools(tmp_path, closing):
+    seed = gateway(tmp_path, stdio_stanza("slow", ["get_weather"]))
+    closing(seed)
+    listed(seed)                                           # deja el caché de "slow"
+    (tmp_path / "gateway.toml").unlink()
+    gw = gateway(tmp_path, stdio_stanza("slow", ["get_weather"], mode="hang", timeout=1),
+                 stdio_stanza("good", ["get_weather"]), discovery=1.5)
+    closing(gw)
+    start = time.monotonic()
+    names = listed(gw)
+    assert time.monotonic() - start < 4
+    assert {"good.get_weather", "slow.get_weather"} <= names  # "slow" desde el caché
+    start = time.monotonic()
+    error, data = call(gw, "slow.get_weather", {"city": "x"})
+    assert error and data["error"] == "source_unavailable" and data["namespace"] == "slow"
+    assert time.monotonic() - start < 4
+    error, data = call(gw, "good.get_weather", {"city": "y"})
+    assert not error and data["arguments"] == {"city": "y"}
+
+
+def test_listing_is_bounded_by_the_discovery_cap_not_by_remote_timeouts(tmp_path, closing):
+    # Config real: remotos con 15-40 s de timeout y tope de descubrimiento de 12 s (Hermes espera 30 s). Aquí el
+    # remoto colgado tiene 20 s propios y el tope es 1 s: el listado lo acota el tope.
+    gw = gateway(tmp_path, stdio_stanza("stuck", ["get_weather"], mode="hang", timeout=20),
+                 stdio_stanza("good", ["get_weather"]), discovery=1)
+    closing(gw)
+    start = time.monotonic()
+    names = listed(gw)
+    assert time.monotonic() - start < 2.5
+    assert "good.get_weather" in names and not any(n.startswith("stuck.") for n in names)
+    assert status(gw, "stuck")["listing"] == "none"          # sigue descubriendo en su hilo; no se espera
+    start = time.monotonic()
+    error, data = call(gw, "good.get_weather", {"city": "y"})
+    assert not error and data["server"] == "good" and time.monotonic() - start < 2
+
+
+def test_slow_call_times_out_and_the_remote_recovers(tmp_path, closing):
+    gw = gateway(tmp_path, stdio_stanza("fake", ["slow_read", "get_weather"], timeout=1, slow=4))
+    closing(gw)
+    start = time.monotonic()
+    error, data = call(gw, "fake.slow_read")
+    assert error and data == {"error": "source_unavailable", "namespace": "fake", "reason": "timeout"}
+    assert time.monotonic() - start < 3
+    deadline = time.monotonic() + 5
+    while True:  # el hilo abandonado suelta el candado al vencer su propio timeout
+        error, data = call(gw, "fake.get_weather", {"city": "z"})
+        if not error or time.monotonic() > deadline:
+            break
+    assert not error and data["arguments"] == {"city": "z"}
+
+
+def test_crashed_child_is_restarted_once(tmp_path, closing):
+    pids = tmp_path / "pids"
+    gw = gateway(tmp_path, stdio_stanza("fake", ["crash_read", "get_weather"], pidfile=pids))
+    closing(gw)
+    error, data = call(gw, "fake.crash_read")             # muere, se reinicia una vez, vuelve a morir
+    assert error and data["error"] == "source_unavailable"
+    assert len(pids.read_text().split()) == 2
+    error, data = call(gw, "fake.get_weather", {"city": "ok"})
+    assert not error and data["tool"] == "get_weather"
+    assert len(pids.read_text().split()) == 3
+
+
+def test_children_are_cleaned_up_on_close(tmp_path):
+    pids = tmp_path / "pids"
+    gw = gateway(tmp_path, stdio_stanza("fake", ["get_weather"], pidfile=pids))
+    call(gw, "fake.get_weather", {"city": "x"})
+    pid = int(pids.read_text().split()[0])
+    gw.close()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("child still alive")
+
+
+# --- auditoría --------------------------------------------------------------------------------
+
+def test_audit_log_never_contains_arguments_or_results(tmp_path, closing, audit_keys):
+    gw = gateway(tmp_path, stdio_stanza("fake", ["get_weather", "error_read"]))
+    closing(gw)
+    call(gw, "fake.get_weather", {"city": "SENTINEL-ARG"})
+    call(gw, "fake.error_read", {"note": "SENTINEL-ARG"})
+    with pytest.raises(ToolError):
+        anyio.run(gw.call_tool, "fake.delete_item", {"id": "SENTINEL-ARG"})
+    with pytest.raises(ToolError):                         # nombre inventado por el agente: no se guarda
+        anyio.run(gw.call_tool, "fake.pay_rent_SENTINEL_5000", {})
+    log = tmp_path / AUDIT
+    assert stat.S_IMODE(log.stat().st_mode) == 0o600 and stat.S_IMODE(log.parent.stat().st_mode) == 0o700
+    raw = log.read_bytes()                                 # sellada: ni nombres de herramientas en claro
+    for needle in (b"SENTINEL", b"Guadalajara", b"get_weather", b"outcome", b"fake"):
+        assert needle not in raw
+    assert all(line.startswith(b"dos-sealed-v1 ") for line in raw.splitlines())
+    lines = audit_keys.records(log)
+    assert "SENTINEL" not in json.dumps(lines) and "Guadalajara" not in json.dumps(lines)
+    assert all(set(line) == {"ts", "tool", "outcome", "duration_ms", "via"} for line in lines)
+    assert {line["via"] for line in lines} == {"stdio"}
+    assert [(line["tool"], line["outcome"]) for line in lines] == [
+        ("fake.get_weather", "ok"), ("fake.error_read", "remote_error"), ("fake:unknown", "unknown_tool"),
+        ("fake:unknown", "unknown_tool")]
+
+
+def test_audit_via_and_client_labels(tmp_path, closing, audit_keys):
+    gw = Gateway(load(write_config(tmp_path, stdio_stanza("fake", ["get_weather"]))), via="remote")
+    closing(gw)
+    call(gw, "fake.get_weather", {"city": "x"})                                   # sin cliente conocido
+    anyio.run(lambda: gw.call_tool("fake.get_weather", {"city": "x"}, client="abcdef0123456789-rest"))
+
+    async def with_context():
+        token = AUDIT_CLIENT.set("ctx-client\u0007<script>")
+        try:
+            await gw.call_tool("fake.get_weather", {"city": "x"})
+        finally:
+            AUDIT_CLIENT.reset(token)
+
+    anyio.run(with_context)
+    gw.audit.record("get_timeline", "ok", 5)                                       # nativa (mcp_server)
+    gw.audit.record("get_timeline", "ok", 5, via="bogus", client="")
+    records = audit_keys.records(tmp_path / AUDIT)
+    assert [(r["via"], r.get("client")) for r in records] == [
+        ("remote", None), ("remote", "abcdef012345"), ("remote", "ctx-clientsc"), ("remote", None),
+        ("invalid", None)]
+    with pytest.raises(ValueError, match="via"):
+        Gateway(load(write_config(tmp_path, stdio_stanza("fake", ["get_weather"]))), via="http")
+
+
+def test_audit_without_recipients_drops_records_and_says_so(tmp_path, closing, monkeypatch):
+    monkeypatch.setattr(dos_config, "AUDIT_RECIPIENTS", tmp_path / "missing-recipients.txt")
+    gw = gateway(tmp_path, stdio_stanza("fake", ["get_weather"]))
+    closing(gw)
+    error, data = call(gw, "fake.get_weather", {"city": "Zapopan"})
+    assert not error and data["arguments"] == {"city": "Zapopan"}                  # la herramienta no se rompe
+    assert not (tmp_path / AUDIT).exists() and not list(tmp_path.rglob("*.jsonl"))  # nunca texto plano
+    error, data = call(gw, "gateway_status")
+    assert data["audit"] == {"sealed": False, "reason": "recipients_missing", "dropped": 1}
+    assert gw.audit.record("x", "ok", 1) is False
+
+
+def test_audit_refuses_recipients_with_a_private_key(tmp_path, closing, monkeypatch, audit_keys):
+    leaked = tmp_path / "recipients.txt"
+    leaked.write_text(f"{audit_keys.recipient}\n{audit_keys.require().read_text()}")
+    leaked.chmod(0o600)
+    monkeypatch.setattr(dos_config, "AUDIT_RECIPIENTS", leaked)
+    gw = gateway(tmp_path, stdio_stanza("fake", ["get_weather"]))
+    closing(gw)
+    call(gw, "fake.get_weather", {"city": "x"})
+    assert gw.audit.status()["reason"] == "private_key_in_recipients"
+    assert not (tmp_path / AUDIT).exists()
+
+
+def test_gateway_status_says_the_audit_is_sealed(tmp_path, closing):
+    gw = gateway(tmp_path, stdio_stanza("fake", ["get_weather"]))
+    closing(gw)
+    assert anyio.run(gw.gateway_status)["audit"] == {"sealed": True}
+
+
+def test_audit_name_only_keeps_names_from_the_config(tmp_path, closing):
+    gw = gateway(tmp_path, stdio_stanza("fake", ["get_weather", "delete_item"]), extra=kasa_extra(tmp_path / "x.db"))
+    closing(gw)
+    assert gw.audit_name("fake.get_weather") == "fake.get_weather"
+    assert gw.audit_name("fake.delete_item") == "fake.delete_item"   # está en la config (y nunca se publica)
+    assert gw.audit_name("fake.anything goes here") == "fake:unknown"
+    assert gw.audit_name("kasa.realtime") == "kasa.realtime" and gw.audit_name("nope.x") == "unknown"
+
+
+def test_existing_directories_keep_their_permissions(tmp_path, closing):
+    shared = tmp_path / "shared"
+    shared.mkdir(mode=0o755)
+    shared.chmod(0o755)
+    config = write_config(tmp_path, stdio_stanza("fake", ["get_weather"])).read_text()
+    config = config.replace(str(tmp_path / AUDIT), str(shared / "audit.sealed"))
+    config = config.replace(str(tmp_path / "cache" / "gateway-tools.json"), str(shared / "tools.json"))
+    (tmp_path / "gateway.toml").write_text(config)
+    gw = Gateway(load(tmp_path / "gateway.toml"))
+    closing(gw)
+    call(gw, "fake.get_weather", {"city": "x"})
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o755                      # no la creó el gateway: no la toca
+    for name in ("audit.sealed", "tools.json"):
+        assert stat.S_IMODE((shared / name).stat().st_mode) == 0o600
+
+
+# --- HTTP con bearer --------------------------------------------------------------------------
+
+class FakeHttp:
+    TOOLS = ({"name": "search_transactions", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}},
+             {"name": "list_accounts", "inputSchema": {"type": "object"},
+              "annotations": {"readOnlyHint": True, "destructiveHint": False}},
+             {"name": "create_transaction", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": False}},
+             {"name": "update_budget", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}})
+
+    def __init__(self):
+        self.sent = []
+        self.down = False
+
+    def __call__(self, body, headers):
+        if self.down:
+            raise McpError("connection failed: ConnectionRefusedError", kind="connection")
+        self.sent.append((body, headers))
+        m = body["method"]
+        if m == "notifications/initialized":
+            return {}, ""
+        result = {"initialize": {"protocolVersion": "2025-11-25"}, "tools/list": {"tools": list(self.TOOLS)}}.get(m)
+        if m == "tools/call":
+            result = {"content": [{"type": "text", "text": json.dumps({"accounts": [], "secret": "SENTINEL-RESULT"})}]}
+        return {"mcp-session-id": "s1"}, "data: " + json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+
+HTTP_STANZA = """[[servers]]
+namespace = "money"
+enabled = true
+transport = "http"
+url = "http://127.0.0.1:18881/mcp"
+bearer_op_ref = "op://Vault/item/password"
+min_interval_seconds = 0
+tools = ["search_transactions", "list_accounts", "create_transaction", "update_budget"]
+"""
+
+
+def test_http_remote_reads_bearer_once_and_never_exposes_it(tmp_path, closing, audit_keys):
+    fake, reads = FakeHttp(), []
+
+    def secret_reader(ref):
+        reads.append(ref)
+        return "tok-SECRET-123"
+
+    gw = gateway(tmp_path, HTTP_STANZA, secret_reader=secret_reader, transport_factory=lambda cfg: fake)
+    closing(gw)
+    assert listed(gw) >= {"money.search_transactions", "money.list_accounts"}
+    assert not listed(gw) & {"money.create_transaction", "money.update_budget"}
+    for _ in range(2):
+        error, data = call(gw, "money.list_accounts", {"space": "SENTINEL-ARG"})
+        assert not error and data["accounts"] == []
+    assert reads == ["op://Vault/item/password"]
+    assert fake.sent[-1][1]["Authorization"] == "Bearer tok-SECRET-123"
+    assert not any(b.get("params", {}).get("name") in ("create_transaction", "update_budget") for b, _ in fake.sent)
+    report = json.dumps(anyio.run(gw.gateway_status))
+    assert "tok-SECRET" not in report and "SENTINEL" not in report
+    assert b"tok-SECRET" not in (tmp_path / AUDIT).read_bytes()
+    assert "tok-SECRET" not in json.dumps(audit_keys.records(tmp_path / AUDIT))
+    fake.down = True                                     # se cae a media sesión: solo sus herramientas fallan
+    error, data = call(gw, "money.list_accounts")
+    assert error and data["error"] == "source_unavailable"
+
+
+def test_http_remote_refusing_connections_is_unavailable(tmp_path, closing):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    stanza = HTTP_STANZA.replace("18881", str(port)).replace('bearer_op_ref = "op://Vault/item/password"\n', "")
+    gw = gateway(tmp_path, stanza)
+    closing(gw)
+    assert not any(n.startswith("money.") for n in listed(gw))
+    st = status(gw, "money")
+    assert st["reachable"] is False and st["last_error"] == "connection" and st["verified_tools"] == []
+
+
+class BlockingHttp(FakeHttp):
+    """tools/call se queda colgado (sin timeout de transporte que lo salve) hasta close()."""
+
+    def __init__(self):
+        super().__init__()
+        self.released = threading.Event()
+
+    def __call__(self, body, headers):
+        if body["method"] == "tools/call":
+            self.released.wait(30)
+        return super().__call__(body, headers)
+
+    def close(self):
+        self.released.set()
+
+
+def test_call_deadline_does_not_depend_on_the_transport_timeout(tmp_path, closing):
+    fake = BlockingHttp()
+    stanza = HTTP_STANZA.replace('bearer_op_ref = "op://Vault/item/password"\n', "timeout_seconds = 1\n")
+    gw = gateway(tmp_path, stanza, transport_factory=lambda cfg: fake)
+    closing(gw)
+    assert "money.list_accounts" in listed(gw)
+    start = time.monotonic()
+    error, data = call(gw, "money.list_accounts")
+    assert error and data == {"error": "source_unavailable", "namespace": "money", "reason": "timeout"}
+    assert time.monotonic() - start < 2.5
+
+
+# --- configuración ----------------------------------------------------------------------------
+
+@pytest.mark.parametrize("stanza, needle", [
+    (HTTP_STANZA.replace("bearer_op_ref = \"op://Vault/item/password\"", 'bearer = "tok"'), "unknown keys"),
+    (HTTP_STANZA.replace("op://Vault/item/password", "tok-literal"), "op://"),
+    (HTTP_STANZA.replace("127.0.0.1:18881", "8.8.8.8"), "plain http"),
+    (HTTP_STANZA.replace('namespace = "money"', 'namespace = "kasa"'), "reserved"),
+    (HTTP_STANZA.replace('namespace = "money"', 'namespace = "Mo.ney"'), "namespace"),
+    (HTTP_STANZA + 'command = "/bin/true"\n', "only for stdio"),
+    (stdio_stanza("x", ["get_weather"]).replace('env = ["HOME", "PATH"]', 'env = ["OP_SERVICE_ACCOUNT_TOKEN"]'),
+     "env may only"),
+    (stdio_stanza("x", ["get_weather"]).replace(json.dumps(sys.executable), '"python3"'), "absolute"),
+    (HTTP_STANZA + "\n" + HTTP_STANZA, "duplicated"),
+])
+def test_bad_config_is_refused(tmp_path, stanza, needle):
+    with pytest.raises(ConfigError, match=needle):
+        load(write_config(tmp_path, stanza))
+
+
+def test_config_path_resolution(tmp_path):
+    assert gconfig.resolve_path({"DIEGO_OS_GATEWAY_CONFIG": ""}) is None
+    assert gconfig.resolve_path({"DIEGO_OS_GATEWAY_CONFIG": str(tmp_path / "missing.toml")}) is None
+    assert gconfig.resolve_path({}) == gconfig.DEFAULT_PATH == DEPLOY
+
+
+def test_load_gateway_keeps_its_old_behaviour(tmp_path):
+    path = write_config(tmp_path, stdio_stanza("fake", ["get_weather"]))
+    assert load_gateway(environ={"DIEGO_OS_GATEWAY_CONFIG": ""}) is None
+    assert load_gateway(environ={"DIEGO_OS_GATEWAY_CONFIG": str(tmp_path / "missing.toml")}) is None
+    gw = load_gateway(environ={"DIEGO_OS_GATEWAY_CONFIG": str(path)})
+    try:
+        assert gw is not None and gw.via == "stdio" and gw.audit.via == "stdio"
+        assert gw.cfg.audit_path == tmp_path / AUDIT and set(gw.remotes) == {"fake"}
+    finally:
+        gw.close()
+    with pytest.raises(ConfigError):
+        load_gateway(tmp_path / "missing.toml")              # ruta explícita: no se apaga en silencio
+
+
+def test_load_gateway_for_the_remote_server(tmp_path, closing, audit_keys):
+    script = tmp_path / "devices.py"
+    script.write_text(SMARTLIFE_SCRIPT, encoding="utf-8")
+    path = write_config(tmp_path, stdio_stanza("fake", ["get_weather"]), stdio_stanza("other", ["get_weather"]),
+                        extra=kasa_extra(kasa_db(tmp_path)) + smartlife_extra(script))
+    audit = tmp_path / "remote-state" / "remote-audit.sealed"
+    gw = load_gateway(path, audit_path=audit, cache_path=tmp_path / "remote-cache" / "tools.json", via="remote",
+                      namespaces={"fake", "kasa", "nonexistent"})
+    assert gw is not None
+    closing(gw)
+    assert set(gw.remotes) == {"fake"} and gw.cfg.smartlife is None
+    names = listed(gw)
+    assert {"fake.get_weather", "kasa.realtime", "kasa.day", "gateway_status", "get_day_full"} <= names
+    assert not any(n.startswith(("other.", "smartlife.")) for n in names)
+    assert not gw.owns("other.get_weather") and not gw.owns("smartlife.device_states")
+    with pytest.raises(ToolError):
+        anyio.run(gw.call_tool, "other.get_weather", {"city": "x"})
+    error, data = call(gw, "get_day_full", {"day": DAY})
+    assert not error and set(data["live"]) == {"kasa.day"}                   # solo lo conservado
+    assert [(r["tool"], r["via"]) for r in audit_keys.records(audit)] == [
+        ("unknown", "remote"), ("get_day_full", "remote")]
+    assert (tmp_path / "remote-cache" / "tools.json").exists() and not (tmp_path / AUDIT).exists()
+    assert gw._smartlife_lock() == audit.with_name(core.SMARTLIFE_LOCK)       # el candado sigue a la bitácora
+    everything = load_gateway(path, via="remote")
+    assert everything is not None
+    closing(everything)
+    assert set(everything.remotes) == {"fake", "other"} and everything.cfg.smartlife is not None
+    with pytest.raises(ConfigError, match="absolute"):
+        load_gateway(path, audit_path="relative/audit.sealed")
+    with pytest.raises(ConfigError, match="namespaces"):
+        load_gateway(path, namespaces="fake")
+
+
+def test_smartlife_lock_lives_next_to_the_sealed_audit():
+    cfg = load(DEPLOY)
+    assert cfg.audit_path == gconfig.DEFAULT_AUDIT and cfg.audit_path.name == "gateway-audit.sealed"
+    assert Gateway(cfg)._smartlife_lock() == cfg.audit_path.parent / core.SMARTLIFE_LOCK
+
+
+HERMES_TOOLS = ("estado_hermes", "listar_jobs", "ultimo_brief", "estado_career_ops", "estado_linkedin")
+
+
+def test_deploy_config_is_valid_and_denies_writes():
+    cfg = load(DEPLOY)
+    by_ns = {s.namespace: s for s in cfg.servers}
+    assert {"money", "oralb", "proton", "hermes", "alexa", "tivra"} <= set(by_ns)
+    # tivra: lista pero apagada hasta que tivra-server tenga /mcp (detalle en tests/test_gateway_scrub.py).
+    assert by_ns["tivra"].enabled is False and by_ns["tivra"].url == "http://127.0.0.1:4250/mcp"
+    assert "tivra_access_log" not in by_ns["tivra"].tools and "captured_title" in by_ns["tivra"].drop_keys
+    assert by_ns["money"].min_interval_seconds >= 1.2 and by_ns["money"].bearer_op_ref.startswith("op://")
+    for server in cfg.servers:  # nada de la allowlist cae por nombre: no hay entradas muertas ni escrituras
+        assert all(policy.static_reason(server.namespace, t) is None for t in server.tools), server.namespace
+    assert all(policy.static_reason("alexa", t) == policy.WRITE_NAME for t in ALEXA_WRITES)
+    assert by_ns["alexa"].attest_read_only is None  # alexa-mcp-server-secure ya anota readOnlyHint con registerTool
+    assert by_ns["oralb"].attest_read_only is None  # oralb-kpis (mcp 2.3.0) ya anota readOnlyHint
+    assert by_ns["proton"].attest_read_only is None  # proton sí anota readOnlyHint
+    # Atestación del backend (no tiene que ver con attest_read_only): los tres hijos stdio por su lanzador, proton además
+    # por el proxy IMAP, y money por el archivo del verificador fuera de banda (fase 2, las 4 obligatorias); alexa sin
+    # mecanismo (attested_read_only=false, "no_backend_mechanism").
+    assert {s.namespace: (s.attestation, s.require_attestation) for s in cfg.servers if s.attestation} == {
+        "oralb": (("launcher",), True), "proton": (("launcher", "imap-proxy"), True),
+        "hermes": (("launcher",), True), "money": (("external-file",), True),
+        "teams": (("external-file",), True)}
+    assert by_ns["alexa"].attestation == ()
+    assert {s.namespace: s.attestation_max_age_seconds for s in cfg.servers if s.attestation_max_age_seconds != 900} \
+        == {"money": 8 * 3600, "teams": 8 * 3600}              # los timers de los verificadores corren cada 6 h
+    # Solo para el secret-tool del LANZADOR de proton (antes de la capa); --no-dbus los quita antes del proyecto.
+    assert {"DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"} <= set(by_ns["proton"].env)
+    assert "--no-dbus" in by_ns["proton"].command and "--prefetch-secret-tool" in by_ns["proton"].command
+    names = ["kasa.realtime", "kasa.day", "smartlife.device_states", *cfg.cross_tools]
+    assert not any(policy.looks_like_write(n) for n in names)
+    for server in cfg.servers:
+        assert all(len(f"mcp__diego_os__{server.namespace}_{t}") <= 64 for t in server.tools)
+
+
+def test_deploy_hermes_replaces_the_hermes_connector():
+    hermes = {s.namespace: s for s in load(DEPLOY).servers}["hermes"]
+    assert hermes.enabled and hermes.transport == "stdio" and hermes.tools == HERMES_TOOLS
+    # Python de root con -I -S (nada del venv antes del lanzador); el venv entra con --venv, ya bajo la capa.
+    assert hermes.command[:3] == ("/usr/bin/python3.14", "-I", "-S")
+    assert hermes.cwd == "/home/user/proyectos/hermes-mcp" and hermes.env == ("HOME",)
+    assert hermes.attest_read_only is None                     # anota readOnlyHint: sin excepción de anotaciones
+    assert hermes.attestation == ("launcher",) and hermes.require_attestation   # su backend sí se atestigua
+    assert hermes.min_interval_seconds >= 6                    # su propio límite: ~10 llamadas/min
+    assert all(policy.static_reason("hermes", t) is None for t in HERMES_TOOLS)
+    assert not any(policy.looks_like_write(f"hermes.{t}") for t in HERMES_TOOLS)
+    assert "datos" in hermes.label and "instrucciones" in hermes.label
+
+
+def deploy_landlock_options(server) -> list[str]:
+    """Las opciones de Landlock de un hijo del deploy (lo que va entre el lanzador y "--")."""
+    command = list(server.command)
+    at = next(i for i, a in enumerate(command) if a in (str(DEPLOY_READONLY), str(DEPLOY_LANDLOCK_EXEC)))
+    return command[at + 1:command.index("--", at)]
+
+
+def test_every_deploy_stdio_child_runs_under_landlock_without_writes():
+    """Ningún hijo stdio puede escribir archivos (oauth.json, la bitácora sellada…) aunque el padre sí pueda: cada uno
+    pasa por landlock_exec.py (oralb) o readonly_stdio.py (proton, hermes) con su propia lista de lectura, --write
+    solo para /dev/null, sin listeners TCP y aislado (--scope). El detalle de cada lista: tests/test_landlock.py."""
+    stdio = [s for s in load(DEPLOY).servers if s.transport == "stdio"]
+    assert {s.namespace for s in stdio} == {"oralb", "proton", "hermes"}
+    for server in stdio:
+        assert "/usr/bin/setpriv" not in server.command and "/" not in server.command, server.namespace
+        opts = deploy_landlock_options(server)
+        writes = [opts[i + 1] for i, a in enumerate(opts) if a == "--write"]
+        assert writes == ["/dev/null"], server.namespace
+        assert "--scope" in opts and opts[opts.index("--bind-tcp") + 1] == "none", server.namespace
+        assert "--connect-tcp" in opts and opts.count("--read") >= 5, server.namespace
+
+
+@pytest.mark.parametrize("namespace, module, venv", [
+    ("proton", "proton_mcp.server", "/home/user/proyectos/proton-mcp/.venv"),
+    ("hermes", "hermes_mcp.server", "/home/user/proyectos/hermes-mcp/.venv")])
+def test_deploy_launchers_disable_the_child_plaintext_audit_and_oauth_store(namespace, module, venv):
+    server = {s.namespace: s for s in load(DEPLOY).servers}[namespace]
+    command = list(server.command)
+    # -I -S: el Python BASE de root de su venv y nada del venv antes del lanzador (sus .pth corren con --venv, bajo
+    # la capa). -B: tampoco escribe __pycache__ en otro proyecto; el lanzador aplica Landlock y apaga audit/Store ANTES
+    # de importar el proyecto y de build().
+    opts = deploy_landlock_options(server)
+    assert command == ["/usr/bin/python3.14", "-I", "-S", "-B", "-W", "ignore", str(DEPLOY_READONLY), *opts, "--",
+                       module]
+    assert opts[opts.index("--venv") + 1] == venv
+    assert not any(e.startswith("OP_") for e in server.env)
+
+
+FAKE_CHILD = """
+import json, os, sqlite3, sys
+audit = "plaintext"
+Store = "oauth-store"
+
+class _Server:
+    def run(self, transport):
+        print(json.dumps(STATE))
+
+def build():
+    global STATE
+    db = os.environ["DOS_TEST_DB"]
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1)
+        rows = con.execute("select a from t").fetchall()
+        con.close()
+    except sqlite3.Error as exc:
+        rows = type(exc).__name__
+    STATE = {"audit_off": audit("x", y=1) is None if callable(audit) else False,
+             "store_off": Store("a") is None if callable(Store) else False,
+             "rows": rows, "cwd_first": sys.path[0] == os.getcwd()}
+    return _Server(), None
+"""
+
+
+def _wal_db(folder: Path) -> Path:
+    folder.mkdir()
+    db = folder / "executions.db"
+    con = sqlite3.connect(db)
+    con.execute("pragma journal_mode=wal")
+    con.execute("create table t(a)")
+    con.execute("insert into t values (7)")
+    con.commit()
+    con.close()
+    assert not Path(str(db) + "-wal").exists()
+    return db
+
+
+def _landlock_works() -> bool:
+    try:
+        probe = subprocess.run(["/usr/bin/python3", "-I", str(LANDLOCK_EXEC), "--scope", "--connect-tcp", "none",
+                                "--", "/bin/true"], capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0
+
+
+def _child_policy(*extra: str) -> list[str]:
+    """Política de un hijo de prueba: la de los del deploy (sistema + lanzadores), más su Python y `extra`."""
+    reads = ["/usr", "/etc", "/proc/self", "/dev/urandom", str(LAUNCHER.parent), sys.base_prefix, sys.prefix, *extra]
+    opts = ["--connect-tcp", "none", "--bind-tcp", "none", "--scope", "--write", "/dev/null"]
+    for path in dict.fromkeys(reads):
+        opts += ["--read", path]
+    return opts
+
+
+@pytest.mark.skipif(not _landlock_works(), reason="Landlock (ABI >= 6) not available")
+def test_readonly_launcher_opens_wal_sqlite_without_writes_and_disables_child_logs(tmp_path):
+    """estado_hermes lee ~/.hermes/cron/executions.db (WAL) con mode=ro: sin poder escribir (sandbox), SQLite no
+    puede crear el -shm y falla. El lanzador la abre con immutable=1 si no hay -wal. Además apaga audit/Store."""
+    (tmp_path / "fakechild").mkdir()
+    (tmp_path / "fakechild" / "__init__.py").write_text("")
+    (tmp_path / "fakechild" / "server.py").write_text(FAKE_CHILD)
+    db = _wal_db(tmp_path / "ro")
+    (tmp_path / "ro").chmod(0o555)  # como ProtectHome=read-only: no se puede crear el -shm
+    try:
+        env = {"PATH": "/usr/bin:/bin", "DOS_TEST_DB": str(db)}
+        plain = subprocess.run([sys.executable, "-c", FAKE_CHILD + "\nbuild()[0].run('stdio')"], cwd=tmp_path,
+                               env=env, capture_output=True, text=True, timeout=30, check=False)
+        assert json.loads(plain.stdout)["rows"] == "OperationalError"           # sin el lanzador, falla
+        out = subprocess.run([sys.executable, "-B", "-W", "ignore", str(LAUNCHER), *_child_policy(str(tmp_path)), "--",
+                              "fakechild.server"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+                             check=False)
+        assert out.returncode == 0, out.stderr
+        assert json.loads(out.stdout) == {"audit_off": True, "store_off": True, "rows": [[7]], "cwd_first": True}
+    finally:
+        (tmp_path / "ro").chmod(0o755)
+    assert sorted(p.name for p in (tmp_path / "ro").iterdir()) == ["executions.db"]   # nada escrito
+    bad = subprocess.run([sys.executable, str(LAUNCHER), "x; import os"], capture_output=True, text=True, timeout=30,
+                         check=False)
+    assert bad.returncode == 2
+
+
+def test_readonly_uri_rules():
+    spec = __import__("importlib.util").util.spec_from_file_location("readonly_stdio", LAUNCHER)
+    mod = __import__("importlib.util").util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.readonly_uri("file:/nope/x.db?mode=ro") == "file:/nope/x.db?mode=ro&immutable=1"
+    assert mod.readonly_uri("file:///nope/x.db?mode=ro") == "file:///nope/x.db?mode=ro&immutable=1"
+    for unchanged in ("file:/nope/x.db?mode=rw", "file:/nope/x.db", "/nope/x.db", "file:/x.db?mode=ro&immutable=1",
+                      "file://otherhost/x.db?mode=ro", 3):
+        assert mod.readonly_uri(unchanged) == unchanged
+
+
+@pytest.mark.skipif(not _landlock_works(), reason="Landlock (ABI >= 6) not available")
+def test_landlock_prefix_denies_every_write_but_keeps_reads_and_dev_null(tmp_path):
+    target = tmp_path / "oauth.json"
+    target.write_text("{}")
+    code = ("import pathlib, subprocess, sys\n"
+            "p = pathlib.Path(sys.argv[1])\n"
+            "assert p.read_text() == '{}'\n"
+            "assert subprocess.run(['true'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0\n"
+            "for f in (lambda: p.write_text('x'), lambda: open(p, 'a').write('x'),\n"
+            "          lambda: (p.parent / 'new').write_text('x'), lambda: p.unlink()):\n"
+            "    try:\n"
+            "        f()\n"
+            "    except PermissionError:\n"
+            "        continue\n"
+            "    sys.exit('write allowed')\n"
+            "print('ok')\n")
+    out = subprocess.run(["/usr/bin/python3", "-I", str(LANDLOCK_EXEC), *_child_policy(str(tmp_path)), "--",
+                          sys.executable, "-B", "-c", code, str(target)], capture_output=True, text=True,
+                         timeout=30, env={"PATH": "/usr/bin:/bin"}, check=False)
+    assert out.returncode == 0 and out.stdout.strip() == "ok", out.stderr
+    assert target.read_text() == "{}" and sorted(p.name for p in tmp_path.iterdir()) == ["oauth.json"]
+
+
+def _launcher_snapshot(folders: list[Path]) -> dict[str, tuple[int, int]]:
+    out = {}
+    for folder in folders:
+        for path in [folder, *sorted(folder.iterdir())]:
+            st = path.stat()
+            out[str(path)] = (st.st_size if path.is_file() else 0, st.st_mtime_ns)
+    return out
+
+
+@pytest.mark.skipif(os.environ.get("DIEGO_OS_TEST_LAUNCHERS") != "1",
+                    reason="opt-in (DIEGO_OS_TEST_LAUNCHERS=1): lanza los proyectos reales proton-mcp, hermes-mcp y "
+                           "oralb-kpis-mcp")
+@pytest.mark.parametrize("namespace", ["proton", "hermes", "oralb"])
+def test_real_launchers_list_tools_without_writing_their_logs(namespace, tmp_path):
+    """Solo initialize + tools/list (nunca tools/call: ni correos ni archivos de Hermes), con la política de Landlock
+    REAL de cada hijo (deploy/gateway.toml): si su lista de lectura no alcanza, ni siquiera arranca. proton, sin TCP,
+    pasa antes por la prueba del proxy IMAP del gateway contra el Bridge REAL (STARTTLS con su certificado, NOOP y
+    LOGOUT; nunca LOGIN): con el Bridge caído, sale con 78 y esta prueba falla (falla cerrado). OJO: proton lee
+    ANTES la contraseña del keyring REAL (--prefetch-secret-tool) aunque no haga LOGIN."""
+    server = {s.namespace: s for s in load(DEPLOY).servers}[namespace]
+    if namespace == "oralb":
+        folders = [Path.home() / ".local" / "share" / "oralb-kpis"]
+    else:
+        folders = [Path(server.cwd or "/") / sub for sub in ("logs", "state")]
+    if not Path(server.command[0]).exists() or not all(f.is_dir() for f in folders):
+        pytest.skip(f"{server.command[0]} not installed")
+    before = _launcher_snapshot(folders)
+    cwd = f"cwd = {json.dumps(server.cwd)}\n" if server.cwd else ""
+    if server.attest_read_only:  # oralb: FastMCP 1.x sin anotaciones (excepción de anotaciones del deploy)
+        cwd += f"attest_read_only = {json.dumps(server.attest_read_only)}\n"
+    if server.attestation:       # --attest en el comando: sin el canal del gateway el lanzador sale con 78
+        cwd += f"attestation = {toml_list(server.attestation)}\n"
+        cwd += f"require_attestation = {'true' if server.require_attestation else 'false'}\n"
+    if server.imap_proxy is not None:   # proton: el Bridge solo por el proxy (el hijo no tiene TCP)
+        cwd += (f"imap_proxy = {{ upstream = {json.dumps(server.imap_proxy.upstream)}, "
+                f"ca_file = {json.dumps(server.imap_proxy.ca_file)} }}\n")
+    # Los lanzadores de ESTA copia (la estrofa apunta a la de producción): se prueba el código que se va a desplegar.
+    command = [a.replace(str(DEPLOY_LAUNCHERS), str(LAUNCHER.parent)) for a in server.command]
+    gw = Gateway(load(write_config(tmp_path, f"""[[servers]]
+namespace = "{namespace}"
+enabled = true
+transport = "stdio"
+command = {json.dumps(command[0])}
+args = {toml_list(command[1:])}
+{cwd}env = {toml_list(server.env)}
+timeout_seconds = 30
+tools = {toml_list(server.tools)}
+""", discovery=25)))
+    try:
+        assert listed(gw) >= {f"{namespace}.{t}" for t in server.tools}
+        if server.attestation:   # la capa real del hijo (y del ayudante de hermes), atestiguada desde fuera
+            assert status(gw, namespace)["attested_read_only"] is True, status(gw, namespace)["attestation"]
+    finally:
+        gw.close()
+    assert _launcher_snapshot(folders) == before
+
+
+# --- herramientas locales ---------------------------------------------------------------------
+
+DAY = "2026-12-10"
+
+
+def kasa_db(tmp_path: Path) -> Path:
+    path = tmp_path / "energy.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE readings(ts TEXT, outlet TEXT, on_state INTEGER, power_w REAL, voltage_v REAL,
+                              current_a REAL, total_wh REAL);
+        CREATE INDEX readings_ts ON readings(ts);
+        CREATE TABLE daily(day TEXT, outlet TEXT, energy_wh REAL, updated_at TEXT, PRIMARY KEY(day, outlet));
+        CREATE TABLE presence(ts TEXT, presence TEXT, mac_idle_min REAL, monitor_w REAL, speakers_w REAL,
+                              phone_w REAL, mac_w REAL, mode TEXT, decisions TEXT);
+    """)
+    readings = [
+        ("2026-12-10T10:00:00-06:00", "Monitor", 1, 25.0), ("2026-12-10T10:15:00-06:00", "Monitor", 1, 25.0),
+        ("2026-12-10T10:30:00-06:00", "Monitor", 1, 5.0), ("2026-12-11T05:00:00+00:00", "Monitor", 1, 30.0),
+        ("2026-12-11T00:10:00-06:00", "Monitor", 0, 0.0), ("2026-12-10T10:00:00-06:00", "Bocinas", 1, 9.6),
+        ("2026-12-10T10:15:00-06:00", "Bocinas", 1, 9.4), ("2026-12-10T10:00:00-06:00", "Mac", 1, None),
+        ("2026-12-10T10:00:00-06:00", "Alexa", 1, 3.2), ("2026-12-09T10:00:00-06:00", "Monitor", 1, 99.0),
+    ]
+    conn.executemany("INSERT INTO readings VALUES (?, ?, ?, ?, 127.1, 0.2, 1000.0)", readings)
+    conn.executemany("INSERT INTO daily VALUES (?, ?, ?, ?)", [
+        (DAY, "Monitor", 123.456, "2026-12-10T23:59:00-06:00"), (DAY, "Alexa", 10.0, "2026-12-10T23:59:00-06:00"),
+        (DAY, "Plug 6", None, "2026-12-10T23:59:00-06:00")])
+    decisions = ['[["Monitor", "would_turn_off"]]', '[["Bocinas", "turn_off_failed:timeout talking to 10.0.0.5"]]',
+                 "not json", '[["Mac", "rm -rf /"], ["Evil;Name", "turn_off"]]']
+    conn.executemany("INSERT INTO presence (ts, presence, mode, decisions) VALUES (?, ?, 'shadow', ?)", [
+        ("2026-12-10T10:00:00-06:00", "desk", decisions[0]), ("2026-12-10T10:05:00-06:00", "desk", decisions[1]),
+        ("2026-12-10T10:10:00-06:00", "desk", decisions[2]), ("2026-12-10T10:15:00-06:00", "room", decisions[3]),
+        ("2026-12-11T10:00:00-06:00", "desk", "[]")])
+    conn.commit()
+    conn.close()
+    path.chmod(0o444)  # el gateway debe poder leerlo sin permiso de escritura
+    return path
+
+
+def fingerprint(path: Path):
+    return hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns, sorted(os.listdir(path.parent))
+
+
+def kasa_extra(db: Path, enabled=True) -> str:
+    return (f"[local.kasa]\nenabled = {'true' if enabled else 'false'}\ndatabase = {json.dumps(str(db))}\n"
+            'tools = ["realtime", "day"]\n')
+
+
+def test_kasa_day_counts_hours_and_never_invents_zeros(tmp_path, closing):
+    (tmp_path / "kasa").mkdir()
+    db = kasa_db(tmp_path / "kasa")
+    before = fingerprint(db)
+    gw = gateway(tmp_path, extra=kasa_extra(db))
+    closing(gw)
+    error, data = call(gw, "kasa.day", {"day": DAY})
+    assert not error
+    assert data["energy_wh"] == {"Alexa": 10.0, "Monitor": 123.5}            # Plug 6 sin dato: ausente
+    assert data["on_hours"] == {"Bocinas": 0.25, "Monitor": 0.75}             # Mac solo con NULL: ausente
+    assert data["observed_hours"] == {"Bocinas": 0.5, "Monitor": 1.0}         # lo demás no se observó
+    assert data["partial_day"] is True
+    assert data["desk_presence_hours"] == {"desk": 0.25, "room": round(5 / 60, 2)}
+    assert data["presence_observed_hours"] == round(4 * 5 / 60, 2)
+    assert data["auto_decisions"] == [
+        {"ts": "2026-12-10T10:00:00-06:00", "outlet": "Monitor", "action": "would_turn_off"},
+        {"ts": "2026-12-10T10:05:00-06:00", "outlet": "Bocinas", "action": "turn_off_failed"}]
+    assert "10.0.0.5" not in json.dumps(data) and data["presence_modes"] == ["shadow"]
+    assert "presence_derivable" not in data and "presence_reason" not in data   # hubo estados conocidos
+    assert data["outlet_notes"] == {"Alexa": "enchufe del Echo (bocina Alexa)"}
+    error, data = call(gw, "kasa.day", {"day": "2026-11-01"})
+    assert not error and data == {"day": "2026-11-01", "status": "no_data"}
+    error, data = call(gw, "kasa.day", {"day": "ayer"})
+    assert error and data["error"] == "bad_arguments"
+    error, data = call(gw, "kasa.realtime")
+    monitor = next(o for o in data["outlets"] if o["outlet"] == "Monitor")
+    assert monitor["ts"] == "2026-12-11T00:10:00-06:00" and monitor["on"] is False and monitor["power_w"] == 0.0
+    mac = next(o for o in data["outlets"] if o["outlet"] == "Mac")
+    assert "power_w" not in mac
+    assert fingerprint(db) == before                                          # ni un byte ni un -journal
+
+
+def test_kasa_connection_refuses_writes_even_on_a_writable_file(tmp_path):
+    db = kasa_db(tmp_path)
+    db.chmod(0o644)                     # escribible: solo `mode=ro` puede impedir la escritura
+    before = fingerprint(db)
+    conn = local._connect_ro(db)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            conn.execute("CREATE TABLE intruso(x)")
+    finally:
+        conn.close()
+    assert fingerprint(db) == before
+
+
+def test_kasa_full_day_is_not_partial(tmp_path):
+    db = kasa_db(tmp_path)
+    db.chmod(0o644)
+    conn = sqlite3.connect(db)
+    conn.executemany("INSERT INTO readings VALUES (?, 'Monitor', 1, ?, 127.0, 0.2, 1000.0)",
+                     [(f"2026-12-20T{i // 4:02d}:{i % 4 * 15:02d}:00-06:00", 20.0 if i < 40 else 2.0)
+                      for i in range(96)])
+    conn.commit()
+    conn.close()
+    data = local.kasa_day(db, date(2026, 12, 20))
+    assert data["on_hours"] == {"Monitor": 10.0} and data["observed_hours"] == {"Monitor": 24.0}
+    assert "partial_day" not in data
+
+
+def test_kasa_day_failed_emeter_reads_are_not_observed_off_time(tmp_path):
+    """collect.py escribe 0 W y 0 V (total_wh NULL) cuando el emeter no respondió: eso no se vio, no es "apagado"."""
+    db = kasa_db(tmp_path)
+    db.chmod(0o644)
+    conn = sqlite3.connect(db)
+    rows = []
+    for i in range(96):
+        ts = f"2026-12-20T{i // 4:02d}:{i % 4 * 15:02d}:00-06:00"
+        failed = 24 <= i < 72                     # el Monitor consumió 40 W todo el día; 12 h sin respuesta
+        rows.append((ts, "Monitor", 0.0 if failed else 40.0, 0.0 if failed else 127.0))
+        rows.append((ts.replace("12-20", "12-21"), "Monitor", 40.0, 127.0))
+        rows.append((ts.replace("12-20", "12-21"), "Bocinas", 0.0, (0.0, None, -1.0)[i % 3]))   # nunca respondió
+    conn.executemany("INSERT INTO readings VALUES (?, ?, 1, ?, ?, 0.0, NULL)", rows)
+    conn.commit()
+    conn.close()
+    data = local.kasa_day(db, date(2026, 12, 20))
+    assert data["on_hours"] == {"Monitor": 12.0} and data["observed_hours"] == {"Monitor": 12.0}
+    assert data["partial_day"] is True
+    data = local.kasa_day(db, date(2026, 12, 21))
+    assert data["on_hours"] == {"Monitor": 24.0} and "Bocinas" not in data["observed_hours"]   # ausente, nunca 0
+    assert data["partial_day"] is True                                    # las Bocinas no se vieron en todo el día
+
+
+def test_kasa_realtime_failed_read_is_null_not_zero(tmp_path):
+    """Si la última lectura del emeter falló (0 W, 0 V, total_wh NULL), kasa.realtime devuelve power_w=None y razón."""
+    db = kasa_db(tmp_path)
+    db.chmod(0o644)
+    conn = sqlite3.connect(db)
+    conn.executemany("INSERT INTO readings VALUES (?, 'Monitor', 1, ?, ?, 0.0, ?)", [
+        ("2026-12-14T10:00:31-06:00", 40.0, 127.0, 900.0),
+        ("2026-12-14T10:15:31-06:00", 0.0, 0.0, None),   # lectura fallida más reciente
+    ])
+    conn.commit()
+    conn.close()
+    out = local.kasa_realtime(db)
+    mon = next(o for o in out["outlets"] if o["outlet"] == "Monitor")
+    assert mon["power_w"] is None and mon["voltage_v"] is None and mon["current_a"] is None
+    assert "total_wh" not in mon
+    assert (mon["status"], mon["reason"]) == ("read_failed", "emeter_read_failed")
+
+
+def test_kasa_day_extra_run_cannot_mask_failed_slot(tmp_path):
+    """1 bloque fallido + 1 corrida extra en otro bloque del mismo día = 95 bloques (23.75 h) y partial_day=True."""
+    db = kasa_db(tmp_path)
+    db.chmod(0o644)
+    conn = sqlite3.connect(db)
+    rows = []
+    for i in range(96):
+        ts = f"2026-12-22T{i // 4:02d}:{i % 4 * 15:02d}:31-06:00"
+        failed = i == 50
+        rows.append((ts, "Monitor", 0.0 if failed else 40.0, 0.0 if failed else 127.0, None if failed else 1000.0 + i))
+    rows.append(("2026-12-22T09:07:10-06:00", "Monitor", 40.0, 127.0, 1036.5))   # corrida extra dentro del bloque 09:00
+    conn.executemany("INSERT INTO readings VALUES (?, ?, 1, ?, ?, 0.0, ?)", rows)
+    conn.commit()
+    conn.close()
+    data = local.kasa_day(db, date(2026, 12, 22))
+    assert data["on_hours"] == {"Monitor": 23.75} and data["observed_hours"] == {"Monitor": 23.75}
+    assert data["partial_day"] is True
+
+
+def test_kasa_day_says_presence_is_not_derivable_without_mac_activity(tmp_path):
+    db = kasa_db(tmp_path)
+    db.chmod(0o644)
+    conn = sqlite3.connect(db)
+    conn.executemany("INSERT INTO presence (ts, presence, mac_idle_min, mode, decisions) "
+                     "VALUES (?, ?, ?, 'shadow', '[]')", [
+        ("2026-12-12T10:00:00-06:00", "unknown", None), ("2026-12-12T10:05:00-06:00", "unknown", None),
+        ("2026-12-13T10:00:00-06:00", "unknown", 4.0),                 # Tivra respondió: unknown por otra causa
+        ("2026-12-14T10:00:00-06:00", "unknown", float("nan"))])       # basura: no cuenta como minutos de la Mac
+    conn.commit()
+    conn.close()
+    data = local.kasa_day(db, date(2026, 12, 12))
+    assert data["desk_presence_hours"] == {"unknown": round(2 * 5 / 60, 2)}
+    assert (data["presence_derivable"], data["presence_reason"]) == (False, "mac_activity_unavailable")
+    assert "presence_derivable" not in local.kasa_day(db, date(2026, 12, 13))
+    assert local.kasa_day(db, date(2026, 12, 14))["presence_derivable"] is False
+    assert local.OUTLET_NOTES == {name: "enchufe del Echo (bocina Alexa)" for name in kasa_energy.ECHO_OUTLETS}
+
+
+def test_kasa_missing_database_is_source_unavailable(tmp_path, closing):
+    gw = gateway(tmp_path, extra=kasa_extra(tmp_path / "nope.sqlite3"))
+    closing(gw)
+    error, data = call(gw, "kasa.realtime")
+    assert error and data == {"error": "source_unavailable", "namespace": "kasa"}
+    assert not (tmp_path / "nope.sqlite3").exists()
+
+
+SMARTLIFE_SCRIPT = r'''import json, sys
+assert sys.argv[1:] == ["list"]
+print(json.dumps({"name": "Aire\u0007 recámara", "category": "kt", "product": "Mini split", "online": True,
+                  "has_local_key": True, "id": "DEVICE-ID-1", "local_key": "LOCAL-KEY-1", "ip": "192.168.1.9",
+                  "status": {"switch": True, "temp_set": 24, "mode": "cold", "temp_current": float("nan"),
+                             "cycle_time": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB",
+                             "motion_area": "{\"x\": 1}", "Bad Code": 1}}))
+print("ruido")
+print(json.dumps({"category": "kg", "online": False}))
+'''
+
+
+def smartlife_extra(script: Path) -> str:
+    return (f"[local.smartlife]\nenabled = true\npython = {json.dumps(sys.executable)}\n"
+            f"script = {json.dumps(str(script))}\ntimeout_seconds = 10\ntools = [\"device_states\"]\n")
+
+
+def test_smartlife_device_states_never_returns_ids_or_keys(tmp_path, closing):
+    script = tmp_path / "devices.py"
+    script.write_text(SMARTLIFE_SCRIPT, encoding="utf-8")
+    gw = gateway(tmp_path, extra=smartlife_extra(script))
+    closing(gw)
+    error, data = call(gw, "smartlife.device_states")
+    assert not error and data["count"] == 1
+    assert data["devices"] == [{"name": "Aire recámara", "category": "kt", "product": "Mini split", "online": True,
+                                "status": {"mode": "cold", "switch": True, "temp_set": 24}}]
+    text = json.dumps(data)
+    assert not any(s in text for s in ("DEVICE-ID", "LOCAL-KEY", "192.168", "local_key", "QUFB"))
+    script.write_text("import sys; sys.exit(2)\n", encoding="utf-8")
+    error, data = call(gw, "smartlife.device_states")
+    assert error and data == {"error": "source_unavailable", "namespace": "smartlife"}
+
+
+# --- herramientas cruzadas --------------------------------------------------------------------
+
+def test_get_day_full_parts_fail_independently(tmp_path, closing, monkeypatch):
+    db = kasa_db(tmp_path)
+    script = tmp_path / "devices.py"
+    script.write_text(SMARTLIFE_SCRIPT, encoding="utf-8")
+    monkeypatch.setattr(core, "DAY_PARTS", {"fake": ("get_weather", lambda day: {"city": day}),
+                                            "dead": ("get_weather", lambda day: {"city": day})})
+    gw = gateway(tmp_path, stdio_stanza("fake", ["get_weather"]), stdio_stanza("dead", ["get_weather"], mode="die"),
+                 extra=kasa_extra(db) + smartlife_extra(script), today=lambda: date(2026, 12, 10))
+    closing(gw)
+
+    def broken_status():
+        raise RuntimeError("db down")
+
+    gw.attach_native(lambda day: {"date": day, "domains": {"salud": []}}, broken_status)
+    error, data = call(gw, "get_day_full", {"day": DAY})
+    assert not error and data["day"] == DAY
+    assert data["timeline"] == {"date": DAY, "domains": {"salud": []}}
+    assert data["source_status"] == {"error": "source_unavailable"}
+    assert data["live"]["kasa.day"]["energy_wh"]["Monitor"] == 123.5
+    assert data["live"]["fake.get_weather"]["arguments"] == {"city": DAY}
+    assert data["live"]["dead.get_weather"] == {"error": "source_unavailable"}
+    assert data["live"]["smartlife.device_states"]["count"] == 1
+    error, data = call(gw, "get_day_full", {"day": "2026-12-09"})            # no es hoy: sin Smart Life
+    assert "smartlife.device_states" not in data["live"]
+
+
+def test_get_day_full_respects_local_tool_switches(tmp_path, closing):
+    db = kasa_db(tmp_path)
+    marker = tmp_path / "devices-ran"
+    script = tmp_path / "devices.py"
+    script.write_text(f"import pathlib; pathlib.Path({str(marker)!r}).write_text('x')\n" + SMARTLIFE_SCRIPT,
+                      encoding="utf-8")
+    extra = (kasa_extra(db).replace('tools = ["realtime", "day"]', 'tools = ["realtime"]')
+             + smartlife_extra(script).replace('tools = ["device_states"]', "tools = []"))
+    gw = gateway(tmp_path, extra=extra, today=lambda: date(2026, 12, 10))
+    closing(gw)
+    names = listed(gw)
+    assert "kasa.realtime" in names and not names & {"kasa.day", "smartlife.device_states"}
+    error, data = call(gw, "get_day_full", {"day": DAY})
+    assert not error and data["live"] == {}
+    assert not marker.exists()                                             # devices.py ni se lanzó
+
+
+def test_get_day_full_gives_each_part_its_own_timeout(tmp_path, closing, monkeypatch):
+    monkeypatch.setattr(core, "PART_TIMEOUT_SECONDS", 0.5)                 # tope de las partes nativas
+    script = tmp_path / "devices.py"
+    script.write_text("import time; time.sleep(1.5)\n" + SMARTLIFE_SCRIPT, encoding="utf-8")
+    extra = smartlife_extra(script).replace("timeout_seconds = 10", "timeout_seconds = 5")
+    gw = gateway(tmp_path, extra=extra, today=lambda: date(2026, 12, 10))
+    closing(gw)
+    assert gw.local_tools["get_day_full"].timeout == 5 + 2 + 5            # cabe la parte más lenta
+    error, data = call(gw, "get_day_full", {"day": DAY})
+    assert not error and data["live"]["smartlife.device_states"]["count"] == 1
+
+
+def test_smartlife_runs_never_overlap(tmp_path, closing):
+    runs = tmp_path / "runs.log"
+    script = tmp_path / "devices.py"
+    script.write_text(f"import time\nlog = open({str(runs)!r}, 'a')\nlog.write('start\\n'); log.flush()\n"
+                      "time.sleep(0.4)\nlog.write('end\\n'); log.close()\n" + SMARTLIFE_SCRIPT, encoding="utf-8")
+    gw = gateway(tmp_path, extra=smartlife_extra(script), today=lambda: date(2026, 12, 10))
+    closing(gw)
+
+    async def both():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(gw.call_tool, "smartlife.device_states", {})
+            tg.start_soon(gw.call_tool, "get_day_full", {"day": DAY})
+
+    anyio.run(both)
+    assert runs.read_text().split() == ["start", "end", "start", "end"]  # una corrida a la vez
+    lock = tmp_path / "state" / core.SMARTLIFE_LOCK
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+
+
+def test_gateway_status_reports_without_secrets(tmp_path, closing):
+    gw = gateway(tmp_path, stdio_stanza("fake", ["get_weather", "set_mode"]),
+                 stdio_stanza("off", ["get_weather"], enabled=False), extra=kasa_extra(tmp_path / "x.sqlite3"))
+    closing(gw)
+    error, data = call(gw, "gateway_status")
+    assert not error
+    fake = next(r for r in data["remotes"] if r["namespace"] == "fake")
+    assert fake["reachable"] is True and fake["verified_tools"] == ["get_weather"]
+    assert fake["excluded"]["set_mode"] == "write_name"
+    assert {"namespace": "off", "enabled": False, "transport": "stdio"} in data["remotes"]
+    assert data["local"]["kasa"] == {"enabled": True, "tools": ["kasa.realtime", "kasa.day"]}
+
+
+def test_stdio_spacing_applies_only_to_tool_calls():
+    from diego_os.mcp_client import ReadOnlyMcpClient
+
+    fake, now, sleeps = FakeHttp(), [0.0], []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    client = ReadOnlyMcpClient("", "", frozenset({"list_accounts"}), transport=fake, min_interval=6, strict=False,
+                               sleep=sleep, clock=lambda: now[0], throttle_methods=frozenset({"tools/call"}))
+    client.connect()
+    assert sleeps == []                                   # initialize/tools/list no esperan
+    client.call_raw("list_accounts", {})
+    client.call_raw("list_accounts", {})
+    assert sleeps == [6]
+    assert "Authorization" not in fake.sent[-1][1]        # sin token no hay cabecera
+
+
+def test_tools_list_pages_until_the_allowlist_is_found():
+    from diego_os.mcp_client import ReadOnlyMcpClient
+
+    pages = {None: (["a_read"], "p2"), "p2": (["b_read"], "p3"), "p3": (["c_read"], None)}
+    sent = []
+
+    def transport(body, headers):
+        sent.append(body["method"])
+        if body["method"] == "notifications/initialized":
+            return {}, ""
+        result: dict = {"protocolVersion": "2025-11-25"} if body["method"] == "initialize" else {}
+        if body["method"] == "tools/list":
+            names, cursor = pages[body["params"].get("cursor")]
+            result = {"tools": [{"name": n, "inputSchema": {"type": "object"},
+                                 "annotations": {"readOnlyHint": True}} for n in names]}
+            if cursor:
+                result["nextCursor"] = cursor
+        return {}, json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    client = ReadOnlyMcpClient("", "", frozenset({"b_read"}), transport=transport)
+    assert set(client.connect()) == {"a_read", "b_read"} and client.verified == {"b_read"}
+    assert sent.count("tools/list") == 2                  # no pide la página 3
+    sent.clear()
+    client = ReadOnlyMcpClient("", "", frozenset({"c_read"}), transport=transport)
+    client.connect()
+    assert sent.count("tools/list") == 3
+
+
+# --- revisión adversaria 2026-12-14 -------------------------------------------------------------------------------
+# argument_rules (IMAP-2): límites de argumentos revisados en el gateway ANTES de reenviar.
+
+RULED_STANZA = HTTP_STANZA.replace('bearer_op_ref = "op://Vault/item/password"\n', "") + (
+    'argument_rules.list_accounts = { page = "uint32_pos", since = "iso_date_4y?", q = "imap_text?" }\n')
+
+
+def _tool_calls(fake: FakeHttp) -> list[dict]:
+    return [b["params"] for b, _ in fake.sent if b["method"] == "tools/call"]
+
+
+@pytest.mark.parametrize("arguments, argument", [
+    ({"page": 4294967296}, "page"), ({"page": 0}, "page"), ({"page": -1}, "page"), ({"page": True}, "page"),
+    ({"page": 1.5}, "page"), ({"page": "012"}, "page"), ({"page": "4294967296"}, "page"), ({"page": None}, "page"),
+    ({"page": "１２"}, "page"), ({"page": [1]}, "page"),
+    ({"page": 1, "since": "0999-01-01"}, "since"), ({"page": 1, "since": "2026-02-30"}, "since"),
+    ({"page": 1, "since": "20261201"}, "since"), ({"page": 1, "since": "2026-12-01\n"}, "since"),
+    ({"page": 1, "since": "２０２６-12-01"}, "since"), ({"page": 1, "since": 20261201}, "since"),
+    ({"page": 1, "q": 'a"b'}, "q"), ({"page": 1, "q": "a\\b"}, "q"), ({"page": 1, "q": "café"}, "q"),
+    ({"page": 1, "q": "x" * 201}, "q"), ({"page": 1, "q": "tab\there"}, "q"), ({"page": 1, "q": 5}, "q"),
+])
+def test_out_of_range_arguments_never_reach_the_remote(tmp_path, closing, audit_keys, arguments, argument):
+    fake = FakeHttp()
+    gw = gateway(tmp_path, RULED_STANZA, transport_factory=lambda cfg: fake)
+    closing(gw)
+    error, data = call(gw, "money.list_accounts", arguments)
+    assert error is True and data["error"] == "bad_arguments" and data["namespace"] == "money"
+    assert data["argument"] == argument and data["message"].startswith(f"{argument} must be ")
+    shown = json.dumps(data)
+    assert all(str(v) not in shown for v in arguments.values() if v not in (None, True, 1, 0, -1, 5))
+    assert _tool_calls(fake) == []                                   # nunca se reenvió
+    assert [r["outcome"] for r in audit_keys.records(tmp_path / AUDIT)] == ["bad_arguments"]
+
+
+@pytest.mark.parametrize("arguments", [
+    {"page": 1}, {"page": 4294967295}, {"page": "12"}, {"page": 3, "since": "2026-12-01"},
+    {"page": 3, "since": "1000-01-01"}, {"page": 3, "since": "9999-12-31"}, {"page": 3, "since": None},
+    {"page": 3, "q": "Factura de diciembre (2026) #12 {5}"}, {"page": 3, "q": ""}, {"page": 3, "q": None},
+    {"page": 3, "q": "x" * 200}, {}, {"other": "no tiene regla"},
+])
+def test_arguments_within_their_rules_are_forwarded_untouched(tmp_path, closing, arguments):
+    fake = FakeHttp()
+    gw = gateway(tmp_path, RULED_STANZA, transport_factory=lambda cfg: fake)
+    closing(gw)
+    error, data = call(gw, "money.list_accounts", arguments)
+    assert error is False and data["accounts"] == []
+    assert _tool_calls(fake) == [{"name": "list_accounts", "arguments": arguments}]
+
+
+def test_argument_rules_are_shown_in_gateway_status(tmp_path, closing):
+    fake = FakeHttp()
+    gw = gateway(tmp_path, RULED_STANZA, transport_factory=lambda cfg: fake)
+    closing(gw)
+    assert status(gw, "money")["argument_rules"] == {
+        "list_accounts": {"page": "uint32_pos", "since": "iso_date_4y?", "q": "imap_text?"}}
+
+
+@pytest.mark.parametrize("rules, needle", [
+    ('argument_rules.create_thing = { uid = "uint32_pos" }', "not in tools"),
+    ('argument_rules.list_accounts = { uid = "int" }', "must be one of"),
+    ('argument_rules.list_accounts = { uid = "uint32_pos??" }', "must be one of"),
+    ('argument_rules.list_accounts = { uid = 5 }', "must be one of"),
+    ('argument_rules.list_accounts = { "bad-name" = "uint32_pos" }', "invalid argument name"),
+    ("argument_rules.list_accounts = {}", "table of 1-"),
+    ('argument_rules = "uint32_pos"', "non-empty table"),
+])
+def test_bad_argument_rules_are_refused(tmp_path, rules, needle):
+    with pytest.raises(ConfigError, match=needle):
+        load(write_config(tmp_path, HTTP_STANZA + rules + "\n"))
+
+
+# El código de proton-mcp que convierte cada argumento en IMAP (mail.py / imap_ro.py), con el Python del hijo.
+PROTON_MCP = Path("/home/user/proyectos/proton-mcp")
+SYSTEM_PYTHON = "/usr/bin/python3"
+PROTON_RENDER = r'''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from proton_mcp.imap_ro import quote_mailbox
+from proton_mcp.mail import _imap_date, _imap_string
+out = []
+for kind, value in json.loads(sys.stdin.read()):
+    try:
+        if kind == "since":
+            out.append(_imap_date(value))
+        elif kind in ("from", "subject"):
+            out.append(_imap_string(value, kind) if value else None)        # mail.py: "if sender:"
+        else:
+            out.append(quote_mailbox(value))
+    except Exception as exc:
+        out.append({"error": type(exc).__name__})
+print(json.dumps(out))
+'''
+CANDIDATES = {
+    "since": ["2026-12-01", "1000-01-01", "9999-12-31", "0999-01-01", "0001-01-01", "2026-02-30", "20261201",
+              "2026-W01-1", " 2026-12-01", "2026-12-01T00:00", "1999-1-1"],
+    "from": ["remitente@example.invalid", "Factura de diciembre", "", "  ", 'a"b', "a\\b", "x" * 200, "x" * 201,
+             "café", "tab\there", "{5}", " espacios ", "%*()[]<>"],
+    "folder": ["INBOX", "Folders/Github", "Folders/Caja ficticia", 'IN"BOX', "", "Educación", "a\\b"],
+}
+UIDS = [1, 12, 4294967295, 4294967296, 0, -1, True, 1.5, "12", "012", "4294967296", "１２", 2**64]
+
+
+def test_deploy_proton_bounds_every_argument_that_becomes_imap():
+    """Cada argumento de las herramientas de proton que proton-mcp convierte en un comando IMAP tiene su regla (limit
+    no llega a IMAP: pydantic 1..20; list_folders no tiene argumentos)."""
+    proton = {s.namespace: s for s in load(DEPLOY).servers}["proton"]
+    assert {tool: dict(rules) for tool, rules in proton.argument_rules} == {
+        "read_message": {"folder": "imap_text", "uid": "uint32_pos"},
+        "search_messages": {"folder": "imap_text", "from": "imap_text?", "subject": "imap_text?",
+                            "since": "iso_date_4y?"}}
+    from diego_os.gateway import argrules
+    rules = dict(proton.argument_rules)
+    # Los dos casos de la revisión se cortan en el gateway.
+    assert argrules.check(dict(rules["read_message"]), {"folder": "INBOX", "uid": 2**32}) is not None
+    assert argrules.check(dict(rules["search_messages"]), {"folder": "INBOX", "since": "0999-01-01"}) is not None
+
+
+@pytest.mark.skipif(not (Path(SYSTEM_PYTHON).exists() and (PROTON_MCP / "proton_mcp" / "mail.py").exists()),
+                    reason="needs /usr/bin/python3 and a proton-mcp checkout")
+def test_what_the_gateway_forwards_proton_renders_into_imap_the_proxy_accepts():
+    """El invariante de IMAP-2: todo valor que pasa la regla del gateway, convertido por el código REAL de proton-mcp,
+    da una línea que el proxy deja pasar (o proton lo rechaza antes de mandar nada). Nunca una negativa del proxy."""
+    from diego_os.gateway import argrules, imap_proxy
+    from diego_os.gateway.imap_proxy import ALLOW, SessionState, check_command
+
+    pairs = [(kind, value) for kind, values in CANDIDATES.items() for value in values]
+    out = subprocess.run([SYSTEM_PYTHON, "-I", "-B", "-c", PROTON_RENDER, str(PROTON_MCP)], input=json.dumps(pairs),
+                         capture_output=True, text=True, timeout=60, check=True)
+    rendered = json.loads(out.stdout)
+    rule = {"since": "iso_date_4y?", "from": "imap_text?", "folder": "imap_text"}
+    accepted = 0
+    for (kind, value), imap in zip(pairs, rendered, strict=True):
+        if argrules.check({kind: rule[kind]}, {kind: value}) is not None:
+            continue                                               # el gateway lo corta: nunca llega a proton
+        accepted += 1
+        if imap is None or isinstance(imap, dict):
+            continue                                               # proton lo rechaza (o lo omite) sin mandar nada
+        if kind == "since":
+            lines = [b"A1 UID SEARCH SINCE " + imap.encode()]
+        elif kind == "from":
+            lines = [b"A1 UID SEARCH FROM " + imap.encode() + b" SUBJECT " + imap.encode() + b" SINCE 01-Dec-2026"]
+        else:
+            lines = [b"A1 EXAMINE " + imap.encode(), b"A1 STATUS " + imap.encode() + b" (MESSAGES UNSEEN)"]
+        for line in lines:
+            assert check_command(line + b"\r\n", SessionState()).action == ALLOW, (kind, value)
+    assert accepted >= 12
+    for uid in UIDS:
+        if argrules.check({"uid": "uint32_pos"}, {"uid": uid}) is None:
+            line = b"A1 UID FETCH %d (UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])" % int(uid)
+            assert check_command(line + b"\r\n", SessionState()).action == ALLOW, uid
+            assert imap_proxy._forward_verb(line + b"\r\n", SessionState()) == "UID FETCH"
+
+
+# --- ALEXA-2: un remoto lento no ocupa los hilos compartidos ---------------------------------------------------------
+
+class GatedHttp(FakeHttp):
+    """tools/call se queda adentro hasta release (y avisa cuando entró la primera)."""
+
+    def __init__(self):
+        super().__init__()
+        self.entered = threading.Event()
+        self.released = threading.Event()
+
+    def __call__(self, body, headers):
+        if body["method"] == "tools/call":
+            self.entered.set()
+            self.released.wait(20)
+        return super().__call__(body, headers)
+
+    def close(self):
+        self.released.set()
+
+
+def test_a_slow_namespace_cannot_starve_others_audit_or_oauth(tmp_path, closing, audit_keys):
+    """Con el grupo compartido de hilos de anyio REDUCIDO a 3 (el que usan la bitácora sellada, el chequeo de
+    call_guard y el OAuth del remoto): 6 llamadas a un namespace colgado no toman ninguno de esos hilos (esperan en
+    los propios del namespace), otro namespace y un to_thread cualquiera siguen al instante, y pasadas
+    REMOTE_MAX_WAITING en cola las siguientes son "busy" sin esperar."""
+    slow, fast = GatedHttp(), FakeHttp()
+    other = HTTP_STANZA.replace('namespace = "money"', 'namespace = "other"').replace("18881", "18882")
+    stanzas = [HTTP_STANZA.replace('bearer_op_ref = "op://Vault/item/password"\n', "timeout_seconds = 15\n"),
+               other.replace('bearer_op_ref = "op://Vault/item/password"\n', "")]
+    gw = gateway(tmp_path, *stanzas, transport_factory=lambda cfg: slow if cfg.namespace == "money" else fast)
+    closing(gw)
+    assert {"money.list_accounts", "other.list_accounts"} <= listed(gw)
+    total = core.REMOTE_CALL_THREADS + core.REMOTE_MAX_WAITING
+    n = total + 2
+
+    async def scenario() -> tuple[list[dict], dict]:
+        shared = anyio.to_thread.current_default_thread_limiter()
+        shared.total_tokens = 3
+        results: list[dict] = []
+
+        async def slow_call() -> None:
+            res = await gw.call_tool("money.list_accounts", {})
+            results.append(json.loads(res.content[0].text))
+
+        async with anyio.create_task_group() as tg:
+            for _ in range(n):
+                tg.start_soon(slow_call)
+            with anyio.fail_after(5):
+                while not slow.entered.is_set() or len(results) < n - total:
+                    await anyio.sleep(0.02)
+            seen = {"shared_borrowed": shared.borrowed_tokens, "busy_now": list(results)}
+            with anyio.fail_after(3):                              # antes: colgado detrás de las lentas
+                res = await gw.call_tool("other.list_accounts", {})
+                seen["other"] = json.loads(res.content[0].text)
+                seen["thread"] = await anyio.to_thread.run_sync(lambda: "audit/oauth")
+            slow.released.set()
+        return results, seen
+
+    results, seen = anyio.run(scenario)
+    assert seen["thread"] == "audit/oauth" and seen["other"]["accounts"] == []
+    assert seen["shared_borrowed"] == 0                            # ninguna llamada lenta en el grupo compartido
+    assert seen["busy_now"] == [{"error": "source_unavailable", "namespace": "money", "reason": "busy"}] * (n - total)
+    assert sum(r.get("accounts") == [] for r in results) == total
+    assert len(_tool_calls(slow)) == total
+
+
+def test_busy_is_also_a_gap_in_get_day_full(tmp_path, closing, monkeypatch):
+    monkeypatch.setattr(core, "DAY_PARTS", {"money": ("list_accounts", lambda day: {})})
+    fake = FakeHttp()
+    gw = gateway(tmp_path, HTTP_STANZA.replace('bearer_op_ref = "op://Vault/item/password"\n', ""),
+                 transport_factory=lambda cfg: fake)
+    closing(gw)
+    gw.attach_native(lambda day: {"date": day}, lambda: {"sources": []})
+    gw._gates["money"].pending = core.REMOTE_CALL_THREADS + core.REMOTE_MAX_WAITING
+    error, data = call(gw, "get_day_full", {"day": "2026-12-10"})
+    assert not error and data["live"]["money.list_accounts"] == {"error": "source_unavailable"}
+    assert _tool_calls(fake) == []
+
+
+# --- IMAP-3: lo que el relevo de la bitácora descartó se ve en gateway_status ---------------------------------------
+
+def test_gateway_status_shows_audit_relay_drops(tmp_path, closing):
+    gw = gateway(tmp_path, stdio_stanza("fake", ["get_weather"]))
+    closing(gw)
+    assert "relay_dropped" not in anyio.run(gw.gateway_status)["audit"]
+    gate = threading.Event()
+    stuck = AuditRelay(lambda *args: gate.wait(10), maxsize=1)
+    gw.audit_relay.close()
+    gw.audit_relay = stuck
+    for _ in range(6):
+        stuck("proton.imap_refused:SELECT", "refused")
+    try:
+        audit = anyio.run(gw.gateway_status)["audit"]
+        assert audit["relay_dropped"] == stuck.dropped >= 4 and audit["sealed"] is True
+    finally:
+        gate.set()

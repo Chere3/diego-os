@@ -1,0 +1,14 @@
+# Diego OS: atestación de teams-mcp-ro cada 6 h (y 2 min tras iniciar el gestor de usuario).
+# La frescura configurada en deploy/gateway.toml es 8 h (28800 s).
+[Unit]
+Description=Diego OS: atestación de solo lectura de Microsoft Teams (cada 6 h y al arrancar)
+
+[Timer]
+OnStartupSec=2min
+OnUnitActiveSec=6h
+RandomizedDelaySec=10min
+AccuracySec=1min
+Unit=diego-os-attest-teams.service
+
+[Install]
+WantedBy=timers.target

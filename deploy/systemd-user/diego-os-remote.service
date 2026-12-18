@@ -1,0 +1,180 @@
+# MCP remoto de Diego OS para claude.ai (reemplaza a los conectores "Hermes MCP" y "Proton MCP").
+# Un proceso, dos puertos, ambos en 127.0.0.1 (las aprobaciones pendientes viven en memoria):
+#   127.0.0.1:18799  MCP + OAuth 2.1 + /pending + /health  <- Tailscale Funnel en el nodo propio "diego-os"
+#   127.0.0.1:18798  página de aprobación                  <- `tailscale serve` en zephyr-vps (solo tailnet)
+# Ver docs/diego-os/12-remote.md. NO se instala ni se arranca solo: los pasos de despliegue están en ese doc.
+#
+# Hijos que heredan TODO este sandbox (el gateway los lanza por stdio, cada uno además con su PROPIA capa de Landlock:
+# solo leen su lista explícita, NO escriben ningún archivo, solo conectan a sus puertos TCP, no escuchan y no usan UDP;
+# ver deploy/gateway.toml): proton-mcp (la contraseña del Bridge la lee su LANZADOR del keyring por D-Bus, a través
+# del proxy filtrado de abajo, ANTES de restringirse; el hijo ya no tiene D-Bus ni sockets UNIX; SIN TCP: habla IMAP
+# solo por un socketpair con el proxy de solo lectura del gateway, que es quien conecta a 1143), oralb-kpis-mcp (su SQLite, journal clásico) y hermes-mcp (lee lo de ~/.hermes que se monta abajo
+# y hace GET /health a loopback). smartlife NO se publica aquí (reescribe un archivo junto al token de la service
+# account).
+#
+# Red (Landlock + seccomp, deploy/launchers/landlock_exec.py en el ExecStart): TODO el árbol de procesos (el servidor,
+# age, secret-tool, op y los hijos) solo puede hacer connect() TCP a los puertos de --connect-tcp y bind() TCP a los de
+# --bind-tcp, y --scope lo aísla: ni sockets UNIX abstractos ni señales fuera de su dominio. Lo que Landlock no ve (TCP
+# Fast Open, MPTCP, SCTP, AF_SMC y otras familias, io_uring) lo niega el filtro seccomp del mismo lanzador, que además
+# comprueba todo antes de ejecutar. Puertos: 15432 Postgres (dos_reader), 18882 Diego Money RO, 18787 Alexa, 1143 Bridge
+# (el proxy IMAP del gateway; el hijo proton ya no), 8642/8644 /health de Hermes; 443 (y 53 TCP, por si una respuesta
+# de DNS llega truncada) SOLO para `op read`
+# al arrancar. serve() abre sus dos listeners, lee de 1Password todos los secretos que va a usar, apaga el `op daemon`
+# que op deja corriendo (y mata cualquier otro proceso de este cgroup) y agrega una segunda capa antes de crear hilos y
+# de lanzar hijos: sin 443/53, sin bind() ni listen() (los listeners ya están abiertos: listen() sobre un socket sin
+# bind abriría 0.0.0.0:<efímero>), sin UDP y con el token de la service account escondido; y lo comprueba (78 si no).
+# Landlock de red filtra por PUERTO (un puerto permitido lo es hacia cualquier host). Antes de esa capa UDP sale
+# (DNS de op). Agregar un remoto en otro puerto = agregarlo aquí también (tests/test_remote_server.py compara esta
+# lista con la que serve() deriva de la config).
+#
+# $HOME y /run/user NO se ven (ProtectHome=tmpfs): solo lo que está en BindReadOnlyPaths=/BindPaths=. Así, un hijo
+# o el proceso comprometidos no alcanzan ~/.ssh, ~/.gnupg, ~/.hermes/.env, tokens de otros proyectos ni los
+# sockets de /run/user/1000 (el bus de sesión real ofrece StartTransientUnit = salir del sandbox; el socket privado
+# de systemd; los LocalAPI de tailscaled; gnupg; el agente ssh del keyring; op-daemon). serve() se niega a arrancar
+# (78) si, bajo systemd, alguno de esos sigue visible. Si un hijo truena con FileNotFoundError por una ruta que sí
+# necesita, se agrega aquí (solo lectura) y se documenta por qué.
+[Unit]
+Description=Diego OS remote MCP for claude.ai (127.0.0.1:18799 public via Funnel, 127.0.0.1:18798 approvals)
+Documentation=file:///home/user/proyectos/diego-os/docs/diego-os/12-remote.md
+After=diego-os-postgres.service diego-os-remote-dbus.service
+Wants=diego-os-postgres.service
+# Proxy de D-Bus que solo deja las tres llamadas de lectura de `secret-tool lookup` al Secret Service (lo necesita
+# el lanzador de proton, --prefetch-secret-tool). Sin él, proton no tiene contraseña.
+Requires=diego-os-remote-dbus.service
+# 18798 era la página de aprobación de hermes-mcp: los dos no pueden escuchar a la vez. Arrancar este detiene
+# aquel (y al revés), en vez de quedarse reintentando un bind ocupado.
+Conflicts=hermes-mcp.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I /home/user/proyectos/diego-os/deploy/launchers/landlock_exec.py \
+    --connect-tcp 53,443,1143,8642,8644,15432,18787,18882,18883 --bind-tcp 18798,18799 --scope -- \
+    /home/user/proyectos/diego-os/.venv/bin/python -m diego_os.remote serve --config /home/user/proyectos/diego-os/deploy/remote.toml
+# Página de aprobación: solo atiende sockets de root (uid 0 EXACTO). Dentro de este unit (user namespace con uid_map
+# "1000 1000 1") un /proc/net/tcp abierto aquí muestra a root y a cualquier otro uid (otras cuentas, y los subuid de
+# diego en /etc/subuid, alcanzables con newuidmap) como 65534. El gestor de servicios abre estas dos tablas FUERA de
+# ese namespace y pasa los descriptores (LISTEN_FDNAMES tcp4:tcp6): por ellos se ven los uid reales. Sin ellos,
+# serve() no arranca (78).
+OpenFile=/proc/net/tcp:tcp4:read-only
+OpenFile=/proc/net/tcp6:tcp6:read-only
+Restart=on-failure
+RestartSec=15
+# Espera creciente entre reintentos (15 s → 10 min en 5 pasos): si la contraseña de dos_reader falla para siempre
+# (ítem renombrado, sin acceso a la bóveda), no se martilla 1Password (la service account es la misma de Hermes y
+# tiene cuotas por hora y por día) cada 15 s. Un bearer que falla ya no reinicia nada: solo su namespace queda abajo.
+RestartSteps=5
+RestartMaxDelaySec=10min
+# 78 (EX_CONFIG) = config inválida, sin destinatarios para la bitácora sellada, sin poder sellar, permisos
+# inseguros, sandbox incompleto, Landlock/seccomp sin aplicar o sin la vista del sistema de /proc/net/tcp:
+# reintentar no lo arregla. Un 1 (p. ej. 1Password no respondió al leer la contraseña de arranque, otro proceso que
+# no se fue del cgroup, un puerto ocupado) sí se reintenta.
+RestartPreventExitStatus=78
+TimeoutStopSec=20
+Environment=PYTHONDONTWRITEBYTECODE=1
+# D-Bus: el proxy filtrado (OpenSession/SearchItems/GetSecrets de org.freedesktop.secrets), nunca el bus real.
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/diego-os-remote-dbus/bus
+# Carpeta de ejecución propia y privada (op deja ahí el pidfile y el socket de su `op daemon`, separado del de la
+# sesión de Diego; serve() detiene ese daemon en cuanto precarga los secretos, y mata cualquier otro proceso que quede
+# en el cgroup de este unit antes de la segunda capa).
+Environment=XDG_RUNTIME_DIR=%t/diego-os-remote
+
+# Únicas carpetas escribibles: el almacén OAuth + la bitácora sellada, el caché de esquemas y la carpeta de
+# ejecución. En unidades de usuario StateDirectory/CacheDirectory/RuntimeDirectory son ~/.local/state, ~/.cache y
+# /run/user/1000; systemd las crea 0700 ANTES de montar el sandbox.
+StateDirectory=diego-os-remote
+StateDirectoryMode=0700
+CacheDirectory=diego-os-remote
+CacheDirectoryMode=0700
+RuntimeDirectory=diego-os-remote
+RuntimeDirectoryMode=0700
+UMask=0077
+
+# --- Sistema de archivos: lista PERMITIDA ---
+# /home y /run/user son tmpfs vacíos de solo lectura. Se vuelve a montar SOLO esto:
+ProtectHome=tmpfs
+BindPaths=%S/diego-os-remote %C/diego-os-remote %t/diego-os-remote
+BindReadOnlyPaths=%t/diego-os-remote-dbus
+# Diego OS: código + venv (con deploy/remote.toml y deploy/gateway.toml), su Python base, destinatarios de la
+# bitácora (y las públicas que check_recipients compara), el token de la service account (op read, SOLO al arrancar:
+# la segunda capa de serve() lo esconde) y la config de op (opcional; también escondida después).
+BindReadOnlyPaths=%h/proyectos/diego-os %h/.pyenv/versions/3.12.12 %h/.config/diego-os
+BindReadOnlyPaths=%h/.config/hermes/credentials/op-service-account-token -%h/.config/op
+# kasa (herramientas locales; SQLite con journal clásico, mode=ro).
+BindReadOnlyPaths=%h/.local/share/kasa-energy
+# Atestación "external-file" de money: el JSON que deja `diego-os attest money` (diego-os-attest.timer, fuera de este
+# unit). Solo esa carpeta (0700; el archivo se reemplaza por rename: un bind de CARPETA ve el nuevo), nunca el resto
+# de ~/.local/state/diego-os. Opcional ("-"): si no existe al arrancar, money queda "missing" (no atestiguado) hasta
+# el siguiente arranque. Después de confine() se sigue leyendo (la capa solo esconde el token de 1Password y
+# ~/.config/op; ~/.local es hermano de ~/.config).
+BindReadOnlyPaths=-%h/.local/state/diego-os/attest
+# oralb-kpis-mcp: su backend + venv, su Python base (uv) y SOLO su SQLite (journal clásico, se modifica en su lugar:
+# mismo inodo). NUNCA la carpeta: session.json (refresh token de la nube de Oral-B) y discovery.json se reemplazan por
+# rename, y un InaccessiblePaths= sobre un archivo reemplazado así se desmonta solo (el nuevo quedaría visible).
+BindReadOnlyPaths=%h/proyectos/oralb-kpis/backend %h/.local/share/oralb-kpis/oralb-kpis.db
+BindReadOnlyPaths=-%h/.local/share/uv/python/cpython-3.11-linux-x86_64-gnu -%h/.local/share/uv/python/cpython-3.11.15-linux-x86_64-gnu
+# proton-mcp: proyecto + venv (Python base del sistema) y el certificado TLS del Bridge. mcp-common (.pth de hermes).
+BindReadOnlyPaths=%h/proyectos/proton-mcp %h/proyectos/mcp-common %h/.config/himalaya/proton-bridge-tls
+# hermes-mcp: proyecto + venv y EXACTAMENTE lo que lee (hermes_mcp/sources.py). Nunca ~/.hermes/.env, state.db,
+# memories, sessions, auth.json ni los tokens de Google: no se montan. De cron/ se enmascara deliveries.db, pero NO su
+# -wal/-shm: están en modo WAL y esos archivos aparecen mientras Hermes la tiene abierta (y vuelven a crearse): un
+# InaccessiblePaths= no cubre lo que se crea después. Riesgo residual 17 de docs/diego-os/12-remote.md.
+BindReadOnlyPaths=%h/proyectos/hermes-mcp %h/.hermes/cron
+BindReadOnlyPaths=-%h/.hermes/state/alexa-morning-playback -%h/.hermes/state/alexa-morning-brief -%h/.hermes/state/alexa-evening
+BindReadOnlyPaths=-%h/.hermes/state/whisper-money-finance-freshness.json -%h/.hermes/state/diego-money-update
+BindReadOnlyPaths=-%h/proyectos/career-ops/data -%h/linkedin/metrics
+InaccessiblePaths=-%h/.hermes/cron/deliveries.db
+# ~/.config/diego-os se monta por audit-recipients.txt y las públicas que check_recipients compara, pero tenaz-sshd/
+# guarda la llave PRIVADA de host de tenaz-sshd (y su authorized_keys/sshd_config): oculta entera. (Dentro, la revisión
+# de llaves retenidas no la ve, igual que ~/.ssh; la revisa check-config, que corre fuera, y las huellas fijadas en
+# server.audit_recipient_sha256 impiden usarla igual.)
+InaccessiblePaths=-%h/.config/diego-os/tenaz-sshd
+# Sockets con ruta de servicios de root que este servicio nunca usa (Landlock no restringe connect() a sockets UNIX
+# con ruta): la LocalAPI del tailscaled principal, el bus del sistema y el de ssh-unix-local. /run/systemd queda
+# visible (nss/resolved). serve() se niega a arrancar si los dos primeros aceptan conexiones.
+InaccessiblePaths=-/run/tailscale -/run/dbus -/run/ssh-unix-local
+
+# Recursos (proton-mcp y hermes-mcp tenían 50 % / 300M / 64 tareas cada uno; aquí van sus hijos también).
+CPUQuota=50%
+MemoryMax=400M
+# Lo que hay en memoria (tokens, resultados) nunca va a swap ni a un core dump legible después.
+MemorySwapMax=0
+LimitCORE=0
+TasksMax=96
+Nice=10
+
+# Endurecimiento. En unidades de usuario systemd monta esto con un user namespace propio: los archivos de otros
+# usuarios se ven como nobody (las revisiones de permisos solo aceptan dueño diego para config y destinatarios).
+# Antes de habilitar: `systemd-analyze --user security diego-os-remote`.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# Python (también el del sistema para landlock_exec.py), age (Go), op (Go), secret-tool y los hijos Python no
+# necesitan memoria W+X (ctypes solo llama syscalls, sin callbacks). Si un hijo truena con EPERM en mmap/mprotect,
+# este es el primer sospechoso.
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# landlock_exec.py (ExecStart), serve() y los lanzadores de cada hijo stdio aplican Landlock (no están en
+# @system-service; están en @sandbox).
+SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self
+# AF_UNIX: el proxy de D-Bus (keyring de proton) y el socket de Postgres si algún día se usa; AF_INET/6: loopback
+# (Postgres, Diego Money, Alexa, salud de Hermes, Bridge) y la salida a 1Password (op read, solo al arrancar: ver
+# Landlock arriba).
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# IPAddressDeny=/IPAddressAllow= se IGNORAN en unidades de usuario (verificado 2026-12-13: necesitan BPF del
+# gestor del sistema). Por eso la red se acota con Landlock (por puerto, no por IP; ver arriba).
+KeyringMode=private
+
+[Install]
+WantedBy=default.target

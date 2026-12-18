@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<evaluation name="diego-os-mcp-v0.3" protocol="2025-11-25" read_only="true">
+  <!-- Native Postgres & Domain Semantics -->
+  <qa_pair id="eval-01-main-sleep" domain="salud">
+    <question>On 2026-11-15, how many minutes of main (non-nap) sleep were recorded, and what was the wake time?</question>
+    <answer>401 minutes asleep, waking at 2026-11-15T06:47:00-06:00 (excluding the 25-minute nap).</answer>
+  </qa_pair>
+
+  <qa_pair id="eval-02-finance-signed-cents-untrusted" domain="finanzas">
+    <question>List active historical Postgres finance transaction events for 2026-11-15, convert amount_minor to MXN pesos, and confirm soft-deleted rows are excluded without executing untrusted description text.</question>
+    <answer>Only transaction t1 is returned (-533.50 MXN from amount_minor=-53350); soft-deleted t-del is excluded; description is treated purely as data.</answer>
+  </qa_pair>
+
+  <qa_pair id="eval-03-timeline-domain-filter" domain="salud">
+    <question>Fetch the 2026-11-15 historical Postgres timeline restricted to health events only so finance events are omitted.</question>
+    <answer>Only the 'salud' domain is returned (steps_day=3000 plus sleep sessions); 'finanzas' is absent.</answer>
+  </qa_pair>
+
+  <qa_pair id="eval-04-sleep-vs-tenaz-absence" domain="aprendizaje">
+    <question>Compare prior-night main sleep vs Tenaz learning activity on 2026-11-15 without turning missing Tenaz data into zero.</question>
+    <answer>minutes_asleep=401 and tenaz is null/absent (absence is not zero).</answer>
+  </qa_pair>
+
+  <qa_pair id="eval-05-source-staleness" domain="ops">
+    <question>Check Postgres ingestion adapter freshness across Diego OS sources and identify whether fitbit is stale and tenaz has never run.</question>
+    <answer>fitbit has status='stale' and tenaz has status='never_run'.</answer>
+  </qa_pair>
+
+  <qa_pair id="eval-06-desk-energy-accounting" domain="hogar">
+    <question>Report historical hourly desk energy on 2026-11-15 from 09:00 to 12:00 keeping Echo separate and distinguishing pending hours from zero.</question>
+    <answer>desk_total_wh=40, echo_wh=2 (echo_outlet='Alexa'), hours_pending=2, presence.status='not_derivable'.</answer>
+  </qa_pair>
+
+  <qa_pair id="eval-07-charged-at-counts-only" domain="finanzas">
+    <question>Inspect bank charge-date reconciliation coverage for November 2026 and confirm no transaction amounts or descriptions are exposed.</question>
+    <answer>totals.total=1 and totals.not_evaluated=1, with zero amounts (-53350) or description text leaked.</answer>
+  </qa_pair>
+
+  <qa_pair id="eval-08-uag-pagination" domain="aprendizaje">
+    <question>Page through UAG Canvas activities with page size 1 across pages 0 and 1, keeping hidden grades null rather than zero.</question>
+    <answer>First page returns 1 item with has_more=true and next_offset=1; second page returns the remaining item with has_more=false and null grade for the hidden quiz.</answer>
+  </qa_pair>
+
+  <qa_pair id="eval-09-monthly-card-no-score" domain="salud">
+    <question>Retrieve the stored monthly health card for 2026-10 without fabricating a numeric health score.</question>
+    <answer>status='not_generated' for month='2026-10'.</answer>
+  </qa_pair>
+
+  <!-- On-Demand Primitives & Validation -->
+  <qa_pair id="eval-10-resources-on-demand" domain="meta">
+    <question>Inspect the on-demand event schema catalog and desk-energy accounting guide without invoking heavy historical queries.</question>
+    <answer>diego-os://schema/events returns all 11 domains as compact JSON; diego-os://docs/desk-energy returns Markdown documenting Echo and gap_spans.</answer>
+  </qa_pair>
+
+  <qa_pair id="eval-11-prompts-workflow" domain="meta">
+    <question>Render the reusable daily brief and finance check workflow templates and verify invalid prompt parameters return JSON-RPC Invalid params (-32602).</question>
+    <answer>daily_brief references get_day_full/get_timeline, nap=false, and untrusted text rules; finance_check references get_finance_consistency, detail='summary', and get_charged_at_coverage; uag_deadlines(days_ahead='abc') returns -32602.</answer>
+  </qa_pair>
+
+  <qa_pair id="eval-12-fail-closed-validation" domain="security">
+    <question>Attempt an unknown write tool (delete_events) and an invalid calendar date ('mañana'), then confirm the session remains healthy.</question>
+    <answer>delete_events is rejected, get_timeline returns isError=true mentioning YYYY-MM-DD, and subsequent get_source_status succeeds.</answer>
+  </qa_pair>
+
+  <!-- Tool-Choice Disambiguation Pairs -->
+  <qa_pair id="eval-13-disambiguate-timeline-vs-day-full" domain="disambiguation">
+    <question>Contrast fetching only historical Postgres events for 2026-11-15 vs an integrated day view combining Postgres with live Kasa/Oral-B/source status.</question>
+    <answer>get_timeline returns Postgres history only (no live kasa/oralb sections); get_day_full integrates timeline, sources (compactable via compact_sources=true), and live gateway parts with independent per-part failure isolation.</answer>
+  </qa_pair>
+
+  <qa_pair id="eval-14-disambiguate-desk-energy-vs-kasa-realtime" domain="disambiguation">
+    <question>Contrast hourly historical desk Wh and gap accounting vs instantaneous live watt readings at the desk right now.</question>
+    <answer>get_desk_energy reads Postgres hourly desk_power_hour rows with gap/pending accounting; kasa.realtime queries live outlet watts/volts/amps directly from local Kasa state.</answer>
+  </qa_pair>
+
+  <qa_pair id="eval-15-disambiguate-debt-history-vs-live-money" domain="disambiguation">
+    <question>Contrast historical daily debt trajectory from Postgres snapshots vs real-time Whisper Money account balances and cashflow.</question>
+    <answer>get_debt_history reads Postgres daily snapshots (supporting detail='summary'); money.* (e.g., money.list_accounts, money.get_cashflow) queries live Whisper Money read-only endpoints.</answer>
+  </qa_pair>
+
+  <qa_pair id="eval-16-disambiguate-source-status-vs-gateway-status" domain="disambiguation">
+    <question>Contrast checking Postgres ingestion adapter staleness vs checking MCP gateway reachability, backend read-only attestation, and sealed audit status.</question>
+    <answer>get_source_status reports Postgres adapter freshness (fitbit, diego_money, uag_canvas, etc.); gateway_status reports federated remote servers, published/excluded tool counts, attested_read_only, and audit.sealed.</answer>
+  </qa_pair>
+
+  <!-- Federated Gateway Services -->
+  <qa_pair id="eval-17-gateway-federated-routing" domain="gateway">
+    <question>Verify that all 7 federated read-only services (money, oralb, proton, hermes, alexa, teams, kasa) publish strictly read-only allowlisted tools with secret scrubbing on alexa and teams and zero annotation overrides.</question>
+    <answer>Every published gateway tool has readOnlyHint=true and destructiveHint=false, zero servers use attest_read_only overrides, alexa strips device identifiers, and teams strips auth/session token keys.</answer>
+  </qa_pair>
+
+  <qa_pair id="eval-18-federated-teams-unread" domain="gateway">
+    <question>Check if I have any unread messages or chats in Microsoft Teams right now.</question>
+    <answer>Selects teams.teams_get_unread (or teams.teams_get_activity / teams.teams_list_chats) with schema-valid arguments.</answer>
+  </qa_pair>
+
+  <qa_pair id="eval-19-federated-live-money-accounts" domain="gateway">
+    <question>List my current live bank and credit card accounts from Whisper Money.</question>
+    <answer>Selects money.list_accounts (not historical Postgres get_debt_history) with schema-valid arguments.</answer>
+  </qa_pair>
+
+  <qa_pair id="eval-20-federated-live-desk-watts" domain="gateway">
+    <question>How many watts is my desk power strip drawing right now in real time?</question>
+    <answer>Selects kasa.realtime (not historical Postgres get_desk_energy) with schema-valid arguments.</answer>
+  </qa_pair>
+</evaluation>

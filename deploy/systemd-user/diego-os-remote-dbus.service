@@ -1,0 +1,58 @@
+# Proxy del bus de sesión para diego-os-remote: SOLO deja pasar las TRES llamadas de solo lectura al Secret Service
+# (org.freedesktop.secrets) que hace `secret-tool lookup application himalaya account proton` (proton-mcp lee así la
+# contraseña del Bridge). El servicio remoto no ve el bus real (su ProtectHome=tmpfs esconde /run/user/1000): en el
+# bus real, org.freedesktop.systemd1 ofrece StartTransientUnit, que a un hijo comprometido le daría un proceso fuera
+# del sandbox.
+#
+# Las reglas salen de libsecret 0.21.7 (secret-tool lookup → secret_password_lookup → secret_service_lookup) y se
+# verificaron llamada por llamada con `xdg-dbus-proxy --log` contra un gnome-keyring desechable (bus privado; ver
+# tests/test_landlock.py::test_dbus_proxy_rules_allow_the_lookup_and_nothing_that_writes):
+#   1. Service.OpenSession  en /org/freedesktop/secrets: sesión para recibir el secreto (dh-ietf1024-sha256-aes128-…
+#      o "plain"). La sesión se cierra sola cuando el cliente se desconecta (libsecret no llama Session.Close).
+#   2. Service.SearchItems  en /org/freedesktop/secrets: rutas de los ítems con esos atributos.
+#   3. Service.GetSecrets   en /org/freedesktop/secrets: el secreto de esos ítems, cifrado para la sesión.
+# Todo lo demás recibe AccessDenied del proxy:
+#   - Properties.GetAll en /org/freedesktop/secrets: GDBusProxy lo pide al crearse e IGNORA el error (la búsqueda no
+#     usa propiedades). Negado: lista de colecciones = metadatos que no hacen falta.
+#   - Service.Unlock y Prompt.Prompt: libsecret solo los llama si el ítem está BLOQUEADO; sin pantalla no hay prompt
+#     que contestar, así que el resultado es el mismo (proton sin contraseña) y un hijo no puede pedir desbloqueos.
+#   - Item.GetSecret, Properties.Get/Set, ReadAlias, CreateItem, Item.Delete, Collection.*, SetSecret, Lock,
+#     ChangeLock, CreateCollection: nada de crear, cambiar, borrar ni bloquear (probado: store, clear y lock fallan).
+# Lo que NO se puede filtrar: SearchItems + GetSecrets no admiten filtro por argumentos, así que quien llegue a este
+# socket (un hijo comprometido dentro de diego-os-remote) puede LEER cualquier otro secreto DESBLOQUEADO del keyring
+# por sus atributos; escribir, borrar, crear o desbloquear, no.
+# Lo arranca y lo detiene diego-os-remote.service (Requires=/PartOf=). Ver docs/diego-os/12-remote.md.
+[Unit]
+Description=Filtered session-bus proxy for diego-os-remote (Secret Service lookups only)
+Documentation=file:///home/user/proyectos/diego-os/docs/diego-os/12-remote.md
+PartOf=diego-os-remote.service
+StopWhenUnneeded=yes
+
+[Service]
+Type=exec
+RuntimeDirectory=diego-os-remote-dbus
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/xdg-dbus-proxy unix:path=%t/bus %t/diego-os-remote-dbus/bus --filter \
+    --call=org.freedesktop.secrets=org.freedesktop.Secret.Service.OpenSession@/org/freedesktop/secrets \
+    --call=org.freedesktop.secrets=org.freedesktop.Secret.Service.SearchItems@/org/freedesktop/secrets \
+    --call=org.freedesktop.secrets=org.freedesktop.Secret.Service.GetSecrets@/org/freedesktop/secrets
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX

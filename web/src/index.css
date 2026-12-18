@@ -1,0 +1,37 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 40 20% 98%; --foreground: 240 10% 9%;
+    --card: 0 0% 100%; --card-foreground: 240 10% 9%;
+    --primary: 199 89% 42%; --primary-foreground: 0 0% 100%;
+    --secondary: 240 5% 94%; --secondary-foreground: 240 6% 12%;
+    --muted: 240 5% 95%; --muted-foreground: 240 4% 44%;
+    --accent: 240 5% 94%; --accent-foreground: 240 6% 12%;
+    --border: 240 6% 90%; --input: 240 6% 90%; --ring: 199 89% 42%;
+    --chart-1: 199 89% 46%; --chart-2: 158 64% 40%; --chart-3: 258 70% 60%; --chart-4: 38 92% 48%; --chart-5: 330 70% 55%;
+    --ok: 158 64% 36%; --warn: 35 90% 42%; --bad: 0 70% 50%;
+    --radius: 1rem;
+  }
+  .dark {
+    --background: 240 10% 4%; --foreground: 0 0% 96%;
+    --card: 240 8% 7%; --card-foreground: 0 0% 96%;
+    --primary: 199 89% 60%; --primary-foreground: 240 10% 6%;
+    --secondary: 240 5% 12%; --secondary-foreground: 0 0% 96%;
+    --muted: 240 5% 12%; --muted-foreground: 240 5% 62%;
+    --accent: 240 5% 14%; --accent-foreground: 0 0% 96%;
+    --border: 240 5% 15%; --input: 240 5% 17%; --ring: 199 89% 60%;
+    --chart-1: 199 89% 62%; --chart-2: 158 64% 56%; --chart-3: 258 85% 74%; --chart-4: 43 96% 60%; --chart-5: 330 80% 70%;
+    --ok: 158 64% 56%; --warn: 38 92% 60%; --bad: 0 80% 66%;
+  }
+  * { @apply border-border; }
+  body { @apply bg-background text-foreground antialiased; font-feature-settings: "cv11", "ss01"; }
+  .tabular { font-variant-numeric: tabular-nums; }
+}
+
+/* Recharts: tipografía y ejes acordes al tema */
+.recharts-cartesian-axis-tick-value { fill: hsl(var(--muted-foreground)); font-size: 11px; }
+.recharts-cartesian-grid line { stroke: hsl(var(--border)); }
+.recharts-tooltip-cursor { fill: hsl(var(--muted) / 0.6); }

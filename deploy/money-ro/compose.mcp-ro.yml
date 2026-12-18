@@ -1,0 +1,50 @@
+# Diego Money, fase 2: instancia MCP de SOLO LECTURA (diego-money-mcp-ro). NO aplicada: ver README.md.
+# La levanta y la baja diego-money-mcp-ro.service (user unit) con podman-compose; la pila principal
+# (whisper-money-diego, compose.private.yml) no se toca.
+#
+# - Imagen: la MISMA de la app principal, por DIGEST. WM_MCP_RO_IMAGE lo escribe mcp-ro-prestart.sh desde
+#   compose.private.yml (exactamente una línea image: …@sha256:…); sin él, podman-compose se niega a arrancar.
+# - Puerto: SOLO 127.0.0.1:18882. NUNCA detrás de `tailscale serve` ni Funnel (el gateway y Hermes son locales).
+# - Base: la MISMA MySQL (red externa whisper-money-diego_default) con el usuario wm_mcp_ro (create-user.sql):
+#   SELECT + UPDATE(last_used_at, updated_at) de personal_access_tokens. Esa es la frontera real.
+# - Sin el volumen de la app principal (llaves de Passport, laravel.log): /app/storage es tmpfs.
+# - Arranque propio, montado de solo lectura: mcp-ro-entrypoint.sh (sin migrate ni passport:keys) y
+#   mcp-ro-supervisord.conf (nginx + php-fpm + redis; sin colas, scheduler ni SSR).
+# - Variables (con secretos) en $XDG_RUNTIME_DIR/diego-money-mcp-ro.env (0600): `op inject` en ExecStartPre, se
+#   borra en ExecStopPost. Ojo: mientras el contenedor exista, podman guarda su entorno en su almacén (igual que la
+#   pila principal); ExecStop hace `down`, que lo elimina.
+# - Registros: archivo propio del contenedor (k8s-file, tope de 1 MB) en vez de journald (el de podman por omisión):
+#   no quedan en el journal persistente y `down` los borra. `podman logs diego-money-mcp-ro` sigue funcionando.
+name: diego-money-mcp-ro
+
+services:
+  mcp-ro:
+    container_name: diego-money-mcp-ro
+    image: ${WM_MCP_RO_IMAGE:?WM_MCP_RO_IMAGE no definido (lo escribe mcp-ro-prestart.sh)}
+    ports:
+      - "127.0.0.1:18882:80"
+    env_file:
+      - ${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR no definido}/diego-money-mcp-ro.env
+    environment:
+      DB_HOST: mysql
+      DB_PORT: "3306"
+    entrypoint: ["/bin/bash", "/mcp-ro/entrypoint.sh"]
+    volumes:
+      - ./mcp-ro-entrypoint.sh:/mcp-ro/entrypoint.sh:ro
+      - ./mcp-ro-supervisord.conf:/mcp-ro/supervisord.conf:ro
+    tmpfs:
+      - /app/storage:rw,nosuid,nodev,noexec,size=64m,mode=0775
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: k8s-file
+      options:
+        max-size: 1mb
+    networks:
+      - whisper
+    restart: unless-stopped
+
+networks:
+  whisper:
+    name: whisper-money-diego_default
+    external: true

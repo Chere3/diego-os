@@ -1,0 +1,21 @@
+[Unit]
+Description=Diego OS read-only API (127.0.0.1:18794)
+Documentation=file:///home/user/proyectos/diego-os/docs/diego-os/05-operation.md
+After=diego-os-postgres.service
+Wants=diego-os-postgres.service
+
+[Service]
+Type=exec
+ExecStart=/home/user/proyectos/diego-os/.venv/bin/diego-os-api --host 127.0.0.1 --port 18794
+Restart=on-failure
+RestartSec=15
+# Endurecimiento: no necesita escribir nada.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=
+UMask=0077
+
+[Install]
+WantedBy=default.target

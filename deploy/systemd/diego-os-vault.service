@@ -1,0 +1,23 @@
+[Unit]
+Description=Diego OS encrypted vault (LUKS2 file container at /srv/diego-os)
+Documentation=file:///home/user/proyectos/diego-os/docs/diego-os/03-encryption.md
+Wants=network-online.target
+# After user@1000: al boot no retrasa los servicios de diego (Hermes); al apagar se cierra ANTES,
+# así que su ExecStop todavía puede detener Postgres limpiamente.
+After=network-online.target local-fs.target user@1000.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=diego-os-vault
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/libexec/diego-os-vault open
+ExecStop=/usr/local/libexec/diego-os-vault close
+# Si 1Password o la red no responden al boot, reintenta cada minuto.
+Restart=on-failure
+RestartSec=60
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

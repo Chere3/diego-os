@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="400" viewBox="0 0 1280 400" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#09090b"/>
+      <stop offset="1" stop-color="#14141c"/>
+    </linearGradient>
+    <linearGradient id="logo" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#a78bfa"/>
+    </linearGradient>
+    <radialGradient id="glow1" cx="0.85" cy="0.2" r="0.5">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="0.7" cy="0.95" r="0.45">
+      <stop offset="0" stop-color="#a78bfa" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#a78bfa" stop-opacity="0"/>
+    </radialGradient>
+    <style>
+      .chip { fill:#18181b; stroke:#2a2a30; }
+      .ct { fill:#e4e4e7; font-size:15px; font-weight:500; }
+    </style>
+  </defs>
+  <rect width="1280" height="400" fill="url(#bg)"/>
+  <rect width="1280" height="400" fill="url(#glow1)"/>
+  <rect width="1280" height="400" fill="url(#glow2)"/>
+
+  <!-- event-log motif -->
+  <g opacity="0.9">
+    <g transform="translate(820 70)">
+      <rect width="400" height="260" rx="18" fill="#111114" stroke="#26262b"/>
+      <text x="22" y="36" fill="#71717a" font-size="12" letter-spacing="1.5" font-weight="600">EVENTS · TODAY</text>
+      <g font-size="13" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace">
+        <circle cx="30" cy="66" r="5" fill="#34d399"/><text x="46" y="71" fill="#d4d4d8">06:47  fitbit.sleep_session  401 min</text>
+        <circle cx="30" cy="96" r="5" fill="#34d399"/><text x="46" y="101" fill="#d4d4d8">07:10  fitbit.workout  pesas 55 min</text>
+        <circle cx="30" cy="126" r="5" fill="#38bdf8"/><text x="46" y="131" fill="#d4d4d8">09:00  kasa.energy  412 Wh</text>
+        <circle cx="30" cy="156" r="5" fill="#f59e0b"/><text x="46" y="161" fill="#d4d4d8">13:00  money.transaction  −$320</text>
+        <circle cx="30" cy="186" r="5" fill="#a78bfa"/><text x="46" y="191" fill="#d4d4d8">18:30  uag.assignment  submitted</text>
+        <circle cx="30" cy="216" r="5" fill="#52525b"/><text x="46" y="221" fill="#71717a">--:--  tenaz  absent ≠ 0</text>
+      </g>
+    </g>
+  </g>
+
+  <!-- title -->
+  <rect x="64" y="84" width="64" height="64" rx="16" fill="url(#logo)"/>
+  <text x="96" y="128" text-anchor="middle" fill="#09090b" font-size="32" font-weight="800">D</text>
+  <text x="148" y="132" fill="#fafafa" font-size="52" font-weight="800" letter-spacing="-1">Diego OS</text>
+  <text x="64" y="196" fill="#d4d4d8" font-size="24" font-weight="500">A personal operating record: one event log for health,</text>
+  <text x="64" y="228" fill="#d4d4d8" font-size="24" font-weight="500">money, learning and home, read-only by construction.</text>
+
+  <g transform="translate(64 272)">
+    <rect width="176" height="38" rx="19" class="chip"/><text x="88" y="25" text-anchor="middle" class="ct">MCP · stdio + remote</text>
+    <rect x="188" width="150" height="38" rx="19" class="chip"/><text x="263" y="25" text-anchor="middle" class="ct">MCP gateway</text>
+    <rect x="350" width="180" height="38" rx="19" class="chip"/><text x="440" y="25" text-anchor="middle" class="ct">Landlock + seccomp</text>
+    <rect x="542" width="150" height="38" rx="19" class="chip"/><text x="617" y="25" text-anchor="middle" class="ct">sealed audit</text>
+  </g>
+  <g transform="translate(64 322)">
+    <rect width="150" height="38" rx="19" class="chip"/><text x="75" y="25" text-anchor="middle" class="ct">Postgres + LUKS</text>
+    <rect x="162" width="150" height="38" rx="19" class="chip"/><text x="237" y="25" text-anchor="middle" class="ct">OAuth 2.1</text>
+    <rect x="324" width="176" height="38" rx="19" class="chip"/><text x="412" y="25" text-anchor="middle" class="ct">React dashboard</text>
+  </g>
+</svg>

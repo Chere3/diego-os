@@ -1,0 +1,37 @@
+#!/bin/bash
+# Abre/cierra el volumen cifrado de Diego OS (contenedor LUKS2 en un archivo).
+# Lo corre root vía diego-os-vault.service. La clave sale de 1Password por una tubería: nunca toca disco.
+# Instalado en /usr/local/libexec/diego-os-vault (propiedad de root: un proceso de diego no puede cambiar lo que root corre).
+set -euo pipefail
+
+IMG=/var/lib/diego-os/vault.img
+MAPPER=diego-os
+MNT=/srv/diego-os
+TOKEN_FILE=/home/user/.config/hermes/credentials/op-service-account-token
+PASSPHRASE_REF="op://Hermes Automation/Diego OS/vault_passphrase"
+PG_UNIT=diego-os-postgres.service
+
+user_systemctl() { systemctl --machine=diego@.host --user "$@"; }
+
+passphrase() {
+  # HOME aislado para que `op` no escriba config en /root.
+  HOME="${RUNTIME_DIRECTORY:-/run/diego-os-vault}" OP_SERVICE_ACCOUNT_TOKEN="$(cat "$TOKEN_FILE")" \
+    /usr/bin/op read --no-newline "$PASSPHRASE_REF"
+}
+
+case "${1:-}" in
+  open)
+    if [ ! -e "/dev/mapper/$MAPPER" ]; then
+      passphrase | cryptsetup open --type luks2 --key-file=- "$IMG" "$MAPPER"
+    fi
+    mountpoint -q "$MNT" || mount -o noatime,nodev,nosuid,noexec "/dev/mapper/$MAPPER" "$MNT"
+    user_systemctl start --no-block "$PG_UNIT" || echo "no pude arrancar $PG_UNIT (se reintenta a mano)" >&2
+    ;;
+  close)
+    user_systemctl stop "$PG_UNIT" || true
+    if mountpoint -q "$MNT"; then umount "$MNT"; fi
+    if [ -e "/dev/mapper/$MAPPER" ]; then cryptsetup close "$MAPPER"; fi
+    ;;
+  *)
+    echo "uso: $0 open|close" >&2; exit 2 ;;
+esac
