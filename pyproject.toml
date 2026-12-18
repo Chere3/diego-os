@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6", "httpx==0.28.1"]
+dev = ["pytest>=8", "ruff>=0.6", "httpx==0.29.0"]
 
 [project.urls]
 Homepage = "https://github.com/Chere3/diego-os"
