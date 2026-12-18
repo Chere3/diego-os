@@ -1,11 +1,30 @@
+# Versions are pinned on purpose (the MCP stack shares them). Dependabot proposes one grouped PR per
+# ecosystem per month, minor and patch only; major upgrades are done by hand with the rest of the stack.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: monthly }
+    groups:
+      actions: { patterns: ["*"] }
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: pip
     directory: /
     schedule: { interval: monthly }
+    open-pull-requests-limit: 2
+    groups:
+      python: { patterns: ["*"] }
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: npm
     directory: /web
     schedule: { interval: monthly }
+    open-pull-requests-limit: 2
+    groups:
+      web: { patterns: ["*"] }
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
