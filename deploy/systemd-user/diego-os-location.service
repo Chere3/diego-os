@@ -1,0 +1,89 @@
+# Diego OS · Places: WRITE-ONLY ingest of end-to-end encrypted locations (127.0.0.1:18795).
+#
+# Receives ciphertext and appends it to /srv/diego-os/location (LUKS volume). It never sees a coordinate: the phone
+# (OwnTracks, "Encryption key") and the browser encrypt with the Places key, which lives in Diego's PERSONAL vault. A
+# plaintext message is rejected (422) without being written. There is not a single route that reads. See
+# docs/diego-os/13-places.md.
+#
+#   POST /owntracks          phone token (Basic; ~/.config/diego-os/location-ingest-token, 0600)
+#   POST /blob/{import,labels}  dashboard token (Bearer, the same as the API's): encrypted imports and labels
+#
+# Exposure: the main node's `tailscale serve`, path /os/ingest → http://127.0.0.1:18795 (tailnet only, never
+# Funnel; it also rejects Tailscale-Funnel-Request).
+#
+# Network: the outer layer (landlock_exec.py) allows 18890 (Connect) and 53/443 ONLY to read 1Password at startup.
+# serve() adds another layer with NO connect(), no bind()/listen() (the listener is already open), no UDP and with the
+# 1Password tokens (service account and Connect) hidden, and checks it (78 if it did not take). This process talks
+# to no one: it only receives and writes.
+#
+# Install: cp deploy/systemd-user/diego-os-location.service ~/.config/systemd/user/
+#          systemctl --user daemon-reload && systemctl --user enable --now diego-os-location
+[Unit]
+Description=Diego OS Places: write-only ingest of end-to-end encrypted locations (127.0.0.1:18795)
+Documentation=file:///home/user/proyectos/diego-os/docs/diego-os/13-places.md
+RequiresMountsFor=/srv/diego-os
+
+[Service]
+Type=exec
+ExecStartPre=/usr/bin/mountpoint -q /srv/diego-os
+ExecStart=/usr/bin/python3 -I /home/user/proyectos/diego-os/deploy/launchers/landlock_exec.py \
+    --connect-tcp 53,443,18890 --bind-tcp 18795 --scope -- \
+    /home/user/proyectos/diego-os/.venv/bin/diego-os-location --store /srv/diego-os/location serve \
+    --host 127.0.0.1 --port 18795
+Restart=on-failure
+RestartSec=15
+RestartSteps=5
+RestartMaxDelaySec=10min
+RestartPreventExitStatus=78
+TimeoutStopSec=20
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=XDG_RUNTIME_DIR=%t/diego-os-location
+RuntimeDirectory=diego-os-location
+RuntimeDirectoryMode=0700
+UMask=0077
+
+# --- Filesystem: ALLOW list ---
+ProtectHome=tmpfs
+BindPaths=%t/diego-os-location
+# Code, venv and its base Python; the phone token (0600) is the only thing it reads from ~/.config/diego-os.
+BindReadOnlyPaths=%h/proyectos/diego-os %h/.pyenv/versions/3.12.12
+BindReadOnlyPaths=-%h/.config/diego-os/location-ingest-token
+# 1Password: only at startup (the inner layer hides it afterwards).
+BindReadOnlyPaths=%h/.config/hermes/credentials/op-service-account-token -%h/.config/op
+# 1Password Connect first (127.0.0.1:18890; it does not use up the service account's daily limit).
+BindReadOnlyPaths=-%h/.config/hermes/credentials/op-connect-token
+# The only thing it writes: the ciphertext store inside the LUKS volume.
+TemporaryFileSystem=/srv/diego-os:ro
+BindPaths=/srv/diego-os/location
+InaccessiblePaths=-/run/tailscale -/run/dbus -/run/ssh-unix-local
+
+CPUQuota=25%
+MemoryMax=200M
+MemorySwapMax=0
+LimitCORE=0
+TasksMax=32
+Nice=10
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+KeyringMode=private
+
+[Install]
+WantedBy=default.target

@@ -1,8 +1,8 @@
-"""MCP remoto (remote/server.py): las dos apps ASGI de punta a punta, sin red ni servicios reales.
+"""Remote MCP (remote/server.py): both ASGI apps end to end, with no network or real services.
 
-- Gateway de prueba: tests/fake_mcp_server.py por stdio + kasa local sobre un SQLite temporal.
-- Bitácora sellada con la identidad age desechable de la sesión (conftest.audit_keys), nunca la llave de Diego.
-- Postgres efímero (conftest) solo donde se llaman herramientas nativas.
+- Test gateway: tests/fake_mcp_server.py over stdio + local kasa on a temporary SQLite.
+- Audit log sealed to the session's throwaway age identity (conftest.audit_keys), never Diego's key.
+- Ephemeral Postgres (conftest) only where native tools are called.
 """
 
 from __future__ import annotations
@@ -46,8 +46,8 @@ FAKE_TOOLS = ["get_weather", "list_items", "delete_item", "quiet_mutation", "set
 MCP_HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 CLAUDE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 NO_DB = "postgresql://invalid"
-# El tailscaled de root, para las pruebas con TestClient: el dueño del socket del par "es root". La revisión real
-# (/proc/net/tcp) tiene sus propias pruebas con sockets de verdad en test_remote_consent.py.
+# Root's tailscaled, for the TestClient tests: the peer socket's owner "is root". The real check (/proc/net/tcp)
+# has its own tests with real sockets in test_remote_consent.py.
 ROOT_PEER = {"consent_peer_uid": lambda client, server: 0}
 
 
@@ -64,12 +64,12 @@ def toml_value(value) -> str:
 
 
 def key_pins(audit_keys) -> list[str]:
-    """Huella de la llave desechable de la sesión (server.audit_recipient_sha256 de las pruebas)."""
+    """Fingerprint of the session's throwaway key (the tests' server.audit_recipient_sha256)."""
     return sealed_log.recipient_fingerprints(audit_keys.recipients) or ["0" * 64]
 
 
 def write_remote(tmp_path: Path, audit_keys, **sections) -> Path:
-    """remote.toml de prueba; sections={"server": {...}} reemplaza o agrega claves (None las quita)."""
+    """Test remote.toml; sections={"server": {...}} replaces or adds keys (None removes them)."""
     gw = tmp_path / "gw" / "gateway.toml"
     if not gw.exists():
         gw = write_config(tmp_path / "gw", stdio_stanza("fake", FAKE_TOOLS), extra=kasa_extra(kasa_db(tmp_path)))
@@ -103,7 +103,7 @@ def write_remote(tmp_path: Path, audit_keys, **sections) -> Path:
 
 @pytest.fixture()
 def remote(tmp_path, audit_keys):
-    """Config de prueba + build(); cierra los gateways al final."""
+    """Test config + build(); closes the gateways at the end."""
     audit_keys.require()
     built: list[server.RemoteApps] = []
 
@@ -138,8 +138,8 @@ def public_client(apps: server.RemoteApps) -> TestClient:
 
 
 def consent_client(apps: server.RemoteApps, peer=TAILNET_PEER) -> TestClient:
-    """Como llega por `tailscale serve`: el par TCP es loopback (el tailscaled de root) y la IP del tailnet viaja en
-    X-Forwarded-For."""
+    """As it arrives through `tailscale serve`: the TCP peer is loopback (root's tailscaled) and the tailnet IP
+    travels in X-Forwarded-For."""
     return TestClient(apps.consent_app, base_url=APPROVAL.rstrip("/"), client=("127.0.0.1", 40000),
                       headers={"X-Forwarded-For": peer[0]}, follow_redirects=False)
 
@@ -158,8 +158,8 @@ def register(http: TestClient, **overrides) -> dict:
 
 
 def issue_token(provider, client_id: str = "client-" + "x" * 24, *, resource: str = RESOURCE) -> str:
-    """Token de acceso escrito directo en el almacén (solo su hash), para pruebas que no repiten el flujo. Registra
-    un cliente mínimo con ese id si no existe (load_access_token exige que el cliente siga registrado)."""
+    """Access token written straight into the store (only its hash), for tests that do not repeat the flow.
+    Registers a minimal client with that id if missing (load_access_token requires the client to stay registered)."""
     token = secrets.token_urlsafe(32)
     with provider.store.edit() as d:
         d["clients"].setdefault(client_id, {"created_at": int(time.time()), "info": {
@@ -172,8 +172,8 @@ def issue_token(provider, client_id: str = "client-" + "x" * 24, *, resource: st
 
 
 def connect(http: TestClient, approvals: TestClient, creds: dict | None = None) -> tuple[dict, dict]:
-    """El flujo de claude.ai de punta a punta: register → authorize (cookie de espera) → Diego escribe el código en
-    la página del tailnet → /pending entrega el código → /token. Devuelve (credenciales, tokens)."""
+    """The claude.ai flow end to end: register -> authorize (wait cookie) -> Diego types the code on the tailnet
+    page -> /pending delivers the code -> /token. Returns (credentials, tokens)."""
     creds = creds or register(http)
     verifier, challenge = pkce()
     authorize = http.get("/authorize", params={
@@ -182,7 +182,7 @@ def connect(http: TestClient, approvals: TestClient, creds: dict | None = None) 
     assert authorize.status_code == 302, authorize.text
     pending_path = authorize.headers["location"].removeprefix(PUBLIC)
     waiting = http.get(pending_path)
-    ref = re.search(r"Solicitud pendiente ([0-9A-F]{6})", waiting.text).group(1)
+    ref = re.search(r"Pending request ([0-9A-F]{6})", waiting.text).group(1)
     index = approvals.get("/", headers={"Tailscale-User-Login": LOGIN})
     txn = re.search(r"name=txn value='([^']+)'", index.text).group(1)
     csrf = re.search(r"name=csrf value='([^']+)'", index.text).group(1)
@@ -207,7 +207,7 @@ def sse_messages(response) -> list[dict]:
 
 
 class McpSession:
-    """Cliente MCP mínimo por streamable HTTP (lo que hace claude.ai), con el bearer OAuth."""
+    """Minimal MCP client over streamable HTTP (what claude.ai does), with the OAuth bearer."""
 
     def __init__(self, http: TestClient, token: str):
         self.http, self.headers, self.next_id = http, {**MCP_HEADERS, "Authorization": f"Bearer {token}"}, 0
@@ -227,7 +227,7 @@ class McpSession:
         return replies[0]
 
     def start(self) -> dict:
-        """initialize + notifications/initialized; guarda el id de sesión y la versión para lo que sigue."""
+        """initialize + notifications/initialized; keeps the session id and version for what follows."""
         self.next_id += 1
         response = self.post({"jsonrpc": "2.0", "id": self.next_id, "method": "initialize",
                               "params": {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -276,23 +276,23 @@ def test_full_oauth_flow_then_tools_over_streamable_http(dsns, remote):
         assert authorize.status_code == 302
         pending_path = authorize.headers["location"].removeprefix(PUBLIC)
         assert pending_path.startswith("/pending?") and "code=" not in pending_path and "w=" not in pending_path
-        assert "httponly" in authorize.headers["set-cookie"].lower()     # el token de espera va en una cookie
+        assert "httponly" in authorize.headers["set-cookie"].lower()     # the wait token goes in a cookie
         waiting = http.get(pending_path)
-        assert waiting.status_code == 200 and "<form" not in waiting.text  # el puerto público no aprueba nada
-        ref = re.search(r"Solicitud pendiente ([0-9A-F]{6})", waiting.text).group(1)
-        assert TestClient(apps.app, base_url=PUBLIC).get(pending_path).status_code == 410  # otro navegador: nada
+        assert waiting.status_code == 200 and "<form" not in waiting.text  # the public port approves nothing
+        ref = re.search(r"Pending request ([0-9A-F]{6})", waiting.text).group(1)
+        assert TestClient(apps.app, base_url=PUBLIC).get(pending_path).status_code == 410  # another browser: nothing
 
-        # Diego aprueba en la página del tailnet (tailscale serve pone Tailscale-User-Login) escribiendo el código.
+        # Diego approves on the tailnet page (tailscale serve sets Tailscale-User-Login) by typing the code.
         index = approvals.get("/", headers={"Tailscale-User-Login": LOGIN})
         assert index.status_code == 200
         txn = re.search(r"name=txn value='([^']+)'", index.text).group(1)
         csrf = re.search(r"name=csrf value='([^']+)'", index.text).group(1)
         assert approvals.get("/", headers={"Tailscale-User-Login": "intruso@github"}).status_code == 403
-        # Otro nodo sin tags de Diego (p. ej. el de Funnel, clonado): mismo login, IP fuera de allowed_peers.
+        # Another untagged node of Diego's (e.g. the Funnel one, cloned): same login, IP outside allowed_peers.
         assert consent_client(apps, ("100.100.10.4", 1)).get("/", headers={"Tailscale-User-Login": LOGIN}
                                                              ).status_code == 403
         assert approvals.get("/", headers={"Tailscale-User-Login": LOGIN, "Host": "attacker.example:18798"}
-                             ).status_code == 403                     # rebinding de DNS: Host ajeno
+                             ).status_code == 403                     # DNS rebinding: foreign Host
         decided = approvals.post("/decide", data={"txn": txn, "csrf": csrf, "decision": "approve", "code": ref},
                                  headers={"Tailscale-User-Login": LOGIN})
         assert decided.status_code == 200 and "code=" not in decided.text
@@ -309,11 +309,11 @@ def test_full_oauth_flow_then_tools_over_streamable_http(dsns, remote):
         mcp = McpSession(http, access)
         init = mcp.start()["result"]
         assert init["serverInfo"]["name"] == "diego-os"
-        assert "<namespace>__<herramienta>" in init["instructions"] and " kasa__*:" in init["instructions"]
+        assert "<namespace>__<tool>" in init["instructions"] and " kasa__*:" in init["instructions"]
         tools = mcp.tools()
         names = {t["name"] for t in tools}
         assert set(mcp_server.TOOL_NAMES) <= names
-        assert "get_desk_energy" in names                                  # nativa: se publica igual que por stdio
+        assert "get_desk_energy" in names                                  # native: published the same as over stdio
         assert {"fake__get_weather", "fake__list_items", "kasa__realtime", "kasa__day", "gateway_status",
                 "get_day_full"} <= names
         for name in names:
@@ -325,19 +325,19 @@ def test_full_oauth_flow_then_tools_over_streamable_http(dsns, remote):
 
         weather = mcp.call("fake__get_weather", {"city": "Zapopan"})["result"]
         payload = json.loads(weather["content"][0]["text"])
-        assert payload["tool"] == "get_weather" and payload["arguments"] == {"city": "Zapopan"}  # traducido
-        dotted = mcp.call("fake.get_weather", {"city": "Zapopan"})                     # por aquí no existe
+        assert payload["tool"] == "get_weather" and payload["arguments"] == {"city": "Zapopan"}  # translated
+        dotted = mcp.call("fake.get_weather", {"city": "Zapopan"})                     # does not exist here
         assert dotted.get("error") or dotted["result"]["isError"] is True
         status = json.loads(mcp.call("get_source_status")["result"]["content"][0]["text"])
-        assert status["sources"]                                                      # nativa (dos_reader)
+        assert status["sources"]                                                      # native (dos_reader)
         gstatus = json.loads(mcp.call("gateway_status")["result"]["content"][0]["text"])
         assert gstatus["audit"] == {"sealed": True}
-        assert {r["namespace"] for r in gstatus["remotes"]} == {"fake"}               # allowlist de namespaces
+        assert {r["namespace"] for r in gstatus["remotes"]} == {"fake"}               # namespace allowlist
 
-        # Un token de otro recurso (RFC 8707) no sirve aquí, aunque esté en el almacén.
+        # A token for another resource (RFC 8707) does not work here, even if it is in the store.
         other = issue_token(apps.provider, creds["client_id"], resource="https://other.example.ts.net/mcp")
         assert McpSession(http, other).post({"jsonrpc": "2.0", "id": 9, "method": "tools/list"}).status_code == 401
-        # Revocar mata la concesión.
+        # Revoking kills the grant.
         assert http.post("/revoke", data={"token": access, "client_id": creds["client_id"],
                                           "client_secret": creds["client_secret"]}).status_code == 200
         assert mcp.post({"jsonrpc": "2.0", "id": 99, "method": "tools/list"}).status_code == 401
@@ -358,14 +358,14 @@ def test_full_oauth_flow_then_tools_over_streamable_http(dsns, remote):
     calls = {r["tool"]: r for r in records if "tool" in r}
     assert calls["fake.get_weather"]["client"] == prefix and calls["fake.get_weather"]["via"] == "remote"
     assert calls["get_source_status"]["client"] == prefix
-    assert "unknown" in calls                                     # el nombre con punto, sin texto libre
+    assert "unknown" in calls                                     # the dotted name, no free text
     text = json.dumps(records)
     assert "Zapopan" not in text and access not in text and creds["client_secret"] not in text
     assert set().union(*(r.keys() for r in records)) <= {"ts", "event", "client", "ref", "by", "reason", "tool",
                                                           "outcome", "duration_ms", "via", "count"}
 
 
-# ------------------------------------------------------------------------------------------------ puerto público
+# ------------------------------------------------------------------------------------------------ public port
 
 def test_only_expected_routes_exist(remote):
     apps = remote.build()
@@ -408,7 +408,7 @@ def test_bad_host_and_origin_are_rejected(remote):
         evil = http.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                          headers={**MCP_HEADERS, "Authorization": f"Bearer {token}",
                                   "Origin": "https://evil.example"})
-        assert evil.status_code == 403  # protección DNS-rebinding del SDK
+        assert evil.status_code == 403  # the SDK's DNS-rebinding protection
 
 
 def test_body_cap_declared_and_chunked(remote):
@@ -416,7 +416,7 @@ def test_body_cap_declared_and_chunked(remote):
 
     def chunks():
         for _ in range(40):
-            yield b"x" * 8192  # 320 KiB sin Content-Length (chunked)
+            yield b"x" * 8192  # 320 KiB without Content-Length (chunked)
 
     with public_client(apps) as http:
         assert http.post("/register", content=b"{" + b" " * (256 * 1024) + b"}",
@@ -446,13 +446,13 @@ def test_oauth_and_pending_rate_limits(remote):
         assert codes == [400, 400, 400, 429, 429]
         limited = http.post("/register", json={})
         assert limited.headers["retry-after"] == "60" and limited.json()["error"] == "temporarily_unavailable"
-        assert http.post("/token", data={"grant_type": "x"}).status_code != 429  # cada endpoint con su ventana
+        assert http.post("/token", data={"grant_type": "x"}).status_code != 429  # each endpoint with its own window
         pending = [http.get("/pending", params={"w": "x"}) for _ in range(3)]
         assert [r.status_code for r in pending] == [410, 410, 429]
-        assert 'http-equiv=refresh' in pending[2].text  # el navegador sigue esperando, no se rinde
+        assert 'http-equiv=refresh' in pending[2].text  # the browser keeps waiting, it does not give up
     records = remote.keys.records(remote.audit_path())
     limited_events = [r for r in records if r.get("event") == "remote.rate_limited"]
-    assert sorted(r["reason"] for r in limited_events) == ["pending", "register"]  # una vez por racha
+    assert sorted(r["reason"] for r in limited_events) == ["pending", "register"]  # once per streak
 
 
 def test_tool_call_limit_per_client_is_a_jsonrpc_error(remote):
@@ -465,18 +465,18 @@ def test_tool_call_limit_per_client_is_a_jsonrpc_error(remote):
         assert "result" in a.call("fake__list_items")
         refused = a.call("fake__list_items")
         assert refused["error"]["code"] == mcp_server.RATE_LIMITED and "rate_limited" in refused["error"]["message"]
-        b = McpSession(http, second)                                   # otro cliente, otra ventana
+        b = McpSession(http, second)                                   # another client, another window
         b.start()
         assert "result" in b.call("fake__list_items")
-        assert a.tools()                                               # la sesión sigue viva
+        assert a.tools()                                               # the session is still alive
     records = remote.keys.records(remote.audit_path())
     assert [r.get("client") for r in records if r.get("event") == "remote.rate_limited"] == ["client-a"]
     assert sum(1 for r in records if r.get("tool") == "fake.list_items") == 3
 
 
 def test_fails_closed_when_the_audit_stops_sealing(remote, tmp_path):
-    """Si los destinatarios desaparecen con el servicio corriendo: OAuth da 500 sin entregar nada y las
-    herramientas se rechazan (error JSON-RPC). Nunca se escribe nada en claro."""
+    """If the recipients disappear while the service is running: OAuth returns 500 without delivering anything and
+    tools are refused (JSON-RPC error). Nothing is ever written in the clear."""
     recipients = tmp_path / "keys" / "recipients.txt"
     recipients.parent.mkdir(mode=0o700)
     recipients.write_bytes(remote.keys.recipients.read_bytes())
@@ -498,8 +498,8 @@ def test_fails_closed_when_the_audit_stops_sealing(remote, tmp_path):
 
 
 def test_token_refresh_survives_an_anonymous_flood(remote):
-    """Nadie de internet puede agotar el /token del conector ya conectado: los anónimos (client_id desconocido, o
-    conocido pero sin el secreto) comparten UNA ventana; el cliente autenticado tiene la suya."""
+    """Nobody on the internet can exhaust the connected connector's /token: anonymous callers (unknown client_id,
+    or known but without the secret) share ONE window; the authenticated client has its own."""
     apps = remote.build(rate_limits={"oauth_per_minute": 5})
     with public_client(apps) as http, consent_client(apps) as approvals:
         creds, tokens = connect(http, approvals)
@@ -515,7 +515,7 @@ def test_token_refresh_survives_an_anonymous_flood(remote):
         assert http.post("/revoke", data={"token": "x"}, headers={"Authorization": f"Basic {basic}"}
                          ).status_code != 429
     limited = [r for r in remote.keys.records(remote.audit_path()) if r.get("event") == "remote.rate_limited"]
-    assert [r["reason"] for r in limited] == ["token"] and "client" not in limited[0]   # una vez, anónima
+    assert [r["reason"] for r in limited] == ["token"] and "client" not in limited[0]   # once, anonymous
 
 
 def test_pending_flood_does_not_starve_the_waiting_browser(remote):
@@ -527,9 +527,9 @@ def test_pending_flood_does_not_starve_the_waiting_browser(remote):
             "client_id": creds["client_id"], "redirect_uri": CB, "response_type": "code", "code_challenge": challenge,
             "code_challenge_method": "S256", "state": "s", "scope": SCOPE, "resource": RESOURCE})
         pending_path = authorize.headers["location"].removeprefix(PUBLIC)
-        attacker = TestClient(apps.app, base_url=PUBLIC)              # sin la cookie de espera
+        attacker = TestClient(apps.app, base_url=PUBLIC)              # without the wait cookie
         assert [attacker.get(pending_path).status_code for _ in range(5)][-1] == 429
-        assert all(http.get(pending_path).status_code == 200 for _ in range(3))   # su propia ventana
+        assert all(http.get(pending_path).status_code == 200 for _ in range(3))   # its own window
 
 
 def test_authorize_is_limited_per_registered_client(remote):
@@ -544,13 +544,13 @@ def test_authorize_is_limited_per_registered_client(remote):
                 "resource": RESOURCE}).status_code
 
         assert [authorize(theirs) for _ in range(3)] == [302, 302, 429]
-        assert [authorize(mine, "unknown") for _ in range(3)][-1] == 429   # anónimos: una ventana compartida
-        assert authorize(mine) == 302                                         # el otro cliente: la suya
+        assert [authorize(mine, "unknown") for _ in range(3)][-1] == 429   # anonymous: one shared window
+        assert authorize(mine) == 302                                         # the other client: its own
 
 
 def test_mcp_sessions_are_bounded(remote):
-    """mcp 2.0.0 crea y registra una sesión ANTES de validar la petición y nunca la borra sin
-    session_idle_timeout. Solo un initialize crea sesión, hay tope por cliente y las sesiones expiran."""
+    """mcp 2.0.0 creates and registers a session BEFORE validating the request and never deletes it without
+    session_idle_timeout. Only an initialize creates a session, there is a per-client cap and sessions expire."""
     apps = remote.build()
     manager = apps.app.server._lowlevel_server.session_manager
     assert manager.session_idle_timeout == server.SESSION_IDLE_SECONDS
@@ -565,18 +565,18 @@ def test_mcp_sessions_are_bounded(remote):
         evil = http.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
                          headers={**headers, "Origin": "https://evil.example"})
         assert evil.status_code == 403
-        assert len(manager._server_instances) == 0                     # nada de lo anterior dejó sesión
+        assert len(manager._server_instances) == 0                     # none of the above left a session
         sessions = [McpSession(http, token) for _ in range(server.MAX_SESSIONS_PER_CLIENT + 4)]
         for mcp in sessions:
             mcp.start()
         assert len(manager._server_instances) == server.MAX_SESSIONS_PER_CLIENT
         assert sessions[-1].tools() and sessions[-1].call("fake__list_items")["result"]
         gone = sessions[0].post({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
-        assert gone.status_code == 404                                 # la más vieja se cerró: claude.ai reabre
+        assert gone.status_code == 404                                 # the oldest was closed: claude.ai reopens
         deleted = http.request("DELETE", "/mcp", headers=sessions[-1].headers)
         assert deleted.status_code == 200
         McpSession(http, issue_token(apps.provider, "client-eeeeeeee5555")).start()
-        assert sessions[-1].headers["mcp-session-id"] not in manager._server_instances   # la borrada se limpió
+        assert sessions[-1].headers["mcp-session-id"] not in manager._server_instances   # the deleted one was cleaned up
 
 
 def test_bodies_only_on_known_posts(remote):
@@ -611,8 +611,8 @@ def _free_port() -> int:
 
 
 def test_slow_or_refused_bodies_close_the_connection():
-    """Con uvicorn de verdad: un cuerpo que gotea recibe 408 y la conexión se CIERRA (antes seguía abierta y
-    ocupaba un lugar de limit_concurrency); un cuerpo en una ruta sin cuerpo se rechaza sin esperarlo."""
+    """With real uvicorn: a trickling body gets 408 and the connection is CLOSED (before it stayed open and held a
+    limit_concurrency slot); a body on a bodyless route is refused without waiting for it."""
     import socket
 
     from starlette.responses import PlainTextResponse
@@ -635,7 +635,7 @@ def test_slow_or_refused_bodies_close_the_connection():
                             sock.sendall(trickle)
                     try:
                         chunk = sock.recv(4096)
-                    except ConnectionResetError:              # cerrada con bytes sin leer: RST, también cerrada
+                    except ConnectionResetError:              # closed with unread bytes: RST, also closed
                         chunk = b""
                     if not chunk:
                         return data, time.monotonic() - started
@@ -644,9 +644,9 @@ def test_slow_or_refused_bodies_close_the_connection():
         host = f"Host: 127.0.0.1:{port}\r\n".encode()
         slow, took = exchange(b"POST /mcp HTTP/1.1\r\n" + host + b"Content-Length: 1000\r\n\r\nx", trickle=b"y")
         assert slow.startswith(b"HTTP/1.1 408") and b"connection: close" in slow.lower()
-        assert took < 3                       # 0.5 s de tope; sin Connection: close serían +5 s de keep-alive
+        assert took < 3                       # 0.5 s cap; without Connection: close it would be +5 s of keep-alive
         early, took = exchange(b"POST /x HTTP/1.1\r\n" + host + b"Content-Length: 1000\r\n\r\n")
-        assert early.startswith(b"HTTP/1.1 404") and took < 2           # sin esperar el cuerpo
+        assert early.startswith(b"HTTP/1.1 404") and took < 2           # without waiting for the body
         bad_host, _ = exchange(b"GET /health HTTP/1.1\r\nHost: evil\r\n\r\n")
         assert bad_host.startswith(b"HTTP/1.1 421") and b"connection: close" in bad_host.lower()
     finally:
@@ -656,15 +656,15 @@ def test_slow_or_refused_bodies_close_the_connection():
 
 
 def test_recipients_that_age_rejects_stop_tool_calls_mid_run(remote, tmp_path):
-    """Un typo en el bech32 pasa la revisión de formato, pero age lo rechaza: el sello de prueba lo detecta al
-    revalidar (el archivo cambió) y las llamadas se rechazan; antes se servían sin ningún registro."""
+    """A typo in the bech32 passes the format check, but age rejects it: the test seal catches it when revalidating
+    (the file changed) and calls are refused; before, they were served with no record."""
     recipients = tmp_path / "keys" / "recipients.txt"
     recipients.parent.mkdir(mode=0o700)
     recipients.write_bytes(remote.keys.recipients.read_bytes())
     recipients.chmod(0o600)
     good = remote.keys.recipient
     broken = good[:-1] + ("q" if good[-1] != "q" else "p")                    # checksum roto
-    # Las dos fijadas: así lo que lo detiene es age, no la huella (eso lo prueba la de abajo).
+    # Both pinned: this way what stops it is age, not the fingerprint (the test below covers that).
     pins = [sealed_log.recipient_fingerprint(good), sealed_log.recipient_fingerprint(broken)]
     apps = remote.build(server={"audit_recipients": str(recipients), "audit_recipient_sha256": pins})
     token = issue_token(apps.provider, "client-ffffffff6666")
@@ -678,12 +678,12 @@ def test_recipients_that_age_rejects_stop_tool_calls_mid_run(remote, tmp_path):
             refused = mcp.call("fake__list_items")
             assert refused["error"]["code"] == mcp_server.AUDIT_UNAVAILABLE and "result" not in refused
     assert apps.app.tool_audit.status()["reason"] == "recipients_rejected_by_age"
-    assert len(remote.keys.records(remote.audit_path())) >= 1                # lo de antes sigue sellado
+    assert len(remote.keys.records(remote.audit_path())) >= 1                # what came before stays sealed
 
 
 def test_recipients_swapped_for_an_unpinned_key_stop_sealing_mid_run(remote, tmp_path):
-    """Fijado positivo (server.audit_recipient_sha256): si alguien cambia el archivo de destinatarios por SU
-    pública (válida para age, nada que ver con este servidor), no recibe nada: no se sella y no se atiende."""
+    """Positive pinning (server.audit_recipient_sha256): if someone swaps the recipients file for THEIR public key
+    (valid for age, unrelated to this server), they receive nothing: nothing is sealed and nothing is served."""
     import subprocess
 
     recipients = tmp_path / "keys" / "recipients.txt"
@@ -707,12 +707,12 @@ def test_recipients_swapped_for_an_unpinned_key_stop_sealing_mid_run(remote, tmp
         reg = http.post("/register", json={"redirect_uris": [CB], "client_name": "x"})
         assert reg.status_code == 500
     assert apps.app.tool_audit.status()["reason"] == sealed_log.RECIPIENTS_NOT_PINNED
-    assert remote.audit_path().read_bytes() == sealed_so_far and sealed_so_far != before   # nada hacia el atacante
+    assert remote.audit_path().read_bytes() == sealed_so_far and sealed_so_far != before   # nothing to the attacker
 
 
 def test_a_record_that_cannot_be_written_withholds_the_result(remote):
-    """Fail closed en la escritura: si el registro de una llamada no queda sellado (aquí: el archivo cambiado por
-    un symlink, O_NOFOLLOW falla; igual con disco lleno o age caído), el resultado NO sale."""
+    """Fail closed on write: if a call's record is not sealed (here: the file replaced by a symlink, O_NOFOLLOW
+    fails; same with a full disk or age down), the result does NOT go out."""
     apps = remote.build()
     token = issue_token(apps.provider, "client-gggggggg7777")
     audit_file = remote.audit_path()
@@ -725,13 +725,13 @@ def test_a_record_that_cannot_be_written_withholds_the_result(remote):
         audit_file.symlink_to(remote.tmp / "elsewhere")
         withheld = mcp.call("fake__get_weather", {"city": "SENTINEL-CITY"})
         assert withheld["error"]["code"] == mcp_server.AUDIT_UNAVAILABLE and "SENTINEL" not in json.dumps(withheld)
-        assert mcp.call("fake__list_items")["error"]["code"] == mcp_server.AUDIT_UNAVAILABLE   # ni la siguiente
+        assert mcp.call("fake__list_items")["error"]["code"] == mcp_server.AUDIT_UNAVAILABLE   # nor the next one
         assert apps.app.tool_audit.status()["sealed"] is False
         audit_file.unlink()
         audit_file.write_bytes(saved)
         audit_file.chmod(0o600)
-        apps.app.tool_audit._log._next_probe = 0                          # no esperar los 5 s del sello de prueba
-        assert "result" in mcp.call("fake__list_items")                    # se recupera sola
+        apps.app.tool_audit._log._next_probe = 0                          # do not wait the 5 s of the test seal
+        assert "result" in mcp.call("fake__list_items")                    # recovers by itself
     assert not (remote.tmp / "elsewhere").exists()
 
 
@@ -747,7 +747,7 @@ def test_native_tool_result_is_withheld_when_its_record_fails():
     with pytest.raises(MCPError) as exc:
         anyio.run(srv.call_tool, "ping", {})
     assert exc.value.error.code == mcp_server.AUDIT_UNAVAILABLE
-    relaxed = mcp_server.DiegoOSServer(None, ("ping",), audit=Broken(), name="t")   # stdio: se descarta y sigue
+    relaxed = mcp_server.DiegoOSServer(None, ("ping",), audit=Broken(), name="t")   # stdio: dropped and it carries on
     relaxed.tool(name="ping")(lambda: "pong")
     assert anyio.run(relaxed.call_tool, "ping", {})
     with pytest.raises(ValueError):
@@ -759,18 +759,18 @@ def test_serve_refuses_to_start_when_nothing_can_be_sealed(remote, monkeypatch, 
     apps = remote.build(cfg)
     monkeypatch.setattr(server.settings, "load", lambda path=None: cfg)
     opened = fake_listeners(monkeypatch)
-    monkeypatch.setattr(server, "confine", lambda cfg: frozenset())   # nunca 1Password ni Landlock en pytest
+    monkeypatch.setattr(server, "confine", lambda cfg: frozenset())   # never 1Password or Landlock in pytest
     monkeypatch.setattr(server, "build", lambda cfg, **kw: apps)
     monkeypatch.setattr(apps.app.audit, "append", lambda record: False)
     monkeypatch.setattr(server, "_uvicorn_server", lambda *a, **k: pytest.fail("must not serve"))
     monkeypatch.delenv("INVOCATION_ID", raising=False)
     assert server.serve() == server.EXIT_CONFIG
-    assert opened and all(sock.fileno() == -1 for sock in opened)      # los listeners se cierran
+    assert opened and all(sock.fileno() == -1 for sock in opened)      # the listeners are closed
 
 
 def fake_listeners(monkeypatch) -> list:
-    """serve() abre sus dos listeners antes de confine(): en pytest, en puertos libres (nunca 18798/18799, los del
-    servicio de verdad). Devuelve los que abrió."""
+    """serve() opens its two listeners before confine(): in pytest, on free ports (never 18798/18799, the real
+    service's). Returns the ones it opened."""
     opened: list = []
     real = server.open_listener
     monkeypatch.setattr(server, "open_listener", lambda host, port: opened.append(real(host, 0)) or opened[-1])
@@ -787,9 +787,10 @@ def test_serve_refuses_to_start_under_systemd_with_a_weak_sandbox(monkeypatch, l
 # ------------------------------------------------------------------------------------------------ red (Landlock)
 
 def test_confine_preloads_every_secret_then_layers_landlock_without_443(monkeypatch):
-    """Con la config del deploy: TODOS los op:// que el proceso usará (dos_reader + el bearer de cada remoto HTTP
-    publicado) se leen ANTES; después, op_read sin 1Password, op daemon fuera, el cgroup sin nadie más y una capa sin
-    443/53, sin bind() ni listen() (los listeners ya están abiertos), sin UDP, --scope y el token escondido."""
+    """With the deploy config: ALL the op:// the process will use (dos_reader + the bearer of every published HTTP
+    remote) are read BEFORE; afterwards, op_read without 1Password, op daemon gone, nobody else in the cgroup and a
+    layer without 443/53, without bind() or listen() (the listeners are already open), without UDP, --scope and the
+    token hidden."""
     cfg = settings.load(settings.DEFAULT_PATH)
     monkeypatch.delenv("DIEGO_OS_DSN_DOS_READER", raising=False)
     ll = server.landlock.impl()
@@ -804,7 +805,7 @@ def test_confine_preloads_every_secret_then_layers_landlock_without_443(monkeypa
     gcfg = load_gateway_config(cfg.gateway_config)
     bearers = [s.bearer_op_ref for s in gcfg.servers if s.enabled and s.transport == "http" and s.bearer_op_ref
                and s.namespace in cfg.namespaces]
-    assert len(bearers) == 3                                                  # money, alexa y teams
+    assert len(bearers) == 3                                                  # money, alexa and teams
     assert steps[:4] == [("prefetch", [server.dos_config.OP_REF_DB_PASSWORD["dos_reader"]]),
                          ("prefetch", [bearers[0]]), ("prefetch", [bearers[1]]), ("prefetch", [bearers[2]])]
     assert steps[4:7] == ["offline", "stop_op_daemon", "alone"] and steps[8] == "probe"
@@ -817,10 +818,10 @@ def test_confine_preloads_every_secret_then_layers_landlock_without_443(monkeypa
 
 
 def test_a_bearer_that_fails_leaves_only_its_namespace_down(monkeypatch, caplog):
-    """Y-PREFETCH-LOOP-3: antes, un bearer que no se podía leer (ítem renombrado, sin acceso a la bóveda, un typo)
-    hacía salir con 1 y systemd reintentaba para siempre cada 15 s (todos los namespaces caídos, y un `op read` tras
-    otro contra la cuota de la service account que comparte Hermes). Ahora solo ese namespace queda sin token; y
-    después de la capa op_read ya no lanza `op` (go_offline): el remoto falla al instante."""
+    """Y-PREFETCH-LOOP-3: before, a bearer that could not be read (item renamed, no vault access, a typo) made it
+    exit with 1 and systemd retried forever every 15 s (every namespace down, and one `op read` after another against
+    the service account quota that Hermes shares). Now only that namespace stays without a token; and after the
+    layer op_read no longer launches `op` (go_offline): the remote fails instantly."""
     from diego_os import secrets as secrets_mod
 
     cfg = settings.load(settings.DEFAULT_PATH)
@@ -846,7 +847,7 @@ def test_a_bearer_that_fails_leaves_only_its_namespace_down(monkeypatch, caplog)
             server.confine(cfg, alone=False)
         assert "namespace(s) money" in caplog.text and "network confined: 3 secrets preloaded" in caplog.text
         with pytest.raises(server.SecretUnavailable):
-            secrets_mod.op_read(money)                                     # sin lanzar op
+            secrets_mod.op_read(money)                                     # without launching op
         assert not launched
     finally:
         secrets_mod.forget()
@@ -855,7 +856,7 @@ def test_a_bearer_that_fails_leaves_only_its_namespace_down(monkeypatch, caplog)
         raise server.SecretUnavailable("1Password read failed")
 
     monkeypatch.setattr(server, "prefetch", db_down)
-    with pytest.raises(server.SecretUnavailable):                          # la contraseña de la base: obligatoria
+    with pytest.raises(server.SecretUnavailable):                          # the database password: required
         server.confine(cfg, alone=False)
 
 
@@ -894,25 +895,25 @@ tools = []
     plain = next(s for s in gcfg.servers if s.namespace == "plain")
     launcher = str(server.landlock.LAUNCHER)
     readonly = str(server.landlock.READONLY_LAUNCHER)
-    # Un hijo como hermes: SIN TCP propio; sus --http-get los usa el ayudante y el unit tiene que permitirlos.
+    # A child like hermes: NO TCP of its own; the helper uses its --http-get ports and the unit must allow them.
     helper_cmd = ("/usr/bin/python3", "-B", readonly, "--connect-tcp", "none", "--bind-tcp", "none", "--scope",
                   "--read", "/usr", "--http-get", "http://127.0.0.1:8644/health", "--", "m")
     gcfg = replace(gcfg, servers=tuple(
         replace(s, command=("/usr/bin/python3", "-I", launcher, "--connect-tcp", "1143,8642", "--", "/bin/x"))
         if s is declared else replace(s, command=helper_cmd) if s is plain else s for s in gcfg.servers))
     monkeypatch.setenv("DIEGO_OS_DSN_DOS_READER", "host=127.0.0.1 port=25432 dbname=x user=y")
-    # HTTPS (443) nunca entra a la capa de después de arrancar: ese remoto queda sin red (falla cerrado).
+    # HTTPS (443) never enters the post-startup layer: that remote has no network (fails closed).
     assert server.runtime_tcp_ports(gcfg) == {25432, 18881, 1143, 8642, 8644}
-    assert server.startup_secret_refs(gcfg) == ["op://v/i/f"]             # con DSN explícito, sin dos_reader
+    assert server.startup_secret_refs(gcfg) == ["op://v/i/f"]             # with an explicit DSN, no dos_reader
     monkeypatch.setenv("DIEGO_OS_DSN_DOS_READER", "host=/run/postgresql dbname=x user=y")
-    assert server.runtime_tcp_ports(gcfg) == {18881, 1143, 8642, 8644}    # socket UNIX: sin puerto TCP
+    assert server.runtime_tcp_ports(gcfg) == {18881, 1143, 8642, 8644}    # UNIX socket: no TCP port
 
 
 @pytest.mark.parametrize(("failure", "code"), [("secret", 1), ("landlock", server.EXIT_CONFIG),
                                                ("probe", server.EXIT_CONFIG)])
 def test_serve_fails_closed_when_secrets_or_landlock_fail(remote, monkeypatch, logging_state, failure, code):
-    """Sin todos los secretos (1Password caído): 1, systemd reintenta. Landlock sin aplicar o sin efecto: 78. En
-    ningún caso se arma la app ni se abre un puerto."""
+    """Without all the secrets (1Password down): 1, systemd retries. Landlock not applied or not in effect: 78. In
+    no case is the app built or a port opened."""
     cfg = remote.config()
     ll = server.landlock.impl()
     monkeypatch.setattr(server.settings, "load", lambda path=None: cfg)
@@ -945,7 +946,7 @@ def test_serve_fails_closed_when_secrets_or_landlock_fail(remote, monkeypatch, l
 
 
 def test_serve_exits_1_when_a_listener_cannot_be_opened(remote, monkeypatch, logging_state):
-    """El puerto ocupado (p. ej. hermes-mcp sigue en 18798) se nota ANTES de confine(): 1, systemd reintenta."""
+    """A taken port (e.g. hermes-mcp still on 18798) is noticed BEFORE confine(): 1, systemd retries."""
     cfg = remote.config()
     monkeypatch.setattr(server.settings, "load", lambda path=None: cfg)
     monkeypatch.setattr(server, "confine", lambda c: pytest.fail("must not confine"))
@@ -1021,9 +1022,9 @@ print(json.dumps(out))
 
 @pytest.mark.skipif(server.landlock.impl().abi() < 6, reason="Landlock ABI >= 6 required")
 def test_confine_really_confines_a_fresh_process(remote, tmp_path):
-    """En un proceso nuevo (como serve() bajo systemd): la capa queda puesta y la heredan los hilos de después. Sin
-    443, sin bind() ni listen() (ni en sus propios puertos: los listeners se abren antes), sin TCP Fast Open, MPTCP
-    ni UDP, y el token de la service account ya no se lee (lo demás de $HOME sí)."""
+    """In a new process (like serve() under systemd): the layer stays in effect and later threads inherit it. No
+    443, no bind() or listen() (not even on its own ports: the listeners open before), no TCP Fast Open, MPTCP or
+    UDP, and the service account token can no longer be read (the rest of $HOME can)."""
     import socket as socket_mod
     import subprocess
     import sys
@@ -1056,7 +1057,7 @@ def test_confine_really_confines_a_fresh_process(remote, tmp_path):
         socks[1].close()
     assert out.returncode == 0, out.stderr
     result = json.loads(out.stdout)
-    assert result["connect"] == [db_port]                                    # el hijo stdio falso no declara puertos
+    assert result["connect"] == [db_port]                                    # the fake stdio child declares no ports
     assert result[f"tcp:{db_port}"] == 0 and result[f"tcp:{other}"] == 13 and result["tcp:443"] == 13
     assert result[f"bind:{public}"] == result[f"bind:{other}"] == result["bind:0"] == 13
     assert result["listen"] == 13 and result["tfo"] == 13 and result["mptcp"] == 13
@@ -1067,8 +1068,8 @@ def test_confine_really_confines_a_fresh_process(remote, tmp_path):
 
 @pytest.mark.skipif(server.landlock.impl().abi() < 6, reason="Landlock ABI >= 6 required")
 def test_serve_runs_end_to_end_under_the_unit_layer_and_its_own(remote, tmp_path):
-    """Como en el unit: landlock_exec.py (connect/bind/scope) → `python -m diego_os.remote serve` → confine() (sin
-    443/53) → uvicorn en sus dos puertos, sello real con age, hijo stdio del gateway y SIGTERM limpio."""
+    """As in the unit: landlock_exec.py (connect/bind/scope) -> `python -m diego_os.remote serve` -> confine() (no
+    443/53) -> uvicorn on its two ports, real age seal, gateway stdio child and a clean SIGTERM."""
     import signal as signal_mod
     import socket as socket_mod
     import subprocess
@@ -1117,10 +1118,11 @@ def test_serve_runs_end_to_end_under_the_unit_layer_and_its_own(remote, tmp_path
 
 
 def test_strays_in_the_unit_cgroup_are_killed_before_the_layer(tmp_path, monkeypatch):
-    """Y-OPDAEMON-4: stop_op_daemon() reconoce al `op daemon` por su pidfile y su argv exactos; si algo de eso
-    cambia (otra versión de op, el pidfile aún no escrito) devolvía False y confine() seguía: el daemon quedaba vivo
-    con la capa del unit (443/53) y su socket en $XDG_RUNTIME_DIR, alcanzable por los hijos. Ahora, bajo systemd,
-    TODO otro proceso del cgroup del unit recibe SIGKILL antes de la capa, y si alguno sigue no se arranca."""
+    """Y-OPDAEMON-4: stop_op_daemon() recognizes the `op daemon` by its exact pidfile and argv; if any of that
+    changes (another op version, the pidfile not written yet) it returned False and confine() went on: the daemon
+    stayed alive with the unit's layer (443/53) and its socket in $XDG_RUNTIME_DIR, reachable by the children. Now,
+    under systemd, EVERY other process in the unit's cgroup gets SIGKILL before the layer, and if any remains it
+    does not start."""
     import subprocess
     import sys
 
@@ -1133,11 +1135,11 @@ def test_strays_in_the_unit_cgroup_are_killed_before_the_layer(tmp_path, monkeyp
         group.mkdir(parents=True)
         (group / "cgroup.procs").write_text(f"{os.getpid()}\n{stray.pid}\n")
         real_proc = Path("/proc")
-        for pid in (os.getpid(), stray.pid):                           # /proc/<pid>/stat de verdad (vivo o zombi)
+        for pid in (os.getpid(), stray.pid):                           # real /proc/<pid>/stat (alive or zombie)
             (proc / str(pid)).symlink_to(real_proc / str(pid))
         others = partial(server.cgroup_others, proc, tmp_path / "cg")
         assert others() == [stray.pid]
-        # Si /sys/fs/cgroup no se ve dentro del unit: los mismos, recorriendo /proc/*/cgroup.
+        # If /sys/fs/cgroup is not visible inside the unit: the same ones, by walking /proc/*/cgroup.
         scanned = tmp_path / "proc2"
         (scanned / "self").mkdir(parents=True)
         (scanned / "self" / "cgroup").write_text((real_proc / str(stray.pid) / "cgroup").read_text())
@@ -1152,12 +1154,12 @@ def test_strays_in_the_unit_cgroup_are_killed_before_the_layer(tmp_path, monkeyp
         if stray.poll() is None:
             stray.kill()
             stray.wait(5)
-    with pytest.raises(server.NotAlone):                                 # uno que no se va: no se arranca
+    with pytest.raises(server.NotAlone):                                 # one that does not go away: no start
         server.ensure_alone(others=lambda: [stray.pid + 10_000_000], wait=0.2)
-    # Solo el proceso principal de un unit (padre = el gestor de systemd) mata en su cgroup: un `serve` lanzado a
-    # mano desde la shell de otro servicio (que hereda su INVOCATION_ID) nunca.
+    # Only a unit's main process (parent = the systemd manager) kills in its cgroup: a `serve` started by hand from
+    # another service's shell (which inherits its INVOCATION_ID) never does.
     monkeypatch.setenv("INVOCATION_ID", "x")
-    assert server._unit_main_process() is False                          # el padre de pytest no es systemd
+    assert server._unit_main_process() is False                          # pytest's parent is not systemd
     monkeypatch.delenv("INVOCATION_ID")
     assert server._unit_main_process() is False
 
@@ -1196,7 +1198,7 @@ def test_confine_kills_strays_only_as_the_main_process_of_a_unit(monkeypatch):
 
 
 def test_serve_startup_is_single_threaded_until_confine():
-    """Landlock solo restringe al hilo que llama: hasta confine() (imports, config, gateway.toml) no hay hilos."""
+    """Landlock only restricts the calling thread: until confine() (imports, config, gateway.toml) there are no threads."""
     import subprocess
     import sys
 
@@ -1230,12 +1232,12 @@ def test_sandbox_problems_detect_reachable_sockets_and_visible_secrets(tmp_path)
     assert problems == [f"sandbox: {runtime / 'bus'} is reachable", f"sandbox: {tailscale} is reachable",
                         f"sandbox: {home / '.ssh'} is visible", f"sandbox: {home / '.hermes/.env'} is visible",
                         f"sandbox: {home / '.local/share/oralb-kpis/session.json'} is visible"]
-    # Bajo systemd también se revisan la LocalAPI de tailscaled y el bus del sistema (ocultos con InaccessiblePaths=).
+    # Under systemd tailscaled's LocalAPI and the system bus are checked too (hidden with InaccessiblePaths=).
     assert server.SANDBOX_HIDDEN_SYSTEM_SOCKETS == ("/run/tailscale/tailscaled.sock", "/run/dbus/system_bus_socket")
 
 
 def test_startup_refuses_recipients_decryptable_on_this_server(remote, tmp_path, monkeypatch):
-    """La pública de respaldos (su privada la lee la service account) no puede sellar la bitácora."""
+    """The backups public key (the service account can read its private key) cannot seal the audit log."""
     backup = tmp_path / "backup-recipient.pub"
     backup.write_text(remote.keys.recipient + "\n")
     monkeypatch.setattr(server.dos_config, "BACKUP_RECIPIENT", backup)
@@ -1278,7 +1280,6 @@ def test_startup_fails_closed(remote, tmp_path):
     ({"consent": {"tailnet_login": None}}, "tailnet_login is required"),
     ({"consent": {"approval_url": None}}, "approval_url is required"),
     ({"consent": {"approval_url": PUBLIC + "/approve"}}, "public host"),
-    ({"gateway": {"namespaces": ["money", "smartlife"]}}, "smartlife is not allowed"),
     ({"gateway": {"namespaces": ["bad__ns"]}}, "namespaces"),
     ({"server": {"surprise": 1}}, "unknown keys"),
     ({"oauth": {"allowed_redirect_uris": ["http://claude.ai/cb"]}}, "https"),
@@ -1305,10 +1306,10 @@ def test_deploy_config_is_valid_and_matches_the_plan():
     assert cfg.public_url == "https://diego-os.tailnet-example.ts.net" and cfg.resource_url == cfg.public_url + "/mcp"
     assert (cfg.host, cfg.port, cfg.consent_host, cfg.consent_port) == ("127.0.0.1", 18799, "127.0.0.1", 18798)
     assert cfg.tailnet_login == LOGIN and cfg.approval_url == "https://zephyr-vps.tailnet-example.ts.net:18798/"
-    assert cfg.namespaces == ("money", "oralb", "proton", "alexa", "kasa", "hermes", "teams")
+    assert cfg.namespaces == ("money", "oralb", "proton", "alexa", "kasa", "hermes", "teams", "smartlife")
     assert cfg.gateway_config.resolve() == (Path(settings.__file__).parents[3] / "deploy" / "gateway.toml")
     assert cfg.max_body_bytes == 256 * 1024 and cfg.limits == settings.RateLimits()
-    # Fijada la pública de "Diego OS Location" (~/.config/diego-os/location-recipient.pub), y solo esa.
+    # The "Diego OS Location" public key is pinned (~/.config/diego-os/location-recipient.pub), and only that one.
     assert cfg.audit_recipient_sha256 == ("e79215eba45e81b16ec5a4adcc2e9b02395a2c3ac5f033fac2498d44892737da",)
     unit = (Path(settings.__file__).parents[3] / "deploy" / "systemd-user" / "diego-os-remote.service").read_text()
     lines = unit_lines(unit)
@@ -1324,30 +1325,32 @@ def test_deploy_config_is_valid_and_matches_the_plan():
                  "Requires=diego-os-remote-dbus.service", "InaccessiblePaths=-%h/.hermes/cron/deliveries.db",
                  "InaccessiblePaths=-%h/.config/diego-os/tenaz-sshd",
                  "InaccessiblePaths=-/run/tailscale -/run/dbus -/run/ssh-unix-local",
-                 # X1: /proc/net/tcp{,6} abiertos por el gestor, fuera del user namespace (uid reales: root = 0).
+                 # X1: /proc/net/tcp{,6} opened by the manager, outside the user namespace (real uids: root = 0).
                  "OpenFile=/proc/net/tcp:tcp4:read-only", "OpenFile=/proc/net/tcp6:tcp6:read-only",
-                 # Y-PREFETCH-LOOP-3: espera creciente, nunca cada 15 s para siempre contra 1Password.
+                 # Y-PREFETCH-LOOP-3: growing backoff, never every 15 s forever against 1Password.
                  "RestartSteps=5", "RestartMaxDelaySec=10min",
-                 # Atestación "external-file" de money: solo la carpeta del verificador (opcional), de solo lectura.
-                 "BindReadOnlyPaths=-%h/.local/state/diego-os/attest"):
+                 # money's "external-file" attestation: only the verifier's folder (optional), read-only.
+                 "BindReadOnlyPaths=-%h/.local/state/diego-os/attest",
+                 # LUKS volume: tmpfs on top and ONLY the smartlife snapshot folder (never Tenaz's inbox/).
+                 "TemporaryFileSystem=/srv/diego-os:ro", "BindReadOnlyPaths=-/srv/diego-os/smartlife"):
         assert line in lines, line
     assert set(consent.HOST_TABLE_FDNAMES) == {line.rsplit(":", 2)[1] for line in lines
                                                       if line.startswith("OpenFile=")}
     assert cfg.allowed_peers and all(ip.startswith(("100.", "fd7a:")) for ip in cfg.allowed_peers)
-    assert "100.100.10.1" not in cfg.allowed_peers                  # nunca zephyr-vps ni los nodos de Funnel
-    # $HOME es una lista PERMITIDA: nada de lo que guarda secretos ajenos se monta.
+    assert "100.100.10.1" not in cfg.allowed_peers                  # never zephyr-vps or the Funnel nodes
+    # $HOME is an ALLOWLIST: nothing that holds other secrets is mounted.
     binds = " ".join(line for line in lines if line.startswith(("BindPaths=", "BindReadOnlyPaths=")))
     for secret in ("%h/.ssh", "%h/.gnupg", "%h/.hermes/.env", "%h/.hermes ", "%h/.config/hermes ", "%h/.config/gh",
                    "%h/.local/share/keyrings", "%h/.hermes/auth.json", "%t/bus", "%t/systemd",
                    "%h/.local/share/oralb-kpis ", "%h/.hermes/state ", "%h/.local/state/diego-os ",
                    "%h/.local/state "):
         assert secret not in binds + " ", secret
-    # De oralb solo la base: session.json/discovery.json se reemplazan por rename (un InaccessiblePaths= no aguanta).
+    # From oralb only the database: session.json/discovery.json are replaced by rename (an InaccessiblePaths= would not hold).
     assert "%h/.local/share/oralb-kpis/oralb-kpis.db" in binds.split()
     assert "ReadWritePaths=" not in unit and "ProtectHome=read-only" not in unit
     proxy = unit_lines((Path(settings.__file__).parents[3] / "deploy" / "systemd-user" /
                         "diego-os-remote-dbus.service").read_text())
-    # Solo las tres llamadas de solo lectura de `secret-tool lookup` (nunca --talk: crear, cambiar, borrar…).
+    # Only the three read-only calls of `secret-tool lookup` (never --talk: create, change, delete…).
     secrets_rule = "--call=org.freedesktop.secrets=org.freedesktop.Secret.Service.{}@/org/freedesktop/secrets"
     assert ("ExecStart=/usr/bin/xdg-dbus-proxy unix:path=%t/bus %t/diego-os-remote-dbus/bus --filter "
             + " ".join(secrets_rule.format(m) for m in ("OpenSession", "SearchItems", "GetSecrets"))) in proxy
@@ -1355,7 +1358,7 @@ def test_deploy_config_is_valid_and_matches_the_plan():
 
 
 def unit_lines(text: str) -> list[str]:
-    """Líneas lógicas de un unit de systemd (une las que siguen con "\\" al final), sin espacios de sobra."""
+    """Logical lines of a systemd unit (joins those continued with "\\" at the end), without extra spaces."""
     out: list[str] = []
     pending = ""
     for raw in text.splitlines():
@@ -1376,13 +1379,13 @@ def exec_start_args(unit: str) -> list[str]:
 
 
 def test_unit_network_layer_matches_what_serve_derives_from_the_config():
-    """El ExecStart permite EXACTAMENTE lo que serve() deriva de remote.toml + gateway.toml (Postgres, remotos HTTP y lo
-    que cada hijo stdio declara) más 443/53 de arranque; bind solo a los dos puertos propios; --scope."""
+    """The ExecStart allows EXACTLY what serve() derives from remote.toml + gateway.toml (Postgres, HTTP remotes and
+    what each stdio child declares) plus 443/53 for startup; bind only to its own two ports; --scope."""
     cfg = settings.load(settings.DEFAULT_PATH)
     args = exec_start_args((Path(settings.__file__).parents[3] / "deploy" / "systemd-user" /
                             "diego-os-remote.service").read_text())
     ll = server.landlock.impl()
-    # La ruta de producción del mismo lanzador que serve() carga (aunque las pruebas corran en otra copia).
+    # The production path of the same launcher serve() loads (even if the tests run in another copy).
     assert args[:2] == ["/usr/bin/python3", "-I"] and args[2] == "/home/user/proyectos/diego-os/deploy/launchers/" \
         "landlock_exec.py" and Path(args[2]).name == Path(ll.__file__).name
     opts, cmd = ll.split(args[3:])
@@ -1391,15 +1394,15 @@ def test_unit_network_layer_matches_what_serve_derives_from_the_config():
     assert runtime == {15432, 18882, 18883, 18787, 1143, 8642, 8644}
     assert policy.connect == runtime | server.STARTUP_ONLY_TCP == runtime | {443, 53}
     assert policy.bind == {cfg.port, cfg.consent_port} and policy.scope and not policy.filesystem
-    assert not policy.no_dbus               # el LANZADOR de proton lee el keyring (secret-tool) antes de su capa
+    assert not policy.no_dbus               # proton's LAUNCHER reads the keyring (secret-tool) before its layer
     assert cmd[0] == "/home/user/proyectos/diego-os/.venv/bin/python" and cmd[1:4] == ["-m", "diego_os.remote", "serve"]
 
 
 def test_every_attested_child_probes_each_port_the_unit_lets_the_tree_reach(tmp_path):
-    """ATT-3/SBX-3: dentro del unit las capas de fuera (ExecStart y confine()) solo dejan connect() a
-    runtime_tcp_ports, así que un intento al puerto 1 daría EACCES aunque el hijo no tuviera capa propia. Los puertos
-    de prueba que el gateway le pasa a cada hijo atestiguado cubren CADA puerto de runtime que su política no permite
-    (y los de su ayudante de --http-get, menos los suyos): un hijo sin su regla de red no pasaría."""
+    """ATT-3/SBX-3: inside the unit the outer layers (ExecStart and confine()) only allow connect() to
+    runtime_tcp_ports, so an attempt on port 1 would get EACCES even if the child had no layer of its own. The probe
+    ports the gateway passes to each attested child cover EVERY runtime port its policy does not allow (and those of
+    its --http-get helper, minus its own): a child without its network rule would not pass."""
     from diego_os.gateway import attest
     from diego_os.gateway.config import restrict
 
@@ -1407,7 +1410,7 @@ def test_every_attested_child_probes_each_port_the_unit_lets_the_tree_reach(tmp_
     gcfg = restrict(server.remote_gateway_config(cfg), audit_path=tmp_path / "audit.sealed",
                     cache_path=tmp_path / "cache" / "tools.json")
     runtime = server.runtime_tcp_ports(gcfg)
-    gw = Gateway(gcfg)                                            # no lanza ningún hijo
+    gw = Gateway(gcfg)                                            # launches no child
     try:
         seen = set()
         for namespace, remote in gw.remotes.items():
@@ -1440,7 +1443,7 @@ def test_remote_names_map_back_and_stdio_keeps_dots(tmp_path, closing_gateways):
     assert remote_server.gateway_name("gateway_status") == "gateway_status"
     for name in ("fake.get_weather", "kasa.day", "nope__get_weather", "fake__", "query_events", "get_timeline"):
         assert remote_server.gateway_name(name) is None, name
-    # La traducción es solo de nombres: qué existe lo decide el gateway (fuera de la allowlist → Unknown tool).
+    # The translation is names only: what exists is decided by the gateway (outside the allowlist -> Unknown tool).
     assert remote_server.gateway_name("fake__delete_item") == "fake.delete_item"
     with pytest.raises(ToolError, match="Unknown tool"):
         anyio.run(remote_server.call_tool, "fake__delete_item", {})
@@ -1457,7 +1460,7 @@ def test_ambiguous_namespaces_are_refused_remotely(tmp_path, closing_gateways):
         gw = closing_gateways(load_gateway(path))
         with pytest.raises(ValueError, match="cannot be published"):
             mcp_server.DiegoOSServer(gw, mcp_server.TOOL_NAMES, name_separator="__", name="t")
-        mcp_server.DiegoOSServer(gw, mcp_server.TOOL_NAMES, name="t")  # por stdio sigue igual
+        mcp_server.DiegoOSServer(gw, mcp_server.TOOL_NAMES, name="t")  # over stdio it stays the same
 
 
 @pytest.fixture()
@@ -1473,11 +1476,11 @@ def closing_gateways():
         gw.close()
 
 
-# ------------------------------------------------------------------------------------------------ logs y CLI
+# ------------------------------------------------------------------------------------------------ logs and CLI
 
 @pytest.fixture()
 def logging_state():
-    """configure_logging() cambia el logging global: se restaura para no afectar a otras pruebas."""
+    """configure_logging() changes global logging: it is restored so other tests are not affected."""
     names = ["", "mcp", "uvicorn", "uvicorn.error", "uvicorn.asgi", "uvicorn.access", "starlette", "httpx",
              "httpcore", "anyio", "asyncio", "py.warnings", server.LOG.name]
     saved = {n: (list(logging.getLogger(n).handlers), logging.getLogger(n).level, logging.getLogger(n).propagate,
@@ -1545,7 +1548,7 @@ def test_check_config_and_cli_print_no_secrets(remote, capsys):
 
 
 def test_check_config_names_the_fingerprint_of_an_unpinned_recipient(remote, capsys):
-    """Para cambiar de llave hay que fijarla primero: check-config dice exactamente qué huella falta."""
+    """To change keys you must pin the new one first: check-config says exactly which fingerprint is missing."""
     path = write_remote(remote.tmp, remote.keys, server={"audit_recipient_sha256": ["0" * 64]})
     assert cli.main(["check-config", "--config", str(path)]) == 1
     out = capsys.readouterr().out
@@ -1556,19 +1559,20 @@ def test_check_config_names_the_fingerprint_of_an_unpinned_recipient(remote, cap
 
 
 def test_check_config_runs_on_the_deploy_file(capsys):
-    """El archivo real se valida (los destinatarios pueden faltar hasta el despliegue: sale 0 o 1, nunca truena)."""
+    """The real file validates (the recipients may be missing until deployment: exits 0 or 1, never crashes)."""
     assert cli.main(["check-config", "--config", str(settings.DEFAULT_PATH)]) in (0, 1)
     out = capsys.readouterr().out
     assert "connector URL:   https://diego-os.tailnet-example.ts.net/mcp" in out
-    for namespace in ("money", "oralb", "proton", "alexa", "kasa", "hermes"):
+    for namespace in ("money", "oralb", "proton", "alexa", "kasa", "hermes", "smartlife"):
         assert f"  {namespace} (" in out
-    assert "smartlife" not in out and "op://" not in out and "proton__search_messages" in out
+    assert "smartlife__device_states" in out and "smartlife__day" in out
+    assert "op://" not in out and "proton__search_messages" in out
 
 
-# ------------------------------------------------------------------------------------------------ segunda revisión
+# ------------------------------------------------------------------------------------------------ second review
 
 class FakeLog:
-    """SealedLog de mentira para las pruebas de coalescencia (sin age)."""
+    """Fake SealedLog for the coalescing tests (no age)."""
 
     def __init__(self):
         self.records: list[dict] = []
@@ -1586,8 +1590,8 @@ def _events(log: FakeLog) -> list[str]:
 
 
 def test_unauthenticated_events_are_coalesced_but_security_events_are_not(tmp_path):
-    """F3: lo que cualquiera provoca sin autenticarse (registro, pendientes, rechazos…) sale una vez por llave y
-    ventana, más UN resumen con la cuenta; emitir, refrescar, revocar, aprobar, rechazar y el reuso, uno por uno."""
+    """F3: what anyone can trigger without authenticating (registration, pending, refusals…) comes out once per key
+    and window, plus ONE summary with the count; issue, refresh, revoke, approve, deny and reuse, one by one."""
     from diego_os.remote.limits import AuditCoalescer
     from diego_os.remote.oauth import OAuthProvider, Store
     from tests.test_remote_oauth import PUBLIC as OAUTH_PUBLIC
@@ -1598,7 +1602,7 @@ def test_unauthenticated_events_are_coalesced_but_security_events_are_not(tmp_pa
     provider = OAuthProvider(Store(tmp_path / "oauth.json"), OAUTH_PUBLIC, audit=sink.oauth_hook, max_clients=12,
                              max_pending=100)
     clients = []
-    for _ in range(40):                                                 # 12 altas y 28 rechazos ("full")
+    for _ in range(40):                                                 # 12 registrations and 28 refusals ("full")
         info = client_info()
         with contextlib.suppress(Exception):
             anyio.run(provider.register_client, info)
@@ -1612,8 +1616,8 @@ def test_unauthenticated_events_are_coalesced_but_security_events_are_not(tmp_pa
         provider.audit_event("oauth.consent_refused", reason="not_tailnet")
     assert sorted(_events(log)) == sorted(["oauth.register", "oauth.register_rejected", "oauth.consent_pending",
                                            "oauth.consent_superseded", "oauth.authorize_rejected",
-                                           "oauth.consent_refused"])       # uno de cada uno, nada más
-    # Lo que cambia la seguridad de un cliente aprobado: cada uno.
+                                           "oauth.consent_refused"])       # one of each, nothing more
+    # What changes an approved client's security: each one.
     approvals = []
     for txn, pend in provider.list_pending()[:3]:
         url = provider.complete_consent(txn, pend["csrf"], True, approved_by=LOGIN)
@@ -1636,15 +1640,15 @@ def test_unauthenticated_events_are_coalesced_but_security_events_are_not(tmp_pa
     for event, n in (("oauth.consent_approved", 3), ("oauth.consent_denied", 1), ("oauth.token_issued", 3),
                      ("oauth.token_refreshed", 3), ("oauth.refresh_reuse", 3)):
         assert events.count(event) == n, event
-    # La ventana cierra: un resumen por llave con la cuenta de lo que no se selló.
+    # The window closes: one summary per key with the count of what was not sealed.
     now[0] += 61
     assert sink.flush()
     counts = {r["reason"]: r["count"] for r in log.records if r["event"] == "audit.coalesced"}
     assert counts == {"oauth.register": 11, "oauth.register_rejected:full": 27, "oauth.consent_pending": 35,
                       "oauth.consent_superseded": 11, "oauth.authorize_rejected:resource": 11,
                       "oauth.consent_refused:not_tailnet": 24}
-    assert sink.flush() and sum(1 for e in _events(log) if e == "audit.coalesced") == 6    # nada dos veces
-    # Ventana nueva: el primero vuelve a sellarse.
+    assert sink.flush() and sum(1 for e in _events(log) if e == "audit.coalesced") == 6    # nothing twice
+    # New window: the first one is sealed again.
     provider.audit_event("oauth.consent_refused", reason="not_tailnet")
     assert _events(log)[-1] == "oauth.consent_refused"
 
@@ -1657,19 +1661,19 @@ def test_a_coalesced_event_still_fails_closed_without_the_audit_log(tmp_path):
     log = FakeLog()
     sink = server.AuditSink(log, AuditCoalescer(60, lambda: 0.0))
     provider = OAuthProvider(Store(tmp_path / "oauth.json"), PUBLIC, audit=sink.oauth_hook)
-    anyio.run(provider.register_client, client_info())                   # el primero de la ventana: sellado
+    anyio.run(provider.register_client, client_info())                   # the first in the window: sealed
     log.available = False
     info = client_info()
-    with pytest.raises(server.AuditUnavailable):                         # contado, pero sin bitácora no pasa
+    with pytest.raises(server.AuditUnavailable):                         # counted, but without the audit log it does not pass
         anyio.run(provider.register_client, info)
     assert anyio.run(provider.get_client, info.client_id) is None
-    assert sink.event("remote.rate_limited", reason="register") is False  # informativo: nunca levanta
+    assert sink.event("remote.rate_limited", reason="register") is False  # informational: never raises
 
 
 def test_sustained_anonymous_traffic_seals_only_a_few_records(remote):
-    """De punta a punta con age: altas, rechazos, /authorize con resource ajeno, pendientes y peticiones
-    rechazadas en la página de aprobación, 25 de cada uno dentro de un minuto → un registro sellado por llave; al
-    cerrar la ventana, un resumen con la cuenta."""
+    """End to end with age: registrations, refusals, /authorize with a foreign resource, pending requests and
+    requests refused on the approval page, 25 of each within a minute -> one sealed record per key; when the window
+    closes, a summary with the count."""
     now = [0.0]
     apps = remote.build(monotonic=lambda: now[0], oauth={"max_clients": 5},
                         rate_limits={"oauth_per_minute": 1000})
@@ -1697,9 +1701,9 @@ def test_sustained_anonymous_traffic_seals_only_a_few_records(remote):
 
 
 def test_no_age_ever_runs_on_the_event_loop(remote, tmp_path, monkeypatch):
-    """SEAL-LOOP-7: en todo el flujo (registro, /authorize, /pending, página de aprobación y sus rechazos, /token,
-    refresh, revocación, herramientas, límites, gateway_status y un cambio de destinatarios en caliente) cada
-    `age` corre en un hilo de trabajo, nunca en el hilo del loop."""
+    """SEAL-LOOP-7: across the whole flow (registration, /authorize, /pending, approval page and its refusals,
+    /token, refresh, revocation, tools, limits, gateway_status and a live recipients change) every `age` runs in a
+    worker thread, never on the loop thread."""
     recipients = tmp_path / "keys" / "recipients.txt"
     recipients.parent.mkdir(mode=0o700)
     recipients.write_bytes(remote.keys.recipients.read_bytes())
@@ -1725,7 +1729,7 @@ def test_no_age_ever_runs_on_the_event_loop(remote, tmp_path, monkeypatch):
         mcp = McpSession(http, access)
         mcp.start()
         assert "result" in mcp.call("fake__list_items")
-        recipients.write_bytes(recipients.read_bytes() + b"\n")          # cambia: revalida con sello de prueba
+        recipients.write_bytes(recipients.read_bytes() + b"\n")          # changes: revalidates with a test seal
         recipients.chmod(0o600)
         assert "result" in mcp.call("gateway_status")
         assert mcp.call("fake__list_items")["error"]["code"] == mcp_server.RATE_LIMITED
@@ -1738,9 +1742,9 @@ def test_no_age_ever_runs_on_the_event_loop(remote, tmp_path, monkeypatch):
 
 
 def test_header_deadline_closes_slow_or_silent_connections():
-    """F4: con uvicorn de verdad. Una conexión que no manda nada, que manda las cabeceras byte por byte, o que
-    tras una respuesta (keep-alive) empieza otra petición y no la termina, se cierra al vencer el plazo (aquí
-    0.5 s). Mientras la app atiende no hay plazo (una respuesta lenta llega igual)."""
+    """F4: with real uvicorn. A connection that sends nothing, sends the headers byte by byte, or after a response
+    (keep-alive) starts another request and does not finish it, is closed when the deadline expires (here 0.5 s).
+    While the app is handling there is no deadline (a slow response still arrives)."""
     import socket
 
     from starlette.responses import PlainTextResponse
@@ -1775,25 +1779,25 @@ def test_header_deadline_closes_slow_or_silent_connections():
     try:
         with socket.create_connection(("127.0.0.1", port)) as silent:
             _, took = until_closed(silent)
-            assert 0.3 < took < 2                                          # sin plazo: abierta para siempre
+            assert 0.3 < took < 2                                          # without a deadline: open forever
         with socket.create_connection(("127.0.0.1", port)) as slowloris:
             slowloris.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-A: ")
             data, took = until_closed(slowloris, trickle=b"a")
-            assert data == b"" and took < 2                                # el goteo no reinicia el plazo
+            assert data == b"" and took < 2                                # trickling does not reset the deadline
         with socket.create_connection(("127.0.0.1", port)) as reused:
             reused.sendall(request)
             first = b""
             while b"ok" not in first:
                 first += reused.recv(4096)
             assert first.startswith(b"HTTP/1.1 200")
-            reused.sendall(b"GET / HTTP/1.1\r\nHost: ")                     # la siguiente, sin terminar
+            reused.sendall(b"GET / HTTP/1.1\r\nHost: ")                     # the next one, unfinished
             _, took = until_closed(reused, trickle=b"x")
-            assert took < 2                                                # el keep-alive (5 s) no la cerraba
+            assert took < 2                                                # the keep-alive (5 s) did not close it
         with socket.create_connection(("127.0.0.1", port), timeout=5) as patient:
             patient.sendall(f"GET /slow HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode())
             reply, took = until_closed(patient)
             assert reply.startswith(b"HTTP/1.1 200") and b"ok" in reply and took >= 0.9
-        with socket.create_connection(("127.0.0.1", port), timeout=5) as twice:   # se rearma en cada reuso
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as twice:   # re-armed on every reuse
             for _ in range(3):
                 time.sleep(0.3)
                 twice.sendall(request)
@@ -1807,9 +1811,9 @@ def test_header_deadline_closes_slow_or_silent_connections():
 
 
 def test_serve_wiring_header_deadline_raw_peer_on_approvals_and_final_flush(remote, monkeypatch, logging_state):
-    """Los dos puertos con plazo de cabeceras; el de aprobaciones con proxy_headers=False (consent.py necesita el
-    par TCP real y lee X-Forwarded-For solo después); el barrido periódico corre y, al detenerse, se sellan las
-    cuentas de las ventanas abiertas."""
+    """Both ports with a header deadline; the approval one with proxy_headers=False (consent.py needs the real TCP
+    peer and reads X-Forwarded-For only afterwards); the periodic sweep runs and, on shutdown, the counts of the
+    open windows are sealed."""
     import uvicorn
 
     cfg = remote.config()
@@ -1843,16 +1847,16 @@ def test_serve_wiring_header_deadline_raw_peer_on_approvals_and_final_flush(remo
     monkeypatch.setattr(server, "_uvicorn_server", capture)
     monkeypatch.setattr(server, "_run", fake_run)
     monkeypatch.delenv("INVOCATION_ID", raising=False)
-    for _ in range(3):                                                    # 1 sellado + 2 contados
+    for _ in range(3):                                                    # 1 sealed + 2 counted
         assert apps.app.sink.event("remote.rate_limited", reason="register")
     assert server.serve() == 0 and swept
-    # Los dos listeners ANTES de la capa (que niega bind/listen); secretos + Landlock ANTES de build().
+    # Both listeners BEFORE the layer (which denies bind/listen); secrets + Landlock BEFORE build().
     assert order == [f"listen:{cfg.port}", f"listen:{cfg.consent_port}", "confine", "build"]
-    assert built_with == {"consent_host_tables": None}                    # fuera del unit no hay OpenFile=
+    assert built_with == {"consent_host_tables": None}                    # outside the unit there is no OpenFile=
     kwargs = dict(made)
     assert kwargs[cfg.consent_port]["proxy_headers"] is False and "forwarded_allow_ips" not in kwargs[cfg.consent_port]
     assert kwargs[cfg.port]["proxy_headers"] is False
-    assert isinstance(kwargs[cfg.port]["sock"], server.ListeningSocket)  # uvicorn atiende los ya abiertos
+    assert isinstance(kwargs[cfg.port]["sock"], server.ListeningSocket)  # uvicorn serves the already open ones
     assert isinstance(kwargs[cfg.consent_port]["sock"], server.ListeningSocket)
     assert isinstance(real_uvicorn_server(lambda *a: None, "127.0.0.1", 1), uvicorn.Server)
     records = remote.keys.records(remote.audit_path())
@@ -1862,8 +1866,8 @@ def test_serve_wiring_header_deadline_raw_peer_on_approvals_and_final_flush(remo
 
 
 def test_gateway_probe_ports_and_remote_confine_share_the_db_port_source(tmp_path, monkeypatch):
-    """Revisión 2 (sandbox): los puertos TCP que permite confine() en diego-os-remote y los que Gateway pasa a
-    attest.probe_ports salen del mismo helper db.tcp_port("dos_reader"), también con DIEGO_OS_DSN_DOS_READER."""
+    """Review 2 (sandbox): the TCP ports confine() allows in diego-os-remote and the ones Gateway passes to
+    attest.probe_ports come from the same helper db.tcp_port("dos_reader"), also with DIEGO_OS_DSN_DOS_READER."""
     from dataclasses import replace
 
     from diego_os import config as dos_config

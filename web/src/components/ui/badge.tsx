@@ -2,14 +2,15 @@ import { cva, type VariantProps } from "class-variance-authority";
 import type * as React from "react";
 import { cn } from "@/lib/utils";
 
-const badgeVariants = cva("inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-xs font-medium", {
+// Status as quiet text with a dot: no colored pills.
+const badgeVariants = cva("inline-flex shrink-0 items-center gap-2 whitespace-nowrap text-xs leading-4", {
   variants: {
     variant: {
-      default: "border-transparent bg-secondary text-secondary-foreground",
-      ok: "border-ok/30 bg-ok/10 text-ok",
-      warn: "border-warn/30 bg-warn/10 text-warn",
-      bad: "border-bad/30 bg-bad/10 text-bad",
-      outline: "text-muted-foreground",
+      default: "text-subtle",
+      ok: "text-subtle [&>.dot]:bg-ok",
+      warn: "text-warn [&>.dot]:bg-warn",
+      bad: "text-bad [&>.dot]:bg-bad",
+      outline: "text-muted-foreground [&>.dot]:bg-muted-foreground/60",
     },
   },
   defaultVariants: { variant: "default" },

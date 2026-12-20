@@ -1,33 +1,33 @@
-"""Verificador FUERA DE BANDA de la frontera de solo lectura de Diego Money (Whisper Money) detrás del namespace
-"money" del gateway. Escribe ~/.local/state/diego-os/attest/money.json (carpeta 0700, archivo 0600, escritura
-atómica; env DIEGO_OS_ATTEST_MONEY_PATH o --output la cambian). Lo lee, sin efectos,
+"""OUT-OF-BAND verifier of the Diego Money (Whisper Money) read-only boundary behind the gateway's "money"
+namespace. Writes ~/.local/state/diego-os/attest/money.json (folder 0700, file 0600, atomic write; env
+DIEGO_OS_ATTEST_MONEY_PATH or --output change it). It is read, with no side effects, by
 gateway/attest_file.py:load_external_attestation.
 
-Nunca llama una herramienta MCP (ni de lectura) y nunca escribe en la base: solo `podman container/image inspect`
-(campos elegidos con --format: jamás el env del contenedor), `podman exec … tar` de las fuentes del contenedor que
-CORRE, SELECT/SHOW dentro de `START TRANSACTION READ ONLY` y un `op read` del bearer del gateway (en memoria; solo se
-guarda su id, el prefijo numérico antes de "|"). Las credenciales de MySQL nunca pasan por este proceso: el shell o
-PHP DENTRO del contenedor las toma de su propio entorno.
+It never calls an MCP tool (not even a read) and never writes to the database: only `podman container/image inspect`
+(fields chosen with --format: never the container's env), `podman exec … tar` of the sources of the container that
+is RUNNING, SELECT/SHOW inside `START TRANSACTION READ ONLY` and one `op read` of the gateway bearer (in memory; only
+its id, the numeric prefix before "|", is kept). The MySQL credentials never pass through this process: the shell or
+PHP INSIDE the container takes them from its own environment.
 
-Capas (todas fallan cerrado; una capa está bien solo si todos sus checks pasaron):
-- binding: el contenedor de la app corre la imagen fijada por digest en compose.private.yml, publica EXACTAMENTE
-  127.0.0.1:<puerto> → 80/tcp (red bridge, nada más publicado) y ese puerto es el de la URL de money en el gateway.
-- token_scope: las habilidades del token del gateway (id del bearer) son exactamente ["mcp:read"] (consulta en el
-  contenedor de MySQL con su propio usuario), Y el código que corre mantiene la compuerta: /mcp → WhisperMoneyServer
-  con auth:sanctum; WriteTool::respond rechaza sin tokenCan('mcp:write') antes de write(); toda clase registrada es
-  WriteTool o #[IsReadOnly]; ninguna escritura sobrescribe respond/handle (ni por trait); ninguna herramienta cambia
-  su nombre; cada herramienta de la allowlist del gateway es #[IsReadOnly] y NO es WriteTool. Es un tripwire para
-  cambios del upstream (se actualiza solo cada semana), no una prueba contra un upstream malicioso: la frontera real
-  es la capa database.
-- database: CURRENT_USER() y SHOW GRANTS por la conexión del PROPIO app (PHP/PDO dentro del contenedor, con su
-  entorno). Se espera EXACTAMENTE SELECT en `whisper\\_money`.* + UPDATE(last_used_at, updated_at) en
-  personal_access_tokens (+ INSERT en mcp_tool_calls, que create-user.sql da por omisión). Si Laravel pudiera
-  conectarse de otra forma (DB_URL, DB_SOCKET, otra DB_CONNECTION, config cacheada, .env), falla cerrado
-  ("cannot verify the app's database connection"). Hoy el usuario tiene ALL PRIVILEGES: "not_enforced". Nunca se
-  prueban escrituras (ni no-op) contra el usuario de producción.
+Layers (all fail closed; a layer is fine only if all of its checks passed):
+- binding: the app container runs the image pinned by digest in compose.private.yml, publishes EXACTLY
+  127.0.0.1:<port> → 80/tcp (bridge network, nothing else published) and that port is the one in the gateway's
+  money URL.
+- token_scope: the abilities of the gateway token (bearer id) are exactly ["mcp:read"] (queried in the MySQL
+  container with its own user), AND the running code keeps the gate: /mcp → WhisperMoneyServer with auth:sanctum;
+  WriteTool::respond refuses without tokenCan('mcp:write') before write(); every registered class is WriteTool or
+  #[IsReadOnly]; no write overrides respond/handle (not even through a trait); no tool changes its name; every tool
+  on the gateway allowlist is #[IsReadOnly] and NOT WriteTool. It is a tripwire for upstream changes (it updates
+  itself every week), not a proof against a malicious upstream: the real boundary is the database layer.
+- database: CURRENT_USER() and SHOW GRANTS over the app's OWN connection (PHP/PDO inside the container, with its
+  environment). EXACTLY SELECT on `whisper\\_money`.* + UPDATE(last_used_at, updated_at) on personal_access_tokens
+  is expected (+ INSERT on mcp_tool_calls, which create-user.sql grants by default). If Laravel could connect some
+  other way (DB_URL, DB_SOCKET, another DB_CONNECTION, cached config, .env), it fails closed
+  ("cannot verify the app's database connection"). Today the user has ALL PRIVILEGES: "not_enforced". Writes
+  (not even no-ops) are never tried against the production user.
 
-Toda la corrida tiene un tope (DEADLINE_SECONDS, menor que el TimeoutStartSec del unit): un podman colgado deja un
-documento fallido en vez de ninguno.
+The whole run has a cap (DEADLINE_SECONDS, lower than the unit's TimeoutStartSec): a hung podman leaves a failed
+document instead of none.
 """
 
 from __future__ import annotations
@@ -65,17 +65,18 @@ OUTPUT_ENV = "DIEGO_OS_ATTEST_MONEY_PATH"
 DEFAULT_OUTPUT = config.HOME / ".local" / "state" / "diego-os" / "attest" / "money.json"
 CONTAINER_PORT = "80/tcp"
 COMMAND_TIMEOUT = 90.0
-# Tope de TODA la corrida. diego-os-attest.service tiene TimeoutStartSec=300: con 240 s quedan 60 para arrancar Python
-# y escribir el archivo. Así un podman colgado deja un documento FALLIDO (que reemplaza al anterior) en vez de que
-# systemd mate la corrida antes de escribir y siga valiendo el último "ok" hasta que venza (8 h).
+# Cap for the WHOLE run. diego-os-attest.service has TimeoutStartSec=300: with 240 s that leaves 60 to start Python
+# and write the file. That way a hung podman leaves a FAILED document (replacing the previous one) instead of
+# systemd killing the run before it writes and the last "ok" staying valid until it expires (8 h).
 DEADLINE_SECONDS = 240.0
-SECRET_READ_TIMEOUT = 30.0  # el tope fijo de secrets.op_read: sin ese margen, no se llama a `op`
+SECRET_READ_TIMEOUT = 30.0  # the fixed cap of secrets.op_read: without that margin, `op` is not called
 MIN_CALL_SECONDS = 1.0
 DEADLINE_REASON = "verification deadline reached"
 REQUIRED_ABILITIES = ["mcp:read"]
 
-# Privilegios esperados de una instancia de solo lectura (deploy/money-ro/create-user.sql). `whisper\_money`.* va
-# escapado: sin la barra, "_" es comodín y el permiso cubriría otras bases. Las tablas y columnas no son patrones.
+# Expected privileges of a read-only instance (deploy/money-ro/create-user.sql). `whisper\_money`.* is escaped:
+# without the backslash, "_" is a wildcard and the grant would cover other databases. Tables and columns are not
+# patterns.
 REQUIRED_GRANTS = frozenset({
     ("SELECT", "`whisper\\_money`.*"),
     ("UPDATE", "`whisper_money`.`personal_access_tokens`.`last_used_at`"),
@@ -83,7 +84,7 @@ REQUIRED_GRANTS = frozenset({
 })
 OPTIONAL_GRANTS = frozenset({("INSERT", "`whisper_money`.`mcp_tool_calls`")})
 
-# Fuentes que se revisan dentro del contenedor (relativas a /app; attest_php.py las carga por PSR-4, app/ → App\).
+# Sources checked inside the container (relative to /app; attest_php.py loads them by PSR-4, app/ → App\).
 SOURCE_ROOT = "/app"
 SOURCE_PATHS = ("app", "routes/ai.php")
 
@@ -93,18 +94,18 @@ _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _TOKEN_ID = re.compile(r"[1-9][0-9]{0,18}")
 _IMAGE_LINE = re.compile(r"(?m)^[ \t]*image:[ \t]*[\"']?" + re.escape(IMAGE_REPO) + r"(?P<ref>[@:][^\s\"']*)[\"']?[ \t]*$")
 
-# Dentro del contenedor de MySQL: su propio usuario de la app (MYSQL_USER), la contraseña nunca sale de ahí.
+# Inside the MySQL container: its own app user (MYSQL_USER); the password never leaves it.
 MYSQL_SHELL = ('MYSQL_PWD="$MYSQL_PASSWORD" exec mysql --no-defaults --connect-timeout=10 -u"$MYSQL_USER" '
                '-D"$MYSQL_DATABASE" --batch --raw --skip-column-names')
-# Dentro del contenedor de la app: la MISMA conexión que usa Laravel (su conexión por omisión). Solo lectura.
-# - Con config cacheada (/app/bootstrap/cache/config.php; la app principal la crea al arrancar) Laravel no lee el
-#   entorno: se usa la conexión `default` de ese arreglo (con el autoload de Composer: puede traer enums).
-# - Sin ella, la conexión `mysql` de config/database.php desde DB_HOST/DB_PORT/DB_DATABASE/DB_USERNAME/DB_PASSWORD.
-# Si Laravel pudiera conectarse de otra forma que esta prueba no reproduce (una url que pisa usuario y contraseña, un
-# socket, otra conexión por DB_CONNECTION, réplicas read/write, una ruta de caché propia o un .env / .env.<APP_ENV>
-# que agregue variables; los .env*.example de la imagen no se cargan), lo medido no sería lo que corre: falla cerrado con una clase fija "Unverifiable_<motivo>" (el nombre de
-# la variable o del caso; nunca un valor). mcp-ro-entrypoint.sh hace las comprobaciones del entorno al arrancar (y
-# además se niega si hay config cacheada).
+# Inside the app container: the SAME connection Laravel uses (its default connection). Read only.
+# - With cached config (/app/bootstrap/cache/config.php; the main app creates it at startup) Laravel does not read the
+#   environment: the `default` connection of that array is used (with Composer's autoload: it may carry enums).
+# - Without it, the `mysql` connection of config/database.php from DB_HOST/DB_PORT/DB_DATABASE/DB_USERNAME/DB_PASSWORD.
+# If Laravel could connect some other way this probe does not reproduce (a url that overrides user and password, a
+# socket, another connection via DB_CONNECTION, read/write replicas, its own cache path or a .env / .env.<APP_ENV>
+# that adds variables; the image's .env*.example files are not loaded), what is measured would not be what runs: it
+# fails closed with a fixed class "Unverifiable_<reason>" (the name of the variable or the case; never a value).
+# mcp-ro-entrypoint.sh does the environment checks at startup (and also refuses if there is cached config).
 PHP_GRANTS = rb"""<?php
 error_reporting(0);
 $env = static function (string $k): string { $v = getenv($k); return $v === false ? '' : (string) $v; };
@@ -163,7 +164,7 @@ UNVERIFIABLE = "Unverifiable_"
 
 
 class AttestError(RuntimeError):
-    """El verificador no pudo dejar su archivo. El mensaje nunca incluye secretos ni datos."""
+    """The verifier could not write its file. The message never includes secrets or data."""
 
 
 @dataclass(frozen=True)
@@ -172,8 +173,8 @@ class Proc:
     stdout: bytes
 
 
-Runner = Callable[[Sequence[str], bytes, float], Proc]  # (argv, stdin, timeout en segundos)
-_Call = Callable[[Sequence[str], bytes], Proc]  # el runner con el timeout ya puesto por el presupuesto
+Runner = Callable[[Sequence[str], bytes, float], Proc]  # (argv, stdin, timeout in seconds)
+_Call = Callable[[Sequence[str], bytes], Proc]  # the runner with the timeout already set by the budget
 SecretReader = Callable[[str], str]
 
 
@@ -182,12 +183,12 @@ class Target:
     app_container: str = APP_CONTAINER
     mysql_container: str = MYSQL_CONTAINER
     compose_file: Path = COMPOSE_FILE
-    gateway_config: Path | None = None  # None: DIEGO_OS_GATEWAY_CONFIG o deploy/gateway.toml
+    gateway_config: Path | None = None  # None: DIEGO_OS_GATEWAY_CONFIG or deploy/gateway.toml
 
 
 def run_command(argv: Sequence[str], stdin: bytes = b"", timeout: float = COMMAND_TIMEOUT) -> Proc:
-    """Ejecuta sin shell; stdin siempre es un pipe (nunca el de la terminal). El stderr se descarta: puede traer
-    rutas o mensajes del contenedor y nunca se reporta. Al vencer el timeout, subprocess mata el proceso."""
+    """Runs without a shell; stdin is always a pipe (never the terminal's). stderr is discarded: it may carry
+    container paths or messages and is never reported. When the timeout expires, subprocess kills the process."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("OP_")}
     try:
         proc = subprocess.run(list(argv), input=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -209,7 +210,7 @@ def _clip(text: str, limit: int = 300) -> str:
 
 
 class _Budget:
-    """El tiempo que le queda a la corrida (reloj monotónico)."""
+    """The time the run has left (monotonic clock)."""
 
     def __init__(self, seconds: float, clock: Callable[[], float]) -> None:
         self._clock = clock
@@ -219,8 +220,8 @@ class _Budget:
         return self._end - self._clock()
 
     def timeout(self, cap: float = COMMAND_TIMEOUT) -> float:
-        """Timeout de la siguiente llamada: min(cap, lo que queda). Sin margen, CheckFailed: el check falla y el
-        documento se escribe igual."""
+        """Timeout of the next call: min(cap, what is left). With no margin, CheckFailed: the check fails and the
+        document is written anyway."""
         left = self.remaining()
         if left < MIN_CALL_SECONDS:
             raise CheckFailed(DEADLINE_REASON)
@@ -236,13 +237,13 @@ class _Checks:
         return bool(ok)
 
     def run(self, layer: str, name: str, fn: Callable[[], str]) -> bool:
-        """fn devuelve el detalle si pasó o lanza CheckFailed con el motivo. Cualquier otra excepción también
-        cuenta como fallo (solo su clase: nunca su mensaje, que podría traer contenido)."""
+        """fn returns the detail if it passed or raises CheckFailed with the reason. Any other exception also
+        counts as a failure (only its class: never its message, which could carry content)."""
         try:
             return self.add(layer, name, True, fn())
         except CheckFailed as exc:
             return self.add(layer, name, False, str(exc))
-        except Exception as exc:  # noqa: BLE001 - falla cerrado
+        except Exception as exc:  # noqa: BLE001 - fails closed
             return self.add(layer, name, False, f"error ({type(exc).__name__})")
 
     def summary(self, layer: str) -> dict[str, Any]:
@@ -287,7 +288,7 @@ def _inspect_container(runner: _Call, name: str) -> dict[str, Any]:
 # --- binding ---
 
 def compose_pin(text: str) -> str:
-    """El digest (sha256:…) fijado para IMAGE_REPO: exactamente una línea `image:` y por digest."""
+    """The digest (sha256:…) pinned for IMAGE_REPO: exactly one `image:` line, and by digest."""
     refs = [m.group("ref") for m in _IMAGE_LINE.finditer(text)]
     if len(refs) != 1:
         raise CheckFailed(f"compose file has {len(refs)} image lines for {IMAGE_REPO} (expected 1)")
@@ -394,10 +395,10 @@ def _binding(checks: _Checks, target: Target, runner: _Call, endpoint: str | Non
     return running_digest
 
 
-# --- token_scope: id del bearer y habilidades (la compuerta en el código está en attest_php.py) ---
+# --- token_scope: bearer id and abilities (the gate in the code is in attest_php.py) ---
 
 def token_id_from_bearer(token: str) -> int:
-    """Prefijo numérico de un token Sanctum "<id>|<secreto>". El mensaje de error nunca incluye el token."""
+    """Numeric prefix of a Sanctum token "<id>|<secret>". The error message never includes the token."""
     if not isinstance(token, str):
         raise CheckFailed("bearer is not text")
     prefix, sep, rest = token.strip().partition("|")
@@ -415,7 +416,7 @@ def abilities_sql(token_id: int) -> bytes:
 
 
 def check_abilities(stdout: bytes) -> str:
-    """Salida de abilities_sql: un arreglo JSON con la columna `abilities` (texto JSON) de cada fila."""
+    """Output of abilities_sql: a JSON array with the `abilities` column (JSON text) of each row."""
     lines = stdout.decode("utf-8", "strict").strip().splitlines()
     if len(lines) != 1:
         raise CheckFailed("unexpected abilities query output")
@@ -450,7 +451,7 @@ _QUOTED = re.compile(r"`(?:[^`]|``)+`")
 
 
 def _split_privileges(text: str) -> list[str]:
-    """"SELECT, UPDATE (`a`, `b`)" → ["SELECT", "UPDATE (`a`, `b`)"]: comas fuera de paréntesis."""
+    """"SELECT, UPDATE (`a`, `b`)" → ["SELECT", "UPDATE (`a`, `b`)"]: commas outside parentheses."""
     items, depth, last = [], 0, 0
     for k, ch in enumerate(text):
         depth += (ch == "(") - (ch == ")")
@@ -462,8 +463,8 @@ def _split_privileges(text: str) -> list[str]:
 
 
 def parse_grants(lines: Sequence[str], current_user: str) -> tuple[set[tuple[str, str]], bool]:
-    """(privilegios normalizados {(PRIV, alcance)}, tiene ALL). USAGE no otorga nada y se ignora. Cualquier línea
-    que no se entienda (roles, PROXY, otra cuenta, IDENTIFIED…) es CheckFailed: falla cerrado."""
+    """(normalized privileges {(PRIV, scope)}, has ALL). USAGE grants nothing and is ignored. Any line that is not
+    understood (roles, PROXY, another account, IDENTIFIED…) is CheckFailed: fails closed."""
     user, sep, host = current_user.rpartition("@")
     if not sep or not user:
         raise CheckFailed("unexpected CURRENT_USER()")
@@ -511,7 +512,7 @@ def _fmt(privs: Iterable[tuple[str, str]]) -> str:
 
 
 def grants_verdict(lines: Sequence[str], current_user: str) -> str:
-    """Detalle si la cuenta tiene EXACTAMENTE lo esperado; si no, CheckFailed con el motivo."""
+    """Detail if the account has EXACTLY what is expected; otherwise CheckFailed with the reason."""
     privileges, has_all = parse_grants(lines, current_user)
     if has_all:
         raise CheckFailed("not_enforced: app user has ALL PRIVILEGES")
@@ -552,7 +553,7 @@ def parse_identity(stdout: bytes) -> tuple[str, list[str]]:
     return user, grants
 
 
-# --- orquestación ---
+# --- orchestration ---
 
 def _gateway_money(target: Target) -> tuple[str | None, str | None, tuple[str, ...]]:
     from .gateway.config import ConfigError, load, resolve_path
@@ -573,10 +574,10 @@ def _gateway_money(target: Target) -> tuple[str | None, str | None, tuple[str, .
 def verify(target: Target | None = None, *, runner: Runner | None = None,
            secret_reader: SecretReader | None = None, now: Callable[[], datetime] | None = None,
            clock: Callable[[], float] | None = None, deadline: float = DEADLINE_SECONDS) -> dict[str, Any]:
-    """Corre las tres capas y devuelve el documento (sin escribirlo). Nunca lanza por un check fallido.
-    Toda la corrida cabe en `deadline` segundos: cada comando recibe min(COMMAND_TIMEOUT, lo que queda) y lo que ya no
-    cabe falla con DEADLINE_REASON (sin lanzar el comando).
-    runner / secret_reader / now / clock: solo pruebas (por omisión, run_command, secrets.op_read, la hora UTC y
+    """Runs the three layers and returns the document (without writing it). Never raises for a failed check.
+    The whole run fits in `deadline` seconds: each command gets min(COMMAND_TIMEOUT, what is left) and whatever no
+    longer fits fails with DEADLINE_REASON (without launching the command).
+    runner / secret_reader / now / clock: tests only (defaults: run_command, secrets.op_read, UTC time and
     time.monotonic)."""
     target = target or Target()
     budget = _Budget(deadline, clock or time.monotonic)
@@ -609,7 +610,7 @@ def verify(target: Target | None = None, *, runner: Runner | None = None,
             raise CheckFailed(DEADLINE_REASON)
         try:
             bearer = secret_reader(gw["ref"])
-        except Exception as exc:  # noqa: BLE001 - nunca el mensaje: podría traer contexto de op
+        except Exception as exc:  # noqa: BLE001 - never the message: it could carry op context
             raise CheckFailed(f"bearer unavailable ({type(exc).__name__})") from None
         try:
             token["id"] = token_id_from_bearer(bearer)
@@ -676,9 +677,9 @@ def verify(target: Target | None = None, *, runner: Runner | None = None,
 
 
 def write_attestation(doc: Mapping[str, Any], path: Path | str) -> Path:
-    """Escritura atómica: valida el esquema (el mismo del loader), carpeta 0700 propia, archivo 0600, fsync,
-    rename. Nunca sigue un enlace en la carpeta final ni relaja permisos ajenos: si la carpeta ya existe y no es
-    nuestra o es más abierta que 0700, se niega."""
+    """Atomic write: validates the schema (the loader's own), our own 0700 folder, 0600 file, fsync, rename.
+    Never follows a link in the final folder nor loosens someone else's permissions: if the folder already exists
+    and is not ours or is more open than 0700, it refuses."""
     reason = attest_file.validate_document(dict(doc))
     if reason is not None:
         raise AttestError(f"refusing to write an invalid attestation ({reason})")
@@ -692,7 +693,7 @@ def write_attestation(doc: Mapping[str, Any], path: Path | str) -> Path:
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
         raise AttestError(f"{parent} is not a directory owned by this user")
     if created:
-        os.chmod(parent, 0o700)  # mkdir respeta el umask
+        os.chmod(parent, 0o700)  # mkdir honors the umask
     elif stat.S_IMODE(st.st_mode) & 0o077:
         raise AttestError(f"{parent} must be mode 0700")
     data = (json.dumps(doc, ensure_ascii=False, indent=1, sort_keys=True) + "\n").encode()
@@ -716,9 +717,36 @@ def write_attestation(doc: Mapping[str, Any], path: Path | str) -> Path:
     return path
 
 
+SECRET_INCONCLUSIVE = "bearer unavailable (SecretUnavailable)"
+
+
+BEARER_DEPENDENT = frozenset({SECRET_INCONCLUSIVE, "no token id"})   # token_abilities without an id: depends on the bearer
+
+
+def secret_inconclusive(doc: Mapping[str, Any]) -> bool:
+    """Could the run not read the bearer from 1Password (daily limit, Connect down…) and is that the ONLY thing
+    that failed? That says nothing about the token or the backend: "inconclusive", not "failed". If any other check
+    also failed (binding, code, database grants, sandbox…), it is a real failure and is written."""
+    failed = [c for c in doc.get("checks") or () if not (isinstance(c, Mapping) and c.get("ok") is True)]
+    return (any(isinstance(c, Mapping) and c.get("detail") == SECRET_INCONCLUSIVE for c in failed)
+            and all(isinstance(c, Mapping) and c.get("detail") in BEARER_DEPENDENT for c in failed))
+
+
+def write_unless_inconclusive(doc: Mapping[str, Any], path: Path) -> Path:
+    """Writes the verdict, unless it is inconclusive because of 1Password and there is already one: then the previous
+    one is kept (it still expires on its own, attestation_max_age_seconds) and AttestError (cli.py: one line on
+    stderr, exit code 1; the unit ends up failed). With no previous verdict the failed one is written (fails closed,
+    as always). On 2026-12-18, with 1Password out of reads, the 08:02 timer replaced a good verdict with a failed one
+    and money stayed in attestation_failed even though the gateway already had its bearer in memory."""
+    if secret_inconclusive(doc) and os.path.lexists(path):
+        raise AttestError("inconclusive: the bearer could not be read from 1Password; kept the previous verdict")
+    return write_attestation(doc, path)
+
+
 def run_cli(args: argparse.Namespace) -> int:
-    """`diego-os attest money`: escribe el archivo (0 aunque una capa falle: el archivo ES el resultado). --print
-    lo muestra. 1 solo si no se pudo escribir (mensaje saneado en cli.py)."""
+    """`diego-os attest money`: writes the file (0 even if a layer fails: the file IS the result). --print
+    shows it. 1 if it could not be written or if the run was inconclusive because of 1Password
+    (write_unless_inconclusive; message sanitized in cli.py)."""
     target = Target(
         app_container=args.app_container or APP_CONTAINER,
         mysql_container=args.mysql_container or MYSQL_CONTAINER,
@@ -726,7 +754,7 @@ def run_cli(args: argparse.Namespace) -> int:
         gateway_config=Path(args.gateway_config).expanduser() if args.gateway_config else None,
     )
     doc = verify(target)
-    write_attestation(doc, Path(args.output).expanduser() if args.output else default_output())
+    write_unless_inconclusive(doc, Path(args.output).expanduser() if args.output else default_output())
     if args.print:
         print(json.dumps(doc, ensure_ascii=False, indent=1, sort_keys=True))
     return 0

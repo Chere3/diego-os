@@ -1,13 +1,13 @@
 #!/bin/sh
-# Diego Money, fase 2: ExecStartPre de diego-money-mcp-ro.service. Deja en $XDG_RUNTIME_DIR (tmpfs de diego), los dos
-# en 0600, y nunca imprime valores:
-# - diego-money-mcp-ro.compose.env: WM_MCP_RO_IMAGE = la imagen por digest de compose.private.yml (exactamente UNA
-#   línea image: ghcr.io/whisper-money/whisper-money…, y fijada por sha256; si no, falla y la instancia no arranca);
-# - diego-money-mcp-ro.env: mcp-ro.env.tpl renderizada por `op inject` con la service account (solo lectura) de
-#   Hermes. ExecStopPost borra los dos.
+# Diego Money, phase 2: ExecStartPre of diego-money-mcp-ro.service. Leaves in $XDG_RUNTIME_DIR (diego's tmpfs), both
+# at 0600, and never prints values:
+# - diego-money-mcp-ro.compose.env: WM_MCP_RO_IMAGE = the image by digest from compose.private.yml (exactly ONE
+#   image: ghcr.io/whisper-money/whisper-money… line, pinned by sha256; otherwise it fails and the instance does not start);
+# - diego-money-mcp-ro.env: mcp-ro.env.tpl rendered by `op inject` with Hermes' (read-only) service account.
+#   ExecStopPost deletes both.
 set -eu
 umask 077
-: "${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR no definido}"
+: "${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR not set}"
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 COMPOSE=/home/user/proyectos/whisper-money-diego/compose.private.yml
 REPO_RE='ghcr\.io/whisper-money/whisper-money'

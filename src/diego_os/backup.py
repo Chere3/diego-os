@@ -1,18 +1,18 @@
-"""Respaldo diario cifrado de Postgres y prueba de restauración.
+"""Daily encrypted Postgres backup and restore test.
 
-Respaldo:
-- Una conexión dos_reader abre una transacción REPEATABLE READ y exporta su snapshot.
-  En ese mismo snapshot se calcula la huella (conteos y hash de eventos) y `pg_dump --snapshot` vuelca
-  exactamente esos datos.
-- `pg_dump` corre dentro del contenedor. Su salida va por tubería a `age`, cifrada hacia la llave pública
-  `Diego OS Backup`: el texto plano nunca toca disco.
-- Escribe `diego-os-<stamp>.dump.age` (0600) y `diego-os-<stamp>.manifest.json`. El manifest no tiene
-  secretos: conteos, huella, sha256 del archivo cifrado y versión del esquema.
+Backup:
+- A dos_reader connection opens a REPEATABLE READ transaction and exports its snapshot.
+  The fingerprint (counts and event hash) is computed in that same snapshot and `pg_dump --snapshot` dumps
+  exactly that data.
+- `pg_dump` runs inside the container. Its output is piped to `age`, encrypted to the public key
+  `Diego OS Backup`: plaintext never touches disk.
+- Writes `diego-os-<stamp>.dump.age` (0600) and `diego-os-<stamp>.manifest.json`. The manifest has no
+  secrets: counts, fingerprint, sha256 of the encrypted file and schema version.
 
-Prueba de restauración:
-- Levanta un Postgres efímero (tmpfs, puerto aleatorio en 127.0.0.1) con la misma imagen fijada.
-- Descifra con la llave privada leída de 1Password; pasa por un pipe a `age`, nunca a disco.
-- Restaura y compara la huella con el manifest. Cualquier diferencia es un fallo.
+Restore test:
+- Starts an ephemeral Postgres (tmpfs, random port on 127.0.0.1) with the same pinned image.
+- Decrypts with the private key read from 1Password; it goes through a pipe to `age`, never to disk.
+- Restores and compares the fingerprint with the manifest. Any difference is a failure.
 """
 
 from __future__ import annotations
@@ -38,10 +38,11 @@ import psycopg
 from . import config, db
 from .secrets import op_read
 
-AGE = config.AGE_BIN  # un solo age para respaldos y bitácoras selladas
+AGE = config.AGE_BIN  # a single age for backups and sealed logs
 PODMAN = "/usr/bin/podman"
 AGE_HEADER = b"age-encryption.org/v1\n"
 NAME_RE = re.compile(r"^diego-os-(\d{8})-(\d{6})\.dump\.age$")
+LOCATION_NAME_RE = re.compile(r"^diego-os-location-(\d{8})-(\d{6})\.tar\.age$")
 KEEP_DAILY = 14
 KEEP_MONTHLY = 12
 
@@ -61,7 +62,7 @@ FINGERPRINT_SQL = {
 
 
 class BackupError(RuntimeError):
-    """Mensaje seguro para logs/WhatsApp (sin secretos ni datos)."""
+    """Message safe for logs/WhatsApp (no secrets or data)."""
 
 
 @dataclass(frozen=True)
@@ -105,7 +106,7 @@ def backup(out_dir: Path = config.BACKUP_DIR, *, recipient_file: Path = config.B
                 enc = subprocess.Popen([AGE, "-R", str(recipient_file)], stdin=dump.stdout, stdout=out,
                                        stderr=subprocess.PIPE)
                 dump.stdout.close()
-                enc.communicate(timeout=1800)  # stderr se descarta: nunca se registra
+                enc.communicate(timeout=1800)  # stderr is discarded: never logged
                 dump.stderr.read()
                 dump.wait(timeout=60)
             if dump.returncode != 0:
@@ -148,7 +149,7 @@ def _free_port() -> int:
 
 @contextlib.contextmanager
 def ephemeral_postgres(image: str) -> Iterator[tuple[str, str]]:
-    """(nombre del contenedor, DSN de superusuario). Datos en tmpfs; se borra al salir."""
+    """(container name, superuser DSN). Data on tmpfs; removed on exit."""
     name = f"diego-os-restore-{secrets.token_hex(4)}"
     password = secrets.token_hex(16)
     port = _free_port()
@@ -219,12 +220,62 @@ def restore_test(path: Path | None = None, *, private_key: Callable[[], str] | N
             "seconds": round(time.monotonic() - started, 1)}
 
 
-def prune(out_dir: Path = config.BACKUP_DIR, *, today: date | None = None) -> list[str]:
-    """Conserva los últimos KEEP_DAILY días y el primer respaldo de cada uno de los últimos KEEP_MONTHLY meses."""
+def backup_location(out_dir: Path = config.BACKUP_DIR, *, recipient_file: Path = config.BACKUP_RECIPIENT,
+                    store: Path = config.LOCATION_STORE, now: datetime | None = None) -> Path | None:
+    """Places (location.py): the store is already end-to-end ciphertext (the key is not on zephyr); here it is packed
+    into a tar and encrypted AGAIN with age to the backup key. No store, None (nothing to back up)."""
+    import tarfile
+
+    if not store.is_dir():
+        return None
+    if not recipient_file.is_file():
+        raise BackupError("backup recipient not configured")
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stamp = (now or datetime.now(config.TZ)).strftime("%Y%m%d-%H%M%S")
+    final = out_dir / f"diego-os-location-{stamp}.tar.age"
+    partial = final.with_name(final.name + ".partial")
+    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            enc = subprocess.Popen([AGE, "-R", str(recipient_file)], stdin=subprocess.PIPE, stdout=out,
+                                   stderr=subprocess.PIPE)
+            try:
+                with tarfile.open(fileobj=enc.stdin, mode="w|") as tar:
+                    for path in sorted(store.rglob("*")):
+                        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                            continue  # the store never has links: if one shows up, it is not followed
+                        if path.name.endswith(".tmp"):
+                            continue
+                        tar.add(path, arcname=str(path.relative_to(store)), recursive=False)
+            finally:
+                enc.stdin.close()  # type: ignore[union-attr]
+            enc.stderr.read()  # type: ignore[union-attr]  # discarded: never logged
+            enc.wait(timeout=1800)
+        if enc.returncode != 0:
+            raise BackupError(f"age failed (exit {enc.returncode})")
+        with partial.open("rb") as f:
+            if f.read(len(AGE_HEADER)) != AGE_HEADER:
+                raise BackupError("output is not an age file")
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    os.replace(partial, final)
+    return final
+
+
+def prune_location(out_dir: Path = config.BACKUP_DIR, *, today: date | None = None) -> list[str]:
+    """Same retention as the Postgres backups, for the Places ones."""
+    return prune(out_dir, today=today, pattern="diego-os-location-*.tar.age", name_re=LOCATION_NAME_RE,
+                 suffix=".tar.age")
+
+
+def prune(out_dir: Path = config.BACKUP_DIR, *, today: date | None = None, pattern: str = "diego-os-*.dump.age",
+          name_re: re.Pattern[str] = NAME_RE, suffix: str = ".dump.age") -> list[str]:
+    """Keeps the last KEEP_DAILY days and the first backup of each of the last KEEP_MONTHLY months."""
     today = today or datetime.now(config.TZ).date()
     files = []
-    for p in out_dir.glob("diego-os-*.dump.age"):
-        m = NAME_RE.match(p.name)
+    for p in out_dir.glob(pattern):
+        m = name_re.match(p.name)
         if m:
             files.append((datetime.strptime(m.group(1), "%Y%m%d").date(), p))
     files.sort()
@@ -237,7 +288,8 @@ def prune(out_dir: Path = config.BACKUP_DIR, *, today: date | None = None) -> li
     for _, p in files:
         if p not in keep:
             p.unlink()
-            p.with_name(p.name.removesuffix(".dump.age") + ".manifest.json").unlink(missing_ok=True)
+            if suffix == ".dump.age":
+                p.with_name(p.name.removesuffix(".dump.age") + ".manifest.json").unlink(missing_ok=True)
             removed.append(p.name)
     return removed
 
@@ -251,13 +303,16 @@ def write_status(status: dict[str, Any], path: Path = config.BACKUP_STATUS) -> N
 
 
 def run_daily() -> dict[str, Any]:
-    """Respaldo + prueba de restauración + retención. Para el cron."""
+    """Backup + restore test + retention. For the cron."""
     status: dict[str, Any] = {"started_at": datetime.now(UTC).isoformat()}
     try:
         path = backup()
         status["backup"] = path.name
         status["restore_test"] = restore_test(path)
         status["pruned"] = prune()
+        location = backup_location()
+        status["location_backup"] = location.name if location else None
+        status["location_pruned"] = prune_location()
         status["ok"] = True
     except Exception as exc:
         status["ok"] = False

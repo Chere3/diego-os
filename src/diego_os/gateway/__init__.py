@@ -1,24 +1,24 @@
-"""Gateway de Diego OS: herramientas de solo lectura de otros MCP y locales, detrás de `diego-os-mcp`.
+"""Diego OS gateway: read-only tools from other MCP servers and local ones, behind `diego-os-mcp`.
 
-API para quien arma un servidor (stdio de Hermes o el remoto de claude.ai):
+API for whoever builds a server (Hermes' stdio one or the claude.ai remote one):
 
     load_gateway(path=None, *, audit_path=None, cache_path=None, via="stdio", namespaces=None,
                  environ=None) -> Gateway | None
 
-- path: config TOML. None → env DIEGO_OS_GATEWAY_CONFIG o deploy/gateway.toml; None de regreso si el gateway
-  está apagado (variable vacía o archivo inexistente). Una ruta explícita que no existe o una config inválida
-  levantan ConfigError.
-- audit_path / cache_path: rutas absolutas que reemplazan las de la config. La bitácora es SELLADA con age
-  (sealed_log.py, destinatarios en config.AUDIT_RECIPIENTS); el candado de smartlife vive en su misma carpeta.
-- via: "stdio" o "remote"; va en cada registro de auditoría.
-- namespaces: conjunto de namespaces a conservar, remotos y locales (money, oralb, proton, hermes, alexa,
-  kasa, smartlife…); None = todos. Las herramientas cruzadas (gateway_status, get_day_full) siguen a cross_tools
-  y solo ven lo conservado.
+- path: TOML config. None → env DIEGO_OS_GATEWAY_CONFIG or deploy/gateway.toml; returns None if the gateway
+  is off (empty variable or missing file). An explicit path that does not exist or an invalid config
+  raise ConfigError.
+- audit_path / cache_path: absolute paths that replace the ones in the config. The log is SEALED with age
+  (sealed_log.py, recipients in config.AUDIT_RECIPIENTS); the smartlife lock lives in the same folder.
+- via: "stdio" or "remote"; goes into every audit record.
+- namespaces: set of namespaces to keep, remote and local (money, oralb, proton, hermes, alexa,
+  kasa, smartlife…); None = all. The cross tools (gateway_status, get_day_full) follow cross_tools
+  and only see what was kept.
 
-Auditoría por llamada: Gateway.call_tool(name, arguments, *, client=None) y, para herramientas nativas,
-gateway.audit.record(tool, outcome, duration_ms, *, via=None, client=None). client es un prefijo corto y opaco
-del client_id (se recorta a 12 caracteres); sin él se usa store.AUDIT_CLIENT (ContextVar) si el servidor lo fijó
-alrededor de la solicitud. Nunca argumentos ni resultados.
+Per-call audit: Gateway.call_tool(name, arguments, *, client=None) and, for native tools,
+gateway.audit.record(tool, outcome, duration_ms, *, via=None, client=None). client is a short, opaque prefix
+of the client_id (cut to 12 characters); without it, store.AUDIT_CLIENT (ContextVar) is used if the server set it
+around the request. Never arguments or results.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ __all__ = ["AUDIT_CLIENT", "ConfigError", "Gateway", "GatewayConfig", "load_gate
 def load_gateway(path: Path | str | None = None, *, audit_path: Path | str | None = None,
                  cache_path: Path | str | None = None, via: str = "stdio", namespaces: Iterable[str] | None = None,
                  environ: Mapping[str, str] | None = None) -> Gateway | None:
-    """Ver el docstring del módulo. Sin argumentos se comporta como antes (diego-os-mcp por stdio)."""
+    """See the module docstring. Without arguments it behaves as before (diego-os-mcp over stdio)."""
     if path is None:
         resolved = resolve_path(os.environ if environ is None else environ)
         if resolved is None:

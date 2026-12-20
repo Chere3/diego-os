@@ -1,16 +1,16 @@
-"""Cliente REST de SOLO LECTURA para Canvas LMS (UAG).
+"""READ-ONLY REST client for Canvas LMS (UAG).
 
-Un token personal de Canvas no tiene alcances de solo lectura: la frontera está en este cliente.
-- Solo sabe hacer GET (no existe parámetro `method` ni ningún otro verbo HTTP).
-- Host fijado al construirse contra una allowlist cerrada (`uag.instructure.com`, `uagonline.instructure.com`),
-  siempre HTTPS con verificación TLS estándar (nunca `verify=False`).
-- Allowlist de rutas por coincidencia completa: `/api/v1/courses` y `/api/v1/courses/<id>/assignments`.
-- Allowlist estricta de llaves y valores de query.
-- Nunca sigue redirecciones (`CanvasUnexpectedRedirect`), para que `Authorization` jamás viaje a otro host.
-- Paginación RFC 5988 (`Link: <...>; rel="next"`): cada página siguiente pasa por la misma validación de host,
-  ruta y query antes de tocar la red.
-- Límites: 5 MiB por respuesta, 50 páginas, 1 s entre llamadas, backoff acotado ante 403/429 por límite de tasa.
-- Higiene de credenciales: el token jamás aparece en excepciones, logs ni `repr()`.
+A personal Canvas token has no read-only scopes: the boundary is this client.
+- It can only do GET (there is no `method` parameter and no other HTTP verb).
+- Host pinned at construction against a closed allowlist (`uag.instructure.com`, `uagonline.instructure.com`),
+  always HTTPS with standard TLS verification (never `verify=False`).
+- Path allowlist by full match: `/api/v1/courses` and `/api/v1/courses/<id>/assignments`.
+- Strict allowlist of query keys and values.
+- Never follows redirects (`CanvasUnexpectedRedirect`), so `Authorization` never travels to another host.
+- RFC 5988 pagination (`Link: <...>; rel="next"`): each next page goes through the same host, path and query
+  checks before touching the network.
+- Limits: 5 MiB per response, 50 pages, 1 s between calls, bounded backoff on 403/429 rate limiting.
+- Credential hygiene: the token never appears in exceptions, logs or `repr()`.
 """
 
 from __future__ import annotations
@@ -55,26 +55,26 @@ MAX_BACKOFF_SECONDS = 15.0
 
 
 class CanvasError(RuntimeError):
-    """Error base del cliente Canvas. El mensaje nunca incluye el token ni datos del servidor."""
+    """Base error of the Canvas client. The message never includes the token or server data."""
 
 
 class CanvasPolicyError(CanvasError):
-    """URL, host, ruta o parámetro de consulta fuera de la allowlist (rechazado antes de la red)."""
+    """URL, host, path or query parameter outside the allowlist (rejected before the network)."""
 
 
 class CanvasUnexpectedRedirect(CanvasError):
-    """Canvas respondió 3xx; nunca se siguen redirecciones para proteger el encabezado Authorization."""
+    """Canvas answered 3xx; redirects are never followed, to protect the Authorization header."""
 
 
 class CanvasTokenRejected(CanvasError):
-    """HTTP 401: el token de Canvas fue rechazado o venció."""
+    """HTTP 401: the Canvas token was rejected or expired."""
 
 
 class CanvasUnavailable(CanvasError):
-    """Error de red, timeout, HTTP inesperado, límite de tamaño/páginas o JSON inválido."""
+    """Network error, timeout, unexpected HTTP, size/page limit or invalid JSON."""
 
 
-# Firma de transporte inyectable para pruebas: (url, headers, timeout) -> (status, headers_lower, body_bytes)
+# Injectable transport signature for tests: (url, headers, timeout) -> (status, headers_lower, body_bytes)
 Transport = Callable[[str, Mapping[str, str], float], tuple[int, Mapping[str, str], bytes]]
 
 
@@ -84,7 +84,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def normalize_base_url(base_url: str) -> str:
-    """Valida que `base_url` sea `https://<host permitido>` sin ruta, credenciales, puerto ni query."""
+    """Checks that `base_url` is `https://<allowed host>` with no path, credentials, port or query."""
     if not isinstance(base_url, str) or not base_url.strip():
         raise CanvasPolicyError("base_url is required")
     parts = urlsplit(base_url.strip())
@@ -103,7 +103,7 @@ def normalize_base_url(base_url: str) -> str:
 
 
 def validate_query_params(pairs: Sequence[tuple[str, str]]) -> None:
-    """Valida pares (clave, valor) de query contra la allowlist cerrada."""
+    """Checks query (key, value) pairs against the closed allowlist."""
     for key, value in pairs:
         if key not in ALLOWED_QUERY_KEYS:
             raise CanvasPolicyError(f"query parameter {key!r} is not allowed")
@@ -118,7 +118,7 @@ def validate_query_params(pairs: Sequence[tuple[str, str]]) -> None:
 
 
 def validate_url(url: str, *, expected_host: str) -> str:
-    """Comprueba que `url` sea HTTPS, en `expected_host`, en una ruta permitida y con query permitida."""
+    """Checks that `url` is HTTPS, on `expected_host`, on an allowed path and with an allowed query."""
     if not isinstance(url, str) or not url or any(c in url for c in ("\r", "\n")):
         raise CanvasPolicyError("invalid url")
     parts = urlsplit(url)
@@ -137,7 +137,7 @@ def validate_url(url: str, *, expected_host: str) -> str:
 
 
 def parse_next_link(link_header: str | None) -> str | None:
-    """Extrae la URL de `rel="next"` de un encabezado RFC 5988 `Link`."""
+    """Extracts the `rel="next"` URL from an RFC 5988 `Link` header."""
     if not link_header:
         return None
     for match in _LINK_PART.finditer(link_header):
@@ -177,7 +177,7 @@ def _default_transport(url: str, headers: Mapping[str, str], timeout: float) -> 
 
 
 class CanvasReadClient:
-    """Cliente Canvas solo GET con allowlist estricta de host, rutas y parámetros."""
+    """GET-only Canvas client with a strict allowlist of host, paths and parameters."""
 
     def __init__(
         self,
@@ -280,7 +280,7 @@ class CanvasReadClient:
         return min(MAX_BACKOFF_SECONDS, float(2 ** (attempt + 1)))
 
     def get(self, path: str, params: Sequence[tuple[str, str]] = ()) -> list[dict[str, Any]]:
-        """GET paginado de una colección JSON de Canvas dentro de la allowlist."""
+        """Paginated GET of a Canvas JSON collection inside the allowlist."""
         url: str | None = self._build_url(path, params)
         items: list[dict[str, Any]] = []
         pages = 0
@@ -298,7 +298,7 @@ class CanvasReadClient:
         return items
 
     def list_courses(self) -> list[dict[str, Any]]:
-        """Cursos donde Diego está inscrito como alumno y activos."""
+        """Active courses where Diego is enrolled as a student."""
         return self.get(
             "/api/v1/courses",
             (
@@ -309,7 +309,7 @@ class CanvasReadClient:
         )
 
     def list_assignments(self, course_id: int) -> list[dict[str, Any]]:
-        """Actividades y evaluaciones de un curso con el estado de entrega propio."""
+        """Assignments and quizzes of a course with his own submission status."""
         if isinstance(course_id, bool) or not isinstance(course_id, int) or course_id <= 0:
             raise CanvasPolicyError("course_id must be a positive integer")
         return self.get(

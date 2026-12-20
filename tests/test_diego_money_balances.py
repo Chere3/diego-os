@@ -1,6 +1,6 @@
-"""Saldos y deudas de Diego Money: normalización, ausente ≠ cero, ambas vistas de tarjeta e idempotencia.
+"""Diego Money balances and debts: normalization, absent ≠ zero, both card views and idempotency.
 
-Datos sintéticos (no son de Diego).
+Synthetic data (not Diego's).
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ def card(id_, name, used, limit=5_000_000, **extra):
         id_, name, "credit_card",
         credit_card_usage={"limit": limit, "used": used, "available": limit - used,
                            "period_from": "2026-11-20", "period_to": "2026-12-19"},
-        # Como en vivo: las fechas del detalle son anclas viejas, antes del estado vigente (next_payment).
+        # As in production: the detail dates are old anchors, before the current statement (next_payment).
         credit_card_detail={"credit_limit": limit, "payment_due_date": "2026-11-09",
                             "statement_closing_date": "2026-10-20", "statement_frequency": "monthly"},
         credit_card_statement={
@@ -73,7 +73,7 @@ def base_state():
 
 
 class FakeServer:
-    """Imita las tres herramientas de lectura; `state` es mutable para simular cambios en el origen."""
+    """Mimics the three read tools; `state` is mutable to simulate changes at the source."""
 
     def __init__(self, state=None):
         self.state = state or base_state()
@@ -124,8 +124,8 @@ def test_types_ids_ts_and_origins():
                          "origin": "get_net_worth.evolution.data"}
     loan = events[("loan_balance", "acc-loan")].data
     assert loan["balance_minor"] == 8_000_000 and loan["origin"] == "get_net_worth.evolution.data"
-    assert not {"interest_rate", "rate", "term_months"} & set(loan)  # la fuente no los da: no se inventan
-    other = events[("balance_snapshot", "acc-other-space")].data      # solo en get_net_worth: metadatos de ahí
+    assert not {"interest_rate", "rate", "term_months"} & set(loan)  # the source does not provide them: not invented
+    other = events[("balance_snapshot", "acc-other-space")].data      # only in get_net_worth: metadata from there
     assert (other["account"], other["type"], other["bank"]) == ("Ahorro pareja", "savings", "BBVA")
     nu = events[("card_statement", "acc-nu")].data
     assert nu["used_minor"] == 250_000 and nu["limit_minor"] == 5_000_000 and nu["available_minor"] == 4_750_000
@@ -166,11 +166,11 @@ def test_absent_is_not_zero():
     state["balances"]["acc-chk"] = float("nan")
     state["budgets"].append(budget("b-half", "Medio", 1000, None, None))
     events = by_key(run_events(FakeServer(state)))
-    assert ("balance_snapshot", "acc-old") not in events          # saldo null (archivada) → sin evento
-    assert ("balance_snapshot", "acc-chk") not in events          # NaN → ausente
-    assert ("card_statement", "acc-bare-card") not in events      # sin ningún valor → sin evento
+    assert ("balance_snapshot", "acc-old") not in events          # null balance (archived) → no event
+    assert ("balance_snapshot", "acc-chk") not in events          # NaN → absent
+    assert ("card_statement", "acc-bare-card") not in events      # no value at all → no event
     assert ("budget_status", "b-empty") not in events
-    coverage = events[("balance_coverage", "coverage")].data       # lo desconocido queda dicho, no en cero
+    coverage = events[("balance_coverage", "coverage")].data       # the unknown is stated, not set to zero
     assert {a["account_id"] for a in coverage["without_balance"]} == {"acc-old", "acc-chk", "acc-bare-card"}
     assert coverage["accounts_with_balance"] == coverage["accounts_listed"] - 3
     nu = events[("card_statement", "acc-nu")].data
@@ -190,7 +190,7 @@ def test_limit_falls_back_to_card_detail_but_statement_dates_do_not():
     nu = by_key(run_events(FakeServer(state)))[("card_statement", "acc-nu")].data
     assert nu["limit_minor"] == 5_000_000
     assert nu["origins"]["limit_minor"] == "list_accounts.credit_card_detail.credit_limit"
-    # Las fechas del detalle son anclas viejas: usarlas haría ver vencido un pago. Sin estado, no hay fecha.
+    # The detail dates are old anchors: using them would make a payment look overdue. No statement, no date.
     assert "payment_due_date" not in nu and "statement_closing_date" not in nu
     assert not {"2026-11-09", "2026-10-20"} & set(map(str, nu.values()))
     assert nu["next_closing_date"] == "2026-12-19"
@@ -211,7 +211,7 @@ def test_names_keep_punctuation_and_drop_only_control_and_format_chars():
     assert dmb._name("Ahorro 10% ¡meta! (pareja) $ = <ok> | @casa; \"MX\" 🏦") == (
         "Ahorro 10% ¡meta! (pareja) $ = <ok> | @casa; \"MX\" 🏦")
     assert dmb._name("Nu\tCrédito\nPlata\x1b[0m\x00") == "Nu Crédito Plata [0m"
-    assert dmb._name("Ua\u200blá\u202e\ufeff  ") == "Ualá"               # Cf (invisibles, bidi) fuera
+    assert dmb._name("Ua\u200blá\u202e\ufeff  ") == "Ualá"               # Cf (invisible, bidi) removed
     assert dmb._name("x" * 59 + " yz") == "x" * 59 and dmb._name("\x00\u200b ") is None
     state = base_state()
     state["budgets"][0]["name"] = "Comida: 50% ✓"
@@ -220,7 +220,7 @@ def test_names_keep_punctuation_and_drop_only_control_and_format_chars():
 
 def test_latest_row_not_after_today_is_used_and_dated():
     state = base_state()
-    state["lag_days"] = 1                                          # la fuente aún no tiene la fila de hoy
+    state["lag_days"] = 1                                          # the source does not have today's row yet
     events = by_key(run_events(FakeServer(state)))
     snap = events[("balance_snapshot", "acc-chk")]
     assert snap.data["as_of"] == "2026-12-12" and snap.local_date == TODAY
@@ -248,11 +248,11 @@ def test_run_is_idempotent_and_keeps_history(dsns):
         s2 = DiegoMoneyBalancesAdapter(today=TODAY, client=server).run(conn)
         assert s1.inserted == s1.seen > 0
         assert (s2.inserted, s2.updated, s2.unchanged) == (0, 0, s1.seen)
-        server.state["balances"]["acc-nu"] = -300_000                 # misma fecha: la última corrida gana
+        server.state["balances"]["acc-nu"] = -300_000                 # same date: the last run wins
         s3 = DiegoMoneyBalancesAdapter(today=TODAY, client=server).run(conn)
         assert (s3.inserted, s3.updated) == (0, 1)
         s4 = DiegoMoneyBalancesAdapter(today=TODAY + timedelta(days=1), client=server).run(conn)
-        assert s4.inserted == s1.seen and s4.deleted == 0             # otro día: otra foto, la anterior queda
+        assert s4.inserted == s1.seen and s4.deleted == 0             # another day: another snapshot, the previous one stays
         rows = conn.execute("SELECT local_date, count(*), count(deleted_at) FROM events "
                             "WHERE source = 'diego_money_balances' GROUP BY 1 ORDER BY 1").fetchall()
         assert rows == [(TODAY, s1.seen, 0), (TODAY + timedelta(days=1), s1.seen, 0)]
@@ -276,7 +276,7 @@ def test_production_client_is_throttled_with_exact_allowlist(monkeypatch):
 
 
 class FakeTransport:
-    """Transporte MCP falso: responde tools/list y despacha tools/call al FakeServer."""
+    """Fake MCP transport: answers tools/list and dispatches tools/call to the FakeServer."""
 
     def __init__(self, server, read_only=True):
         self.server, self.read_only, self.methods = server, read_only, []

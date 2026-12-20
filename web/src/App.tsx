@@ -1,27 +1,88 @@
-import { Activity, BookOpen, Home, LogOut, Moon, MoonStar, Sun, Wallet } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
-import { Button } from "@/components/ui/button";
+import { Activity, AlarmClock, BookOpen, Briefcase, Home, LogOut, MapPin, Moon, MoonStar, Plug, Sun, Wallet } from "lucide-react";
+import { Component, type ComponentType, lazy, type ReactNode, Suspense, useCallback, useEffect, useState } from "react";
+import { Brand } from "@/components/Brand";
+import { GapPatternDefs } from "@/components/ui/chart-tokens";
 import { getToken, setToken } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { Aprendizaje } from "@/views/Aprendizaje";
-import { Cruce } from "@/views/Cruce";
-import { Finanzas } from "@/views/Finanzas";
-import { Inicio } from "@/views/Inicio";
+import { Overview } from "@/views/Overview";
 import { Login } from "@/views/Login";
-import { Salud } from "@/views/Salud";
+
+// Overview (the default view) ships in the main file; every other view in its own, fetched when opened or
+// earlier: in idle time after the first paint, or when the pointer nears its link. Places (map, crypto) only that way.
+type ViewProps = { onAuthError: () => void };
+function lazyView(load: () => Promise<ComponentType<ViewProps>>) {
+  let pending: Promise<{ default: ComponentType<ViewProps> }> | null = null;
+  // If it fails (network, or a new version no longer has that file), the next attempt fetches it again.
+  const preload = () => (pending ??= load().then((c) => ({ default: c }), (e) => { pending = null; throw e; }));
+  return Object.assign(lazy(preload), { preload });
+}
+const LAZY = {
+  health: lazyView(() => import("@/views/Health").then((m) => m.Health)),
+  finance: lazyView(() => import("@/views/Finance").then((m) => m.Finance)),
+  home: lazyView(() => import("@/views/Home").then((m) => m.Home)),
+  routine: lazyView(() => import("@/views/Routine").then((m) => m.Routine)),
+  places: lazyView(() => import("@/views/Places").then((m) => m.Places)),
+  learning: lazyView(() => import("@/views/Learning").then((m) => m.Learning)),
+  career: lazyView(() => import("@/views/Career").then((m) => m.Career)),
+  "sleep-tenaz": lazyView(() => import("@/views/SleepTenaz").then((m) => m.SleepTenaz)),
+};
+const preloadView = (id: string): Promise<unknown> =>
+  (LAZY[id as keyof typeof LAZY]?.preload() ?? Promise.resolve()).catch(() => { /* retried when opened */ });
+// In idle time and one at a time, the light views; Places is heavy and is fetched only if Diego heads for it.
+function preloadWhenIdle(): () => void {
+  const ids = (Object.keys(LAZY) as (keyof typeof LAZY)[]).filter((id) => id !== "places");
+  let stopped = false;
+  const ric = (window as { requestIdleCallback?: (cb: () => void, o: { timeout: number }) => number }).requestIdleCallback;
+  const idle = (cb: () => void) => (ric ? ric.call(window, cb, { timeout: 5000 }) : window.setTimeout(cb, 2000));
+  const next = () => { const id = ids.shift(); if (id && !stopped) void preloadView(id).then(() => idle(next)); };
+  const start = window.setTimeout(() => idle(next), 3000); // after Overview requested and painted its data
+  return () => { stopped = true; window.clearTimeout(start); };
+}
+
+// A view file that doesn't arrive (no network, or a new version no longer has it) doesn't take down the dashboard.
+class ViewBoundary extends Component<{ children: ReactNode; view: string }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidUpdate(prev: { view: string }) { if (prev.view !== this.props.view && this.state.failed) this.setState({ failed: false }); }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="rounded-md border p-6 text-sm text-subtle">
+        Could not load this view. <button type="button" className="underline" onClick={() => location.reload()}>Reload</button>
+      </div>
+    );
+  }
+}
 
 const NAV = [
-  { id: "inicio", label: "Inicio", icon: Home },
-  { id: "salud", label: "Salud", icon: Activity },
-  { id: "finanzas", label: "Finanzas", icon: Wallet },
-  { id: "aprendizaje", label: "Aprendizaje", icon: BookOpen },
-  { id: "cruce", label: "Sueño × Tenaz", icon: MoonStar },
+  { id: "overview", label: "Overview", icon: Home },
+  { id: "health", label: "Health", icon: Activity },
+  { id: "finance", label: "Finance", icon: Wallet },
+  { id: "home", label: "Home", icon: Plug },
+  { id: "routine", label: "Routine", icon: AlarmClock },
+  { id: "places", label: "Places", icon: MapPin },
+  { id: "learning", label: "Learning", icon: BookOpen },
+  { id: "career", label: "Career & social", icon: Briefcase },
+  { id: "sleep-tenaz", label: "Sleep × Tenaz", icon: MoonStar },
 ] as const;
 type ViewId = (typeof NAV)[number]["id"];
 
+// Old Spanish hashes (bookmarks, the Mac app's start URL, docs) still open the right view.
+const LEGACY: Record<string, ViewId> = {
+  inicio: "overview", salud: "health", finanzas: "finance", hogar: "home", rutina: "routine",
+  lugares: "places", aprendizaje: "learning", carrera: "career", cruce: "sleep-tenaz",
+};
+
 function currentView(): ViewId {
-  const id = location.hash.replace(/^#\/?/, "").split("?")[0];
-  return (NAV.find((n) => n.id === id)?.id ?? "inicio") as ViewId;
+  const [id, ...rest] = location.hash.replace(/^#\/?/, "").split("?");
+  const alias = Object.prototype.hasOwnProperty.call(LEGACY, id) ? LEGACY[id] : undefined;
+  if (alias) {
+    // Swap the hash in place (no new history entry, no hashchange event).
+    const query = rest.length ? `?${rest.join("?")}` : "";
+    history.replaceState(history.state, "", `${location.pathname}${location.search}#/${alias}${query}`);
+    return alias;
+  }
+  return (NAV.find((n) => n.id === id)?.id ?? "overview") as ViewId;
 }
 
 export function App() {
@@ -34,6 +95,7 @@ export function App() {
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
+  useEffect(() => (authed ? preloadWhenIdle() : undefined), [authed]);
   const onAuthError = useCallback(() => { setToken(null); setAuthed(false); }, []);
   const toggleTheme = () => {
     const next = !dark;
@@ -44,34 +106,47 @@ export function App() {
 
   if (!authed) return <Login onDone={() => setAuthed(true)} />;
 
-  const View = { inicio: Inicio, salud: Salud, finanzas: Finanzas, aprendizaje: Aprendizaje, cruce: Cruce }[view];
+  const View: ComponentType<ViewProps> = view === "overview" ? Overview : LAZY[view];
+  const row = "flex h-9 items-center gap-3 whitespace-nowrap rounded-md px-3 text-sm transition-colors duration-150";
   return (
-    <div className="min-h-screen lg:grid lg:grid-cols-[232px_1fr]">
-      <aside className="sticky top-0 z-20 flex items-center gap-2 border-b bg-background/80 px-4 py-3 backdrop-blur lg:h-screen lg:flex-col lg:items-stretch lg:border-b-0 lg:border-r lg:px-3 lg:py-5">
-        <div className="mr-2 flex items-center gap-2 px-2 lg:mb-6">
-          <div className="grid h-8 w-8 place-items-center rounded-xl bg-gradient-to-br from-chart-1 to-chart-3 text-sm font-bold text-background">D</div>
-          <span className="hidden font-semibold tracking-tight sm:inline">Diego OS</span>
+    <div className="min-h-screen lg:grid lg:grid-cols-[240px_1fr]">
+      <GapPatternDefs />
+      <aside className="sticky top-0 z-20 border-b bg-sidebar lg:flex lg:h-screen lg:flex-col lg:border-b-0 lg:border-r lg:px-3 lg:py-5">
+        <div className="flex h-14 items-center justify-between px-4 lg:mb-6 lg:h-auto lg:px-3">
+          <Brand />
+          <div className="flex gap-1 lg:hidden">
+            <button type="button" onClick={toggleTheme} aria-label={dark ? "Light theme" : "Dark theme"} className="grid h-8 w-8 place-items-center rounded-md text-muted-foreground hover:bg-raised hover:text-foreground">
+              {dark ? <Sun className="h-4 w-4" strokeWidth={1.5} /> : <Moon className="h-4 w-4" strokeWidth={1.5} />}
+            </button>
+            <button type="button" onClick={onAuthError} aria-label="Sign out" className="grid h-8 w-8 place-items-center rounded-md text-muted-foreground hover:bg-raised hover:text-foreground">
+              <LogOut className="h-4 w-4" strokeWidth={1.5} />
+            </button>
+          </div>
         </div>
-        <nav className="flex flex-1 gap-1 overflow-x-auto lg:flex-col lg:overflow-visible">
+        <nav className="flex gap-0.5 overflow-x-auto px-2 pb-2 lg:flex-1 lg:flex-col lg:overflow-visible lg:p-0">
           {NAV.map(({ id, label, icon: Icon }) => (
-            <a key={id} href={`#/${id}`}
-              className={cn("flex items-center gap-3 whitespace-nowrap rounded-xl px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
-                view === id && "bg-accent text-foreground")}>
-              <Icon className="h-4 w-4 shrink-0" /><span className="hidden md:inline">{label}</span>
+            <a key={id} href={`#/${id}`} title={label} aria-label={label} aria-current={view === id ? "page" : undefined}
+              onPointerEnter={() => void preloadView(id)} onFocus={() => void preloadView(id)} onTouchStart={() => void preloadView(id)}
+              className={cn(row, "shrink-0", view === id
+                ? "bg-raised text-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_0_0_1px_hsl(var(--border))]"
+                : "text-subtle hover:bg-raised/60 hover:text-foreground")}>
+              <Icon className={cn("h-4 w-4 shrink-0", view === id ? "text-foreground" : "text-muted-foreground")} strokeWidth={1.5} />
+              <span className="hidden sm:inline">{label}</span>
             </a>
           ))}
         </nav>
-        <div className="flex gap-1 lg:flex-col">
-          <Button variant="ghost" size="sm" className="justify-start text-muted-foreground" onClick={toggleTheme}>
-            {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}<span className="hidden lg:inline">{dark ? "Tema claro" : "Tema oscuro"}</span>
-          </Button>
-          <Button variant="ghost" size="sm" className="justify-start text-muted-foreground" onClick={onAuthError}>
-            <LogOut className="h-4 w-4" /><span className="hidden lg:inline">Salir</span>
-          </Button>
+        <div className="hidden flex-col gap-0.5 lg:flex">
+          <button type="button" className={cn(row, "text-subtle hover:bg-raised/60 hover:text-foreground")} onClick={toggleTheme}>
+            {dark ? <Sun className="h-4 w-4 text-muted-foreground" strokeWidth={1.5} /> : <Moon className="h-4 w-4 text-muted-foreground" strokeWidth={1.5} />}
+            {dark ? "Light theme" : "Dark theme"}
+          </button>
+          <button type="button" className={cn(row, "text-subtle hover:bg-raised/60 hover:text-foreground")} onClick={onAuthError}>
+            <LogOut className="h-4 w-4 text-muted-foreground" strokeWidth={1.5} />Sign out
+          </button>
         </div>
       </aside>
-      <main className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-10 lg:py-10">
-        <View onAuthError={onAuthError} />
+      <main className="mx-auto w-full min-w-0 max-w-[1440px] px-4 py-8 sm:px-6 lg:px-8">
+        <ViewBoundary view={view}><Suspense fallback={null}><View onAuthError={onAuthError} /></Suspense></ViewBoundary>
       </main>
     </div>
   );

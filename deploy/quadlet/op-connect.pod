@@ -1,0 +1,30 @@
+# 1Password Connect (API + sync) for Diego OS secrets. Rootless, ONLY 127.0.0.1:18890 (no tailscale serve
+# and no Funnel). See docs/diego-os/setup/op-connect.md.
+#
+# Why: zephyr's service account shares the account's DAILY limit (1000 reads, 24 h window; on
+# 2026-12-18 it ran out and nothing new in Diego OS would start). Connect serves from a local, encrypted copy of the
+# vault and does not count against those limits. secrets.py uses it first; the service account stays as the fallback.
+#
+# - Both images live in this pod: they share localhost (bus 11220/11221) and only the API's 8080 is published.
+# - UserNS=keep-id:uid=999: diego (host) is opuser (999) inside, so it reads Diego's 0600 1password-credentials.json
+#   without loosening permissions; no other uid in the container is diego.
+# - The synced copy of the vault lives in $XDG_RUNTIME_DIR/op-connect/data (tmpfs, 0700): never on disk; on
+#   restart it syncs again.
+# - Without the credentials file (Diego creates it) the pod does not even try to start.
+[Unit]
+Description=1Password Connect for Diego OS (127.0.0.1:18890 only)
+Documentation=file:///home/user/proyectos/diego-os/docs/diego-os/setup/op-connect.md
+ConditionPathExists=%h/.config/hermes/credentials/op-connect/1password-credentials.json
+
+[Pod]
+PodName=op-connect
+PublishPort=127.0.0.1:18890:8080
+UserNS=keep-id:uid=999,gid=999
+
+[Service]
+ExecStartPre=/usr/bin/install -d -m 0700 %t/op-connect %t/op-connect/data
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

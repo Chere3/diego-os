@@ -4,11 +4,14 @@ import animate from "tailwindcss-animate";
 export default {
   darkMode: ["class"],
   content: ["./index.html", "./src/**/*.{ts,tsx}"],
-  // Clases armadas en tiempo de ejecución (tono de cada widget).
-  safelist: [{ pattern: /^(bg|text)-chart-(1|2|3|4|5)(\/(10|15))?$/ }],
+  // Classes built at runtime (each widget's tone).
+  safelist: [],
   theme: {
     extend: {
-      fontFamily: { sans: ['"Inter Variable"', "ui-sans-serif", "system-ui", "sans-serif"] },
+      fontFamily: {
+        sans: ['"Geist Variable"', "ui-sans-serif", "system-ui", "sans-serif"],
+        mono: ['"Geist Mono Variable"', "ui-monospace", "SFMono-Regular", "monospace"],
+      },
       colors: {
         border: "hsl(var(--border))", input: "hsl(var(--input))", ring: "hsl(var(--ring))",
         background: "hsl(var(--background))", foreground: "hsl(var(--foreground))",
@@ -20,8 +23,13 @@ export default {
         chart: { 1: "hsl(var(--chart-1))", 2: "hsl(var(--chart-2))", 3: "hsl(var(--chart-3))",
                  4: "hsl(var(--chart-4))", 5: "hsl(var(--chart-5))" },
         ok: "hsl(var(--ok))", warn: "hsl(var(--warn))", bad: "hsl(var(--bad))",
+        ink: { DEFAULT: "hsl(var(--ink))", foreground: "hsl(var(--ink-foreground))" },
+        subtle: "hsl(var(--subtle))", raised: "hsl(var(--raised))", sidebar: "hsl(var(--sidebar))",
       },
-      borderRadius: { lg: "var(--radius)", md: "calc(var(--radius) - 2px)", sm: "calc(var(--radius) - 4px)" },
+      // Radii (unslop): card 12, row/button/control 8, tag 6, panel 16. Nested: inner = outer − padding.
+      borderRadius: { lg: "var(--radius)", md: "8px", sm: "6px", xl: "16px" },
+      transitionTimingFunction: { DEFAULT: "cubic-bezier(0.22, 1, 0.36, 1)" },
+      transitionDuration: { DEFAULT: "150ms" },
     },
   },
   plugins: [animate],

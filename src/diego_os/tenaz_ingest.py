@@ -1,14 +1,14 @@
-"""Receptor de `tenaz-export/1`: lo único que puede ejecutar la llave SSH de Tenaz (comando forzado).
+"""Receiver for `tenaz-export/1`: the only thing Tenaz's SSH key can run (forced command).
 
-Protocolo (fijado en docs/diego-os/prompts/tenaz-diego-os-export.md):
-- El cliente manda por stdin el `.json.gz` (máx. 50 MB) y cierra. Cualquier comando remoto se ignora.
-- Éxito: una línea `OK <sha256hex> <bytes>` y código 0. Error: `ERR <codigo>` y código distinto de 0.
-  Códigos: too_large, bad_gzip, bad_json, bad_schema, io.
+Protocol (fixed in docs/diego-os/prompts/tenaz-diego-os-export.md):
+- The client sends the `.json.gz` (max 50 MB) on stdin and closes. Any remote command is ignored.
+- Success: one line `OK <sha256hex> <bytes>` and exit code 0. Error: `ERR <code>` and a non-zero exit code.
+  Codes: too_large, bad_gzip, bad_json, bad_schema, io.
 
-Residencia: el archivo se guarda dentro del vault LUKS2 montado en /srv/diego-os. Si el vault no está
-montado, se niega con `ERR io` para no escribir en el disco sin cifrar. Se guardan `latest.json.gz` y las
-últimas copias fechadas; después corre el adaptador `tenaz` (si falla, el archivo ya quedó y la respuesta
-sigue siendo OK: el siguiente envío lo reintenta). Nunca imprime contenido.
+Residency: the file is stored inside the LUKS2 vault mounted at /srv/diego-os. If the vault is not
+mounted, it refuses with `ERR io` so nothing is written to the unencrypted disk. `latest.json.gz` and the
+latest dated copies are kept; then the `tenaz` adapter runs (if it fails, the file is already stored and the
+response is still OK: the next upload retries it). It never prints content.
 """
 
 from __future__ import annotations
@@ -123,7 +123,7 @@ def main() -> int:
     except IngestError as exc:
         print(f"ERR {exc.code}", flush=True)
         return 1
-    except Exception:  # noqa: BLE001 - frontera de proceso: nunca filtrar detalles
+    except Exception:  # noqa: BLE001 - process boundary: never leak details
         print("ERR io", flush=True)
         return 1
     print(f"OK {digest} {size}", flush=True)
@@ -133,6 +133,6 @@ def main() -> int:
 
         with db.connect("dos_writer") as conn:
             TenazAdapter().run(conn)
-    except Exception as exc:  # noqa: BLE001 - el archivo ya quedó; el estado queda en sources/adapter_runs
+    except Exception as exc:  # noqa: BLE001 - the file is already stored; the status is in sources/adapter_runs
         print(f"Diego OS run tenaz failed: {type(exc).__name__}", file=sys.stderr, flush=True)
     return 0

@@ -1,51 +1,51 @@
-"""Adaptador `kasa_energy` (dominio hogar): el multicontacto Kasa HS300 del escritorio.
+"""`kasa_energy` adapter (hogar domain): the Kasa HS300 power strip on the desk.
 
-Lee (solo lectura, `mode=ro`) lo que escriben los colectores de `~/proyectos/kasa-energy`:
-- `collect.py`, cada 15 min: `readings` (watts y contador acumulado `total_wh` por contacto) y `daily` (Wh del
-  contador diario del propio multicontacto; cada corrida re-escribe todos los días del mes en curso con un
-  `updated_at` nuevo).
-- `presence.py`, cada 5 min: `presence` (desk/room/none/unknown, minutos sin actividad de la Mac, modo
-  shadow|live y decisiones de apagado).
+Reads (read only, `mode=ro`) what the collectors in `~/proyectos/kasa-energy` write:
+- `collect.py`, every 15 min: `readings` (watts and the cumulative `total_wh` counter per outlet) and `daily` (Wh
+  from the strip's own daily counter; each run rewrites every day of the current month with a new
+  `updated_at`).
+- `presence.py`, every 5 min: `presence` (desk/room/none/unknown, Mac idle minutes, mode shadow|live and
+  power-off decisions).
 
-Eventos por día local (`ts` = medianoche local, `source_id` = el día):
-- `energy_day`: Wh por contacto y total; `complete` (el día ya terminó) y `final` (el contador de CADA contacto
-  es definitivo: se leyó después de que terminó el día, o vale 0 y ESE contacto tiene una lectura válida en el
-  mismo mes después de que terminó el día; el HS300 deja de listar en get_daystat los días en cero al terminar y,
-  para algunos contactos, los días viejos). `updated_at` solo si el colector no ha leído el día ya terminado; si
-  no, cambiaría en cada corrida del colector sin que cambie ningún valor.
-  collect.py guarda `daily` por (día, ALIAS): tras renombrar, intercambiar o reusar un alias, la fila vieja deja
-  de reescribirse mientras el nuevo alias reescribe el mes. Una fila de un alias retirado o una fila distinta de
-  cero cuyo `updated_at` quedó atrás de la última corrida del día por más de un ciclo del colector (salvo el
-  envejecimiento FIFO normal del buffer del HS300 al cruzar medianoche) va en `stale_outlets` y el día pierde
-  `total_wh` y `final`. Si dos contactos comparten el mismo alias en `readings`, ese alias va en
-  `ambiguous_outlets` y también quita `total_wh` y `final`. Una fila cuyo alias no pasa `_name` cuenta en
-  `invalid_outlets` (nunca su nombre) y también quita `total_wh`: nunca una suma parcial como total.
-- `device_on_hours`: horas en uso de Monitor, Bocinas y Mac (una ranura de 15 min sobre el umbral = 0.25 h)
-  con muestras, esperadas y cobertura: un hueco del colector no se lee como "apagado".
-- `desk_presence_day`: horas por estado (una ranura de 5 min por muestra), modos vistos y muestras. Si todas
-  las muestras del día son `unknown` y ninguna trae minutos de la Mac, `derivable: false` con
-  `reason: mac_activity_unavailable` (Tivra no responde: la presencia no se puede saber, no es "ausente").
-Y `auto_off`: una por decisión en `presence.decisions` (`ts` = la fila, `source_id` = ts|contacto|acción).
+Events per local day (`ts` = local midnight, `source_id` = the day):
+- `energy_day`: Wh per outlet and total; `complete` (the day is over) and `final` (the counter of EVERY outlet
+  is final: it was read after the day ended, or it is 0 and THAT outlet has a valid reading in the same month
+  after the day ended; when a day ends the HS300 stops listing zero days in get_daystat and, for some outlets,
+  old days too). `updated_at` only if the collector has not yet read the finished day; otherwise it would
+  change on every collector run without any value changing.
+  collect.py stores `daily` by (day, ALIAS): after renaming, swapping or reusing an alias, the old row stops
+  being rewritten while the new alias rewrites the month. A row of a retired alias, or a non-zero row whose
+  `updated_at` fell behind the day's last run by more than one collector cycle (except the normal FIFO aging
+  of the HS300 buffer when crossing midnight), goes in `stale_outlets` and the day loses `total_wh` and
+  `final`. If two outlets share the same alias in `readings`, that alias goes in `ambiguous_outlets` and also
+  drops `total_wh` and `final`. A row whose alias fails `_name` counts in `invalid_outlets` (never its name)
+  and also drops `total_wh`: never a partial sum as a total.
+- `device_on_hours`: hours in use of Monitor, Bocinas and Mac (one 15 min slot over the threshold = 0.25 h)
+  with samples, expected and coverage: a collector gap is not read as "off".
+- `desk_presence_day`: hours per state (one 5 min slot per sample), modes seen and samples. If every
+  sample of the day is `unknown` and none has Mac minutes, `derivable: false` with
+  `reason: mac_activity_unavailable` (Tivra does not answer: presence cannot be known, it is not "absent").
+And `auto_off`: one per decision in `presence.decisions` (`ts` = the row, `source_id` = ts|outlet|action).
 
-Por hora local (`desk_power_hour`, `ts` = inicio de la hora, `source_id` = ese inicio en ISO con desfase):
-Wh exactos por contacto = diferencia del contador acumulado `total_wh` (resolución 1 Wh) entre dos corridas
-frontera. Frontera de un instante B = la primera corrida con al menos una lectura válida en
-[B, B + 450 s); un contacto cuya lectura falló en esa corrida no tiene valor en esa frontera. Nunca se
-interpola: sin las dos fronteras la hora no tiene evento (hueco); si el contador baja entre ellas, el
-contacto se omite y queda en `counter_reset`; si dos contactos intercambiaron alias (o un contador da un salto
-físicamente imposible), quedan en `alias_swap` y se omiten (nunca basura `ok`); la hora en curso no sale hasta
-que existe su frontera final.
-El Echo (`ECHO_OUTLETS`) va aparte en `echo_wh` y nunca entra en `desk_total_wh`, que solo se escribe si
-todos los contactos del escritorio de las dos corridas frontera tienen valor (nunca una suma parcial). Un
-contacto cuyo alias no pasa `_name` no se descarta: cuenta como contacto sin valor (`invalid_outlets`).
-Trae además `quarter_wh` (diferencias de 15 min con la misma regla; null = hueco), `samples` de
-`expected_samples`, `max_w` medido y las corridas frontera reales (`from`, `to`).
-Y `desk_power_gap` (`source_id` = from|to): los Wh exactos entre las dos fronteras buenas que rodean un
-hueco del colector de más de una hora. Son exactos, pero NO se pueden repartir entre las horas del hueco.
+Per local hour (`desk_power_hour`, `ts` = start of the hour, `source_id` = that start in ISO with offset):
+exact Wh per outlet = difference of the cumulative `total_wh` counter (1 Wh resolution) between two boundary
+runs. Boundary of an instant B = the first run with at least one valid reading in [B, B + 450 s); an outlet
+whose reading failed in that run has no value at that boundary. Never interpolated: without both boundaries
+the hour has no event (gap); if the counter goes down between them, the outlet is omitted and listed in
+`counter_reset`; if two outlets swapped aliases (or a counter makes a physically impossible jump), they are
+listed in `alias_swap` and omitted (never `ok` garbage); the current hour is not emitted until its closing
+boundary exists.
+The Echo (`ECHO_OUTLETS`) goes separately in `echo_wh` and never enters `desk_total_wh`, which is only written
+if every desk outlet in both boundary runs has a value (never a partial sum). An outlet whose alias fails
+`_name` is not dropped: it counts as an outlet without a value (`invalid_outlets`).
+It also has `quarter_wh` (15 min differences with the same rule; null = gap), `samples` out of
+`expected_samples`, measured `max_w` and the real boundary runs (`from`, `to`).
+And `desk_power_gap` (`source_id` = from|to): the exact Wh between the two good boundaries around a
+collector gap longer than one hour. They are exact, but CANNOT be split among the hours of the gap.
 
-Ausente ≠ cero: sin lecturas no hay evento y un contacto sin valor se omite; 0 Wh medido sí entra. Una
-lectura sin voltaje (el emeter no respondió y el colector escribió 0 W) es ausente, no "apagado".
-Sin borrados: el colector puede podar lecturas viejas y eso no es un borrado en origen.
+Absent ≠ zero: no readings, no event, and an outlet without a value is omitted; a measured 0 Wh does get in.
+A reading without voltage (the emeter did not answer and the collector wrote 0 W) is absent, not "off".
+No deletions: the collector may prune old readings and that is not a deletion at the source.
 """
 
 from __future__ import annotations
@@ -81,28 +81,28 @@ DEFAULT_DAYS = 7
 ORIGIN = "kasa-energy"
 READING_MINUTES = 15
 PRESENCE_MINUTES = 5
-# Igual que deploy/hermes/life_brief_context.py (_energy_section): en uso = estrictamente sobre el umbral.
+# Same as deploy/hermes/life_brief_context.py (_energy_section): in use = strictly over the threshold.
 IN_USE_W = {"Monitor": 10.0, "Bocinas": 9.5, "Mac": 15.0}
 NAME_MAX = 32
-# ECHO_OUTLETS, BOUNDARY_TOLERANCE(_S), QUARTERS_PER_HOUR y PRESENCE_UNAVAILABLE: ver kasa_shared.py (módulo hoja).
+# ECHO_OUTLETS, BOUNDARY_TOLERANCE(_S), QUARTERS_PER_HOUR and PRESENCE_UNAVAILABLE: see kasa_shared.py (leaf module).
 HOUR = timedelta(hours=1)
 QUARTER = timedelta(minutes=READING_MINUTES)
-# Una fila diaria > 0 atrasada más de 1 ciclo del colector + margen (20 min) respecto a la última corrida del día
-# no fue reescrita por esa corrida (intercambio/reuso de alias), salvo envejecimiento FIFO normal del HS300.
+# A daily row > 0 lagging more than 1 collector cycle + margin (20 min) behind the day's last run was not
+# rewritten by that run (alias swap/reuse), except for the normal FIFO aging of the HS300.
 STALE_CYCLE_MARGIN = timedelta(minutes=READING_MINUTES + 5)
-# Mínimo de días recientes con consumo del mismo contacto que siguieron actualizándose después de que envejeció
-# un día viejo en el buffer rotativo del HS300 (en la base real un contacto expulsa al 6.º día, dejando ≥ 5).
+# Minimum number of recent days with consumption on the same outlet that kept updating after an old day aged
+# out of the HS300's rotating buffer (in the real db an outlet evicts on the 6th day, leaving ≥ 5).
 MIN_AGING_NEWER_DAYS = 5
-# Potencia máxima física de un contacto del HS300 (15 A × 120 V = 1800 W; margen a 2000 W + 5 Wh por redondeo).
+# Physical max power of an HS300 outlet (15 A × 120 V = 1800 W; margin to 2000 W + 5 Wh for rounding).
 MAX_OUTLET_W = 2000.0
 MAX_OUTLET_WH_MARGIN = 5.0
-RESOLUTION_WH = 1  # el HS300 entrega total_wh en Wh enteros
+RESOLUTION_WH = 1  # the HS300 reports total_wh in whole Wh
 POWER_PROVENANCE = {"origin": ORIGIN, "table": "readings", "method": "total_wh counter delta",
                     "boundary_tolerance_s": BOUNDARY_TOLERANCE_S}
 _NAME = re.compile(r"^[\w .()#'+-]{1,32}$")
 _ENUM = re.compile(r"^[A-Za-z0-9_.:\-]{1,64}$")
-# Centinela interno para un alias que no pasa `_name` ('TV & Luz', emoji…): el contacto existe y consume, pero
-# no se puede nombrar. Nunca tiene valor y nunca sale en un evento (un carácter de control nunca pasa `_name`).
+# Internal sentinel for an alias that fails `_name` ('TV & Luz', emoji…): the outlet exists and draws power, but
+# cannot be named. It never has a value and never appears in an event (a control character never passes `_name`).
 INVALID_NAME = "\x00invalid"
 
 
@@ -127,7 +127,7 @@ def _number(value: Any) -> float | None:
 
 
 def _name(value: Any) -> str | None:
-    """Alias corto de un contacto (lo puso Diego en la app Kasa): sin caracteres de control, máx. 32."""
+    """Short outlet alias (set by Diego in the Kasa app): no control characters, max 32."""
     if not isinstance(value, str):
         return None
     text = " ".join("".join(ch for ch in value if unicodedata.category(ch)[0] != "C").split())[:NAME_MAX]
@@ -150,18 +150,18 @@ def _instant(value: Any) -> datetime | None:
 
 
 def _slot(instant: datetime, minutes: int) -> tuple[date, int]:
-    """(día local, ranura desde la medianoche local): agrupa corridas extra o retrasadas del colector."""
+    """(local day, slot since local midnight): groups extra or late collector runs."""
     day = instant.astimezone(config.TZ).date()
     return day, int((instant - day_start(day)).total_seconds() // (minutes * 60))
 
 
 def _hour_floor(instant: datetime) -> datetime:
-    """Inicio de la hora local que contiene `instant`, en UTC (toda la aritmética de horas va en UTC)."""
+    """Start of the local hour containing `instant`, in UTC (all hour arithmetic is in UTC)."""
     return instant.astimezone(config.TZ).replace(minute=0, second=0, microsecond=0).astimezone(UTC)
 
 
 def _wh(value: float) -> int | float:
-    """Wh de un contador: entero si lo es (el HS300 siempre); si no, con 3 decimales."""
+    """Wh from a counter: integer if it is one (always on the HS300); otherwise with 3 decimals."""
     return int(value) if float(value).is_integer() else round(value, 3)
 
 
@@ -177,15 +177,15 @@ class _Sample:
 
 
 class _Counters:
-    """Lecturas válidas del contador acumulado (`total_wh`) por contacto, agrupadas por corrida del colector.
+    """Valid readings of the cumulative counter (`total_wh`) per outlet, grouped by collector run.
 
-    Válida = voltaje > 0 y total_wh finito y no negativo (collect.py escribe 0 V y total_wh NULL cuando el emeter
-    no respondió). Una corrida = un instante (collect.py escribe el mismo ts para todos los contactos).
-    Un alias inválido entra como `INVALID_NAME` sin valor: así ningún total lo omite en silencio."""
+    Valid = voltage > 0 and total_wh finite and non-negative (collect.py writes 0 V and total_wh NULL when the
+    emeter did not answer). One run = one instant (collect.py writes the same ts for every outlet).
+    An invalid alias enters as `INVALID_NAME` with no value: so no total silently leaves it out."""
 
     def __init__(self, rows: list[tuple]) -> None:
         raw: dict[datetime, dict[str, list[tuple[float, float | None] | None]]] = {}
-        self.invalid: dict[datetime, set[str]] = {}  # alias inválidos distintos por corrida (solo para contarlos)
+        self.invalid: dict[datetime, set[str]] = {}  # distinct invalid aliases per run (only to count them)
         for ts_text, outlet, power_w, voltage_v, total_wh in rows:
             instant, name = _instant(ts_text), _name(outlet)
             if instant is None:
@@ -204,7 +204,7 @@ class _Counters:
         for instant in sorted(raw):
             run: dict[str, _Sample | None] = {}
             for name, values in sorted(raw[instant].items()):
-                # Más de una fila con el mismo alias en una corrida = dos contactos comparten nombre: ambiguo.
+                # More than one row with the same alias in a run = two outlets share a name: ambiguous.
                 if len(values) != 1 or values[0] is None:
                     run[name] = None
                     continue
@@ -216,8 +216,8 @@ class _Counters:
         self.valid_runs = [i for i, run in self.runs.items() if any(s is not None for s in run.values())]
         self._instants = {name: [s.instant for s in samples] for name, samples in self.series.items()}
         self._swaps: dict[str, list[tuple[datetime, datetime]]] = {}
-        # 1) Intercambio de alias entre dos contactos en corridas consecutivas: uno cae al contador del otro y el
-        # otro sube al contador del primero (nunca confundir con un reinicio de todo el multicontacto a 0).
+        # 1) Alias swap between two outlets in consecutive runs: one drops to the other's counter and the
+        # other rises to the first one's counter (never to be confused with the whole strip resetting to 0).
         for r1, r2 in pairwise(self.valid_runs):
             dt_h = (r2 - r1).total_seconds() / 3600
             if dt_h <= 0:
@@ -242,7 +242,7 @@ class _Counters:
                             and (s1y.total > 0 or s2x.total > 0 or s2y.total - s1y.total > max_wh)):
                         self._swaps.setdefault(x, []).append((r1, r2))
                         self._swaps.setdefault(y, []).append((r1, r2))
-        # 2) Salto físicamente imposible de un contacto (> 2000 W sostenidos): intercambio con pareja ausente/fallida.
+        # 2) Physically impossible jump on one outlet (> 2000 W sustained): swap with an absent/failed partner.
         for name, samples in self.series.items():
             for s1, s2 in pairwise(samples):
                 dt_h = (s2.instant - s1.instant).total_seconds() / 3600
@@ -250,28 +250,28 @@ class _Counters:
                     self._swaps.setdefault(name, []).append((s1.instant, s2.instant))
 
     def swapped_in(self, first: datetime, last: datetime) -> set[str]:
-        """Contactos cuyo mapeo alias→contacto cambió (o saltó de forma imposible) en un tramo que toca [first, last]."""
+        """Outlets whose alias→outlet mapping changed (or jumped impossibly) in a span touching [first, last]."""
         return {name for name, spans in self._swaps.items() if any(a < last and b > first for a, b in spans)}
 
     def boundary(self, moment: datetime) -> datetime | None:
-        """La primera corrida con al menos una lectura válida en [moment, moment + tolerancia)."""
+        """The first run with at least one valid reading in [moment, moment + tolerance)."""
         i = bisect_left(self.valid_runs, moment)
         if i < len(self.valid_runs) and self.valid_runs[i] < moment + BOUNDARY_TOLERANCE:
             return self.valid_runs[i]
         return None
 
     def runs_between(self, start: datetime, end: datetime) -> list[datetime]:
-        """Corridas válidas en [start, end)."""
+        """Valid runs in [start, end)."""
         return self.valid_runs[bisect_left(self.valid_runs, start):bisect_left(self.valid_runs, end)]
 
     def samples(self, name: str, start: datetime, end: datetime) -> list[_Sample]:
-        """Lecturas válidas de un contacto en [start, end] (las dos orillas incluidas)."""
+        """Valid readings of an outlet in [start, end] (both edges included)."""
         instants = self._instants.get(name, [])
         return self.series.get(name, [])[bisect_left(instants, start):bisect_right(instants, end)]
 
     def delta(self, name: str, first: datetime, last: datetime) -> tuple[float | None, bool]:
-        """(Wh, reinicio) de un contacto entre dos corridas frontera. Sin lectura válida en alguna de las dos o con
-        intercambio de alias en el tramo: (None, False). Si el contador baja entre ellas: (None, True). Nunca interpola."""
+        """(Wh, reset) of an outlet between two boundary runs. With no valid reading in either one, or with an
+        alias swap in the span: (None, False). If the counter goes down between them: (None, True). Never interpolates."""
         if name in self.swapped_in(first, last):
             return None, False
         if self.runs[first].get(name) is None or self.runs[last].get(name) is None:
@@ -282,7 +282,7 @@ class _Counters:
         return samples[-1].total - samples[0].total, False
 
     def span(self, first: datetime, last: datetime) -> dict[str, Any] | None:
-        """Wh exactos entre dos corridas frontera: escritorio por contacto, Echo aparte. None si nadie tiene valor."""
+        """Exact Wh between two boundary runs: desk per outlet, Echo separately. None if nobody has a value."""
         names = set(self.runs[first]) | set(self.runs[last])
         swapped = self.swapped_in(first, last) & names
         desk: dict[str, float] = {}
@@ -299,8 +299,8 @@ class _Counters:
         data: dict[str, Any] = {}
         if desk:
             data["desk_wh"] = {name: _wh(value) for name, value in desk.items()}
-            # Total solo si TODOS los contactos del escritorio vistos en las corridas frontera (válidos o con
-            # lectura fallida/intercambio) tienen valor: una suma parcial nunca se presenta como total.
+            # Total only if EVERY desk outlet seen in the boundary runs (valid or with a failed
+            # reading/swap) has a value: a partial sum is never presented as a total.
             if {name for name in names if name not in ECHO_OUTLETS} <= set(desk):
                 data["desk_total_wh"] = _wh(sum(desk.values()))
         if echo and names & set(ECHO_OUTLETS) <= set(echo):
@@ -313,18 +313,18 @@ class _Counters:
             data["counter_reset"] = resets
         if swapped:
             data["alias_swap"] = sorted(swapped)
-        if INVALID_NAME in names:  # sin desk_total_wh (arriba): un contacto sin nombre válido no tiene valor
+        if INVALID_NAME in names:  # no desk_total_wh (above): an outlet without a valid name has no value
             data["invalid_outlets"] = max(len(self.invalid.get(first, ())), len(self.invalid.get(last, ())))
         data["resolution_wh"] = RESOLUTION_WH
         return data
 
 
 def retired_aliases(written: Iterable[tuple[Any, Any]], current: set[Any]) -> dict[Any, datetime]:
-    """Alias crudo → su última escritura en `daily`, para los alias que ya no existen en el multicontacto.
+    """Raw alias → its last write in `daily`, for aliases that no longer exist on the strip.
 
-    collect.py guarda `daily` por (día, ALIAS) y reescribe con el alias actual todos los días que el HS300 todavía
-    lista: tras renombrar un contacto, el alias viejo deja de escribirse. `current` = los alias de la última corrida
-    de `readings`; sin readings, los que escribió la última corrida de `daily` (fail closed: nunca "todos")."""
+    collect.py stores `daily` by (day, ALIAS) and rewrites with the current alias every day the HS300 still
+    lists: after renaming an outlet, the old alias stops being written. `current` = the aliases of the last
+    `readings` run; with no readings, those written by the last `daily` run (fail closed: never "all")."""
     last: dict[Any, datetime] = {}
     for outlet, updated_at in written:
         stamp = _instant(updated_at)
@@ -337,7 +337,7 @@ def retired_aliases(written: Iterable[tuple[Any, Any]], current: set[Any]) -> di
 
 
 def _outlet_daily_history(rows: Iterable[tuple]) -> dict[Any, list[tuple[date, float, datetime]]]:
-    """Alias crudo → lista de (día, energy_wh, updated_at) válidas para distinguir envejecimiento FIFO de un swap."""
+    """Raw alias → list of valid (day, energy_wh, updated_at) to tell FIFO aging apart from a swap."""
     history: dict[Any, list[tuple[date, float, datetime]]] = {}
     for day_text, outlet, energy_wh, updated_at in rows:
         try:
@@ -352,24 +352,24 @@ def _outlet_daily_history(rows: Iterable[tuple]) -> dict[Any, list[tuple[date, f
 
 def _is_aged_out(day: date, raw: Any, stamp: datetime, retired: dict[Any, datetime],
                  history: dict[Any, list[tuple[date, float, datetime]]]) -> bool:
-    """True solo si (day, raw) dejó de reescribirse por envejecimiento FIFO legítimo del buffer rotativo del HS300.
+    """True only if (day, raw) stopped being rewritten because of legitimate FIFO aging of the HS300's rotating buffer.
 
-    En la base real un contacto expulsa su día más viejo al cruzar la medianoche cuando tiene ≥ 5 días más recientes
-    con consumo que siguen actualizándose; nunca expulsa a mitad del día ni en medio del rango."""
+    In the real db an outlet evicts its oldest day when crossing midnight if it has ≥ 5 more recent days
+    with consumption that keep updating; it never evicts mid-day or in the middle of the range."""
     if raw in retired:
         return False
     stamp_day = stamp.astimezone(config.TZ).date()
     if stamp_day <= day:
         return False
     rows = history.get(raw, [])
-    # El buffer del HS300 solo rota al cambiar de día, nunca a mitad de stamp_day.
+    # The HS300 buffer only rotates when the day changes, never in the middle of stamp_day.
     if any(st.astimezone(config.TZ).date() == stamp_day and st > stamp + STALE_CYCLE_MARGIN for _, _, st in rows):
         return False
     same_month_nz = [(d, st) for d, val, st in rows if val > 0 and (d.year, d.month) == (day.year, day.month)]
-    # FIFO estricto: ningún día más viejo siguió actualizándose después de `stamp`.
+    # Strict FIFO: no older day kept updating after `stamp`.
     if any(d < day and st > stamp + STALE_CYCLE_MARGIN for d, st in same_month_nz):
         return False
-    # Todos los días posteriores con consumo hasta stamp_day siguieron actualizándose, y hay al menos MIN_AGING_NEWER_DAYS.
+    # Every later day with consumption up to stamp_day kept updating, and there are at least MIN_AGING_NEWER_DAYS.
     newer = [(d, st) for d, st in same_month_nz if day < d <= stamp_day]
     return len(newer) >= MIN_AGING_NEWER_DAYS and all(st > stamp + STALE_CYCLE_MARGIN for _, st in newer)
 
@@ -377,10 +377,10 @@ def _is_aged_out(day: date, raw: Any, stamp: datetime, retired: dict[Any, dateti
 def _readings_daily_signals(
     readings: Iterable[tuple], extra_dups: Iterable[tuple[Any, Any]] = (),
 ) -> tuple[dict[tuple[Any, int, int], date], dict[tuple[Any, int, int], date], dict[tuple[str, int, int], date]]:
-    """Extrae de `readings`:
-    - valid_max_day[(raw_outlet, año, mes)] = último día local con lectura válida (no ambigua) de ese contacto;
-    - dup_raw_max_day[(raw_outlet, año, mes)] = último día local en que hubo ≥ 2 filas con ese alias crudo en una corrida;
-    - dup_name_max_day[(name, año, mes)] = igual por alias normalizado (_name), por si colisionan por espacios."""
+    """Extracts from `readings`:
+    - valid_max_day[(raw_outlet, year, month)] = last local day with a valid (not ambiguous) reading of that outlet;
+    - dup_raw_max_day[(raw_outlet, year, month)] = last local day with ≥ 2 rows with that raw alias in one run;
+    - dup_name_max_day[(name, year, month)] = same by normalized alias (_name), in case they collide on spaces."""
     per_run_raw: dict[tuple[datetime, Any], int] = {}
     per_run_name: dict[tuple[datetime, str], int] = {}
     parsed: list[tuple[datetime, date, Any, str | None, float | None, float | None]] = []
@@ -457,7 +457,7 @@ class KasaEnergyAdapter(Adapter):
         return day <= self.today and (self.start is None or day >= self.start)
 
     def _lower_bound(self) -> str:
-        # Cota floja en texto (ts ISO con desfase); el filtro exacto es por día local, ya parseado.
+        # Loose text bound (ISO ts with offset); the exact filter is by local day, already parsed.
         return "" if self.start is None else (self.start - timedelta(days=1)).isoformat()
 
     def _read(self) -> tuple[list[tuple], list[tuple], list[tuple], list[tuple], list[tuple] | None, set[str],
@@ -472,13 +472,13 @@ class KasaEnergyAdapter(Adapter):
             all_daily = conn.execute("SELECT day, outlet, energy_wh, updated_at FROM daily").fetchall()
             written = [(outlet, updated_at) for _, outlet, _, updated_at in all_daily]
             known = {name for outlet, _ in written if (name := _name(outlet))}
-            # Los contactos que existen HOY: collect.py escribe una fila de readings por contacto en cada corrida
-            # (aunque falle su emeter), con su alias actual.
+            # The outlets that exist TODAY: collect.py writes one readings row per outlet on every run
+            # (even if its emeter fails), with its current alias.
             current = {outlet for (outlet,) in conn.execute(
                 "SELECT outlet FROM readings WHERE ts = (SELECT max(ts) FROM readings)")}
             readings = conn.execute("SELECT ts, outlet, power_w, voltage_v, total_wh FROM readings WHERE ts >= ?",
                                     (bound,)).fetchall()
-            # Colisiones de alias en cualquier corrida histórica de readings (dos contactos con el mismo nombre).
+            # Alias collisions in any past readings run (two outlets with the same name).
             dup_runs = conn.execute(
                 "SELECT ts, outlet FROM readings GROUP BY ts, outlet HAVING count(*) > 1").fetchall()
             has_presence = conn.execute(
@@ -507,8 +507,8 @@ class KasaEnergyAdapter(Adapter):
         dup_raw: dict[tuple[Any, int, int], date] | None = None,
         dup_name: dict[tuple[str, int, int], date] | None = None,
     ) -> list[Event]:
-        """`energy_day` por día. `retired`: alias crudo → su última escritura en `daily`, para los alias que ya no
-        existen en el multicontacto (ver retired_aliases)."""
+        """`energy_day` per day. `retired`: raw alias → its last write in `daily`, for aliases that no longer
+        exist on the strip (see retired_aliases)."""
         retired = retired or {}
         history = _outlet_daily_history(all_daily if all_daily is not None else rows)
         valid_max = valid_max or {}
@@ -526,7 +526,7 @@ class KasaEnergyAdapter(Adapter):
         events = []
         for day, items in sorted(days.items()):
             stamps = [stamp for *_, stamp in items if stamp is not None]
-            updated = max(stamps) if stamps else None  # la última corrida del colector que tocó este día
+            updated = max(stamps) if stamps else None  # the last collector run that touched this day
             read_after_day = updated is not None and updated.astimezone(config.TZ).date() > day
             wh: dict[str, float] = {}
             stale: set[str] = set()
@@ -535,9 +535,9 @@ class KasaEnergyAdapter(Adapter):
             final = updated is not None
             ym = (day.year, day.month)
             for raw, name, value, stamp in items:
-                if value is None or value < 0:  # sin valor: se omite (ausente ≠ cero)
+                if value is None or value < 0:  # no value: omitted (absent ≠ zero)
                     continue
-                # Dos contactos con el mismo alias colisionan en PK(day, alias): último escritor gana, no es total.
+                # Two outlets with the same alias collide on PK(day, alias): last writer wins, not a total.
                 raw_dup = dup_raw.get((raw, *ym))
                 name_dup = dup_name.get((name, *ym)) if name is not None else None
                 if (raw_dup is not None and raw_dup >= day) or (name_dup is not None and name_dup >= day):
@@ -546,8 +546,8 @@ class KasaEnergyAdapter(Adapter):
                     else:
                         ambiguous.add(name)
                     continue
-                # Alias retirado (renombrado) o fila > 0 atrasada más de 1 ciclo respecto a la última corrida del día
-                # (intercambio o reuso de alias), salvo envejecimiento FIFO normal del HS300. Nunca entra al total.
+                # Retired (renamed) alias, or a row > 0 lagging more than 1 cycle behind the day's last run
+                # (alias swap or reuse), except normal HS300 FIFO aging. Never enters the total.
                 retired_at = retired.get(raw)
                 is_retired_stale = retired_at is not None and updated is not None and updated > retired_at
                 is_lagging_stale = (
@@ -561,9 +561,9 @@ class KasaEnergyAdapter(Adapter):
                     else:
                         stale.add(name)
                     continue
-                # Definitiva por contacto: leída después de que terminó el día, o 0 Wh con una lectura válida de ESE
-                # mismo contacto en el mismo mes después de que terminó el día (si falló su emeter o cruzó fin de
-                # mes antes de recuperarse, el 0 no se puede confirmar).
+                # Final per outlet: read after the day ended, or 0 Wh with a valid reading from THAT same
+                # outlet in the same month after the day ended (if its emeter failed or the month ended
+                # before it recovered, the 0 cannot be confirmed).
                 outlet_after_day = stamp is not None and stamp.astimezone(config.TZ).date() > day
                 zero_verified = (
                     value == 0 and stamp is not None
@@ -578,7 +578,7 @@ class KasaEnergyAdapter(Adapter):
             if not wh and not stale and not ambiguous and not invalid:
                 continue
             data: dict[str, Any] = {"outlets_wh": dict(sorted(wh.items())), "complete": day < self.today}
-            if not stale and not ambiguous and not invalid:  # nunca una suma parcial ni duplicada como total
+            if not stale and not ambiguous and not invalid:  # never a partial or duplicated sum as a total
                 data["total_wh"] = round(sum(wh.values()), 1)
             if stale:
                 data["stale_outlets"] = sorted(stale)
@@ -597,7 +597,7 @@ class KasaEnergyAdapter(Adapter):
         return events
 
     def on_hours_events(self, rows: list[tuple]) -> list[Event]:
-        # Agrupar por (corrida, alias) para detectar alias duplicados en una misma corrida (ambiguo: ausente).
+        # Group by (run, alias) to detect duplicate aliases in the same run (ambiguous: absent).
         per_run: dict[tuple[datetime, str], list[tuple[float | None, float | None]]] = {}
         run_days: dict[datetime, tuple[date, int]] = {}
         for ts_text, outlet, power_w, voltage_v, _ in rows:
@@ -615,11 +615,11 @@ class KasaEnergyAdapter(Adapter):
             per_run.setdefault((utc, name), []).append((_number(power_w), _number(voltage_v)))
         days: dict[date, dict[str, Any]] = {}
         for (utc, name), entries in per_run.items():
-            if len(entries) != 1:  # dos contactos comparten alias en la misma corrida: ambiguo
+            if len(entries) != 1:  # two outlets share an alias in the same run: ambiguous
                 continue
             watts, volts = entries[0]
-            # collect.py escribe 0 W y 0 V cuando el emeter no respondió (`or 0`); un contacto apagado sigue
-            # midiendo ~127 V. Sin voltaje no hay lectura: no cuenta como 0 W ni como muestra.
+            # collect.py writes 0 W and 0 V when the emeter did not answer (`or 0`); a switched-off outlet still
+            # measures ~127 V. No voltage means no reading: it counts neither as 0 W nor as a sample.
             if watts is None or volts is None or volts <= 0:
                 continue
             day, slot = run_days[utc]
@@ -646,12 +646,12 @@ class KasaEnergyAdapter(Adapter):
         return events
 
     def power_events(self, rows: list[tuple]) -> list[Event]:
-        """`desk_power_hour` por cada hora con sus dos fronteras y `desk_power_gap` por cada hueco de más de una
-        hora entre dos fronteras buenas. Entre los dos tipos cubren sin encimarse todo el tramo medido."""
+        """`desk_power_hour` for each hour with both its boundaries and `desk_power_gap` for each gap longer than
+        one hour between two good boundaries. Together the two types cover the whole measured span without overlap."""
         counters = _Counters(rows)
         if not counters.valid_runs:
             return []
-        good: list[tuple[datetime, datetime]] = []  # (frontera, corrida frontera), ambas en UTC
+        good: list[tuple[datetime, datetime]] = []  # (boundary, boundary run), both in UTC
         moment, last = _hour_floor(counters.valid_runs[0]), counters.valid_runs[-1]
         while moment <= last:
             if (run := counters.boundary(moment)) is not None:
@@ -691,7 +691,7 @@ class KasaEnergyAdapter(Adapter):
             data["max_w"] = desk_peaks
         if echo_peaks:
             data["echo_max_w"] = max(echo_peaks)
-        # Cuartos de hora con la misma regla de frontera (las orillas son las mismas corridas de la hora).
+        # Quarter hours with the same boundary rule (the edges are the same runs as the hour's).
         edges = [counters.boundary(start + QUARTER * i) for i in range(QUARTERS_PER_HOUR + 1)]
 
         def quarters(name: str) -> list[int | float | None]:
@@ -734,7 +734,7 @@ class KasaEnergyAdapter(Adapter):
             if state is None or not self._in_window(day):
                 continue
             entry = days.setdefault(day, {"slots": {}, "modes": set(), "states": set(), "mac_activity": False})
-            entry["slots"][slot] = state  # filas ordenadas: si una ranura se repite, gana la última
+            entry["slots"][slot] = state  # rows are sorted: if a slot repeats, the last one wins
             entry["states"].add(state)
             if _number(idle) is not None:
                 entry["mac_activity"] = True
@@ -751,7 +751,7 @@ class KasaEnergyAdapter(Adapter):
             }
             if entry["modes"]:
                 data["modes"] = sorted(entry["modes"])
-            # Todo `unknown` y ni un minuto de la Mac: presence.py no pudo leer a Tivra. No se sabe; no es "ausente".
+            # All `unknown` and not one Mac minute: presence.py could not read Tivra. Unknown; not "absent".
             if entry["states"] == {"unknown"} and not entry["mac_activity"]:
                 data["derivable"] = False
                 data["reason"] = PRESENCE_UNAVAILABLE
@@ -776,12 +776,12 @@ class KasaEnergyAdapter(Adapter):
                 if not isinstance(item, list) or len(item) != 2:
                     continue
                 outlet, action = _name(item[0]), _enum(item[1])
-                # Solo contactos que existen en el multicontacto: un texto libre nunca pasa como "contacto".
+                # Only outlets that exist on the strip: free text never passes as an "outlet".
                 if outlet is None or outlet not in known or action is None:
                     continue
                 base, _, error = action.partition(":")
                 data = {"outlet": outlet, "action": base}
-                # presence.py escribe `turn_off_failed:None` si el relé no confirmó sin excepción: sin clase.
+                # presence.py writes `turn_off_failed:None` if the relay did not confirm without an exception: no class.
                 if error and error != "None":
                     data["error"] = error
                 if mode:

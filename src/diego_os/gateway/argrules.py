@@ -1,27 +1,27 @@
-"""argument_rules: límites de los argumentos de una herramienta remota, revisados en el gateway ANTES de reenviar.
+"""argument_rules: limits on a remote tool's arguments, checked in the gateway BEFORE forwarding.
 
-Para qué: los argumentos los elige un lector no confiable (claude.ai, Hermes, o un modelo al que un correo le dio
-instrucciones). Un backend puede convertir un argumento fuera de rango en algo que otra capa trata como ataque: con
-proton, read_message(uid=4294967296) o search_messages(since="0999-01-01") hacían que el código LEGÍTIMO de
-proton-mcp mandara "UID FETCH 4294967296" o "SINCE 01-Jan-999", que el proxy IMAP niega y cuenta como hijo
-comprometido (el gateway lo mata). Con estas reglas la llamada termina antes, en el gateway, con
-{"error":"bad_arguments"} y sin tocar al remoto.
+Why: the arguments are chosen by an untrusted reader (claude.ai, Hermes, or a model that an email gave
+instructions to). A backend can turn an out-of-range argument into something another layer treats as an attack: with
+proton, read_message(uid=4294967296) or search_messages(since="0999-01-01") made proton-mcp's LEGITIMATE code
+send "UID FETCH 4294967296" or "SINCE 01-Jan-999", which the IMAP proxy denies and counts as a compromised
+child (the gateway kills it). With these rules the call ends earlier, in the gateway, with
+{"error":"bad_arguments"} and without touching the remote.
 
-Config (por servidor; registro CERRADO de tipos; cualquier otro nombre invalida el archivo):
+Config (per server; CLOSED registry of types; any other name invalidates the file):
     argument_rules.read_message = { folder = "imap_text", uid = "uint32_pos" }
     argument_rules.search_messages = { since = "iso_date_4y?", from = "imap_text?" }
 
-- La herramienta tiene que estar en `tools` del mismo servidor. Solo se revisan los argumentos nombrados; los demás
-  los valida el esquema del propio servicio (como siempre).
-- Un argumento AUSENTE no se revisa (el servicio decide si es obligatorio). Un `null` explícito solo pasa si la
-  regla termina en "?" (argumento opcional).
-- Nada de esto cambia policy.py (qué se publica): solo acota lo que se reenvía de lo ya publicado.
+- The tool has to be in the same server's `tools`. Only the named arguments are checked; the rest
+  are validated by the service's own schema (as always).
+- An ABSENT argument is not checked (the service decides whether it is required). An explicit `null` only passes if the
+  rule ends in "?" (optional argument).
+- None of this changes policy.py (what is published): it only narrows what is forwarded from what is already published.
 
-Tipos:
-  uint32_pos   entero JSON (no booleano) 1..4294967295, o su texto decimal canónico ("12"; sin ceros a la izquierda).
-  iso_date_4y  texto "AAAA-MM-DD" con fecha real y año 1000..9999 (lo que IMAP escribe como d-Mon-yyyy).
-  imap_text    texto de hasta 200 caracteres ASCII imprimibles, sin comillas ni barra invertida (cabe en un string
-               IMAP entre comillas sin escapes).
+Types:
+  uint32_pos   JSON integer (not boolean) 1..4294967295, or its canonical decimal text ("12"; no leading zeros).
+  iso_date_4y  text "YYYY-MM-DD" with a real date and year 1000..9999 (what IMAP writes as d-Mon-yyyy).
+  imap_text    text of up to 200 printable ASCII characters, without quotes or backslash (fits in a quoted IMAP
+               string without escapes).
 """
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ def _imap_text(value: Any) -> bool:
     return isinstance(value, str) and len(value) <= MAX_IMAP_TEXT and _IMAP_TEXT.fullmatch(value) is not None
 
 
-# Registro cerrado: nombre → (revisión, descripción fija para el mensaje de error; nunca el valor recibido).
+# Closed registry: name → (check, fixed description for the error message; never the received value).
 RULES: dict[str, tuple[Callable[[Any], bool], str]] = {
     "uint32_pos": (_uint32_pos, "an integer from 1 to 4294967295"),
     "iso_date_4y": (_iso_date_4y, "a date YYYY-MM-DD with a year from 1000 to 9999"),
@@ -77,8 +77,8 @@ def valid_rule(name: object) -> bool:
 
 
 def check(rules: Mapping[str, str], arguments: Mapping[str, Any]) -> tuple[str, str] | None:
-    """(argumento, descripción) del primer argumento que no cumple su regla, o None si todos cumplen. Nunca
-    devuelve ni registra el valor recibido."""
+    """(argument, description) of the first argument that fails its rule, or None if all pass. Never
+    returns or logs the received value."""
     for name, rule in rules.items():
         if name not in arguments:
             continue

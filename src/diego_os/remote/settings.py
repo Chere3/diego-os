@@ -1,25 +1,25 @@
-"""Config del MCP remoto de Diego OS (deploy/remote.toml, tomllib). Estricta y fallando cerrado:
+"""Diego OS remote MCP config (deploy/remote.toml, tomllib). Strict and failing closed:
 
-- Cualquier clave desconocida, tipo equivocado o valor fuera de rango invalida el archivo (no arranca).
-- host y consent.host solo pueden ser 127.0.0.1: la exposición la hacen Tailscale Funnel (puerto público) y
-  `tailscale serve` (aprobaciones, solo tailnet), nunca este proceso.
-- public_url, approval_url y los redirect_uri permitidos: https, sin usuario, query ni fragmento. La página de
-  aprobación no puede vivir en el host público.
-- consent.tailnet_login, consent.approval_url y consent.allowed_peers son obligatorios. allowed_peers: las IPs del
-  tailnet de los dispositivos de Diego (laptop y teléfono, IPv4 y fd7a:… IPv6) desde las que se puede aprobar.
-  `tailscale serve` pone el mismo Tailscale-User-Login a TODO nodo sin tags de Diego (incluidos los nodos de
-  Funnel de este servidor, cuyas llaves viven en ~/.local/state): el login solo no distingue su teléfono de un
-  nodo clonado. Nunca loopback ni IPs fuera del tailnet.
-- server.audit_recipient_sha256 (obligatoria): huellas SHA-256 de las ÚNICAS llaves públicas hacia las que se sella
-  la bitácora (hex de "<tipo> <base64>" para ssh, sin comentario; de "age1…" para age). Si audit_recipients trae
-  cualquier otra llave, el servicio no arranca y, si cambia en caliente, deja de sellar (y de atender).
-- namespaces: allowlist de lo que el gateway publica por aquí. smartlife está prohibido: devices.py reescribe
-  ~/.config/hermes/smartlife.json (tmp + replace), lo que exigiría escribir en la carpeta donde vive el token
-  de la service account de 1Password.
+- Any unknown key, wrong type or out-of-range value invalidates the file (it does not start).
+- host and consent.host can only be 127.0.0.1: exposure is done by Tailscale Funnel (public port) and
+  `tailscale serve` (approvals, tailnet only), never by this process.
+- public_url, approval_url and the allowed redirect_uris: https, no user info, query or fragment. The approval page
+  cannot live on the public host.
+- consent.tailnet_login, consent.approval_url and consent.allowed_peers are required. allowed_peers: the tailnet IPs
+  of Diego's devices (laptop and phone, IPv4 and fd7a:… IPv6) from which approval is allowed.
+  `tailscale serve` puts the same Tailscale-User-Login on EVERY untagged node of Diego's (including this server's
+  Funnel nodes, whose keys live in ~/.local/state): the login alone cannot tell his phone from a cloned node.
+  Never loopback or IPs outside the tailnet.
+- server.audit_recipient_sha256 (required): SHA-256 fingerprints of the ONLY public keys the audit log is sealed to
+  (hex of "<type> <base64>" for ssh, without comment; of "age1…" for age). If audit_recipients carries any other
+  key, the service does not start and, if it changes while running, it stops sealing (and serving).
+- namespaces: allowlist of what the gateway publishes here. smartlife only reads the snapshot that
+  diego-os-smartlife-snapshot.timer writes outside this service (devices.py rewrites its token next to the
+  1Password service account's: it never runs here; the gateway no longer knows how to run it).
 
-Rutas: `~` se expande; una ruta relativa se resuelve contra la carpeta de este archivo. Ruta por omisión de la
-config: env DIEGO_OS_REMOTE_CONFIG o deploy/remote.toml del repo. Los mensajes de error nombran la clave y nunca
-copian valores (la config no tiene secretos, pero tampoco hace falta repetirla en el journal).
+Paths: `~` is expanded; a relative path resolves against this file's folder. Default config path: env
+DIEGO_OS_REMOTE_CONFIG or the repo's deploy/remote.toml. Error messages name the key and never copy values (the
+config has no secrets, but there is no need to repeat it in the journal either).
 """
 
 from __future__ import annotations
@@ -47,10 +47,8 @@ DEFAULT_CONSENT_PORT = 18798
 DEFAULT_STATE_DIR = dos_config.HOME / ".local" / "state" / "diego-os-remote"
 DEFAULT_CACHE = dos_config.HOME / ".cache" / "diego-os-remote" / "gateway-tools.json"
 DEFAULT_NAMESPACES = ("money", "oralb", "proton", "alexa", "kasa", "hermes")
-FORBIDDEN_NAMESPACES = {
-    "smartlife": "devices.py rewrites ~/.config/hermes/smartlife.json next to the 1Password service-account "
-                 "token; the remote service must not be able to write there",
-}
+# Namespaces never published here (reason in the value). Empty today: smartlife moved to reading a snapshot.
+FORBIDDEN_NAMESPACES: dict[str, str] = {}
 DEFAULT_MAX_BODY = 256 * 1024
 MAX_ALLOWED_PEERS = 16
 MAX_RECIPIENT_PINS = 8
@@ -69,14 +67,14 @@ _SECTIONS = {
 
 
 class RemoteConfigError(ValueError):
-    """Config inválida. El mensaje nombra la clave, nunca el valor."""
+    """Invalid config. The message names the key, never the value."""
 
 
 @dataclass(frozen=True)
 class RateLimits:
-    oauth_per_minute: int = 30        # /register (global); /authorize, /token, /revoke: por cliente + uno anónimo
-    pending_per_minute: int = 30      # /pending por navegador que espera (~20/min) + uno anónimo
-    tool_calls_per_minute: int = 60   # por client_id OAuth
+    oauth_per_minute: int = 30        # /register (global); /authorize, /token, /revoke: per client + one anonymous
+    pending_per_minute: int = 30      # /pending per waiting browser (~20/min) + one anonymous
+    tool_calls_per_minute: int = 60   # per OAuth client_id
 
 
 @dataclass(frozen=True)
@@ -85,7 +83,7 @@ class RemoteConfig:
     public_url: str
     tailnet_login: str
     approval_url: str
-    # IPs del tailnet (normalizadas) desde las que se puede aprobar. Vacía = nadie (startup_problems no arranca).
+    # Tailnet IPs (normalized) from which approval is allowed. Empty = nobody (startup_problems refuses to start).
     allowed_peers: tuple[str, ...] = ()
     host: str = LOOPBACK
     port: int = DEFAULT_PORT
@@ -101,9 +99,9 @@ class RemoteConfig:
     client_idle_ttl: int = 86400
     state_dir: Path = DEFAULT_STATE_DIR
     cache_path: Path = DEFAULT_CACHE
-    # Se lee al crear la config (no al importar): DIEGO_OS_AUDIT_RECIPIENTS y los tests la cambian.
+    # Read when the config is created (not at import): DIEGO_OS_AUDIT_RECIPIENTS and the tests change it.
     audit_recipients: Path = field(default_factory=lambda: dos_config.AUDIT_RECIPIENTS)
-    # Huellas (sealed_log.recipient_fingerprint) de las únicas llaves permitidas en audit_recipients. Vacía = ninguna.
+    # Fingerprints (sealed_log.recipient_fingerprint) of the only keys allowed in audit_recipients. Empty = none.
     audit_recipient_sha256: tuple[str, ...] = ()
     gateway_config: Path = GATEWAY_DEFAULT_PATH
     namespaces: tuple[str, ...] = DEFAULT_NAMESPACES
@@ -111,7 +109,7 @@ class RemoteConfig:
 
     @property
     def resource_url(self) -> str:
-        """El recurso OAuth (RFC 8707) y la URL del conector: exactamente public_url + "/mcp"."""
+        """The OAuth resource (RFC 8707) and the connector URL: exactly public_url + "/mcp"."""
         return self.public_url + "/mcp"
 
     @property
@@ -120,7 +118,7 @@ class RemoteConfig:
 
     @property
     def approval_hosts(self) -> tuple[str, ...]:
-        """Host aceptados en el puerto de aprobaciones (`tailscale serve` conserva el Host del navegador)."""
+        """Hosts accepted on the approval port (`tailscale serve` keeps the browser's Host)."""
         parts = urlsplit(self.approval_url)
         host = (parts.hostname or "").lower()
         return (host, f"{host}:{parts.port or 443}")
@@ -131,7 +129,7 @@ class RemoteConfig:
 
     @property
     def audit_path(self) -> Path:
-        """Una sola bitácora sellada para todo el remoto: eventos OAuth y cada llamada a herramienta."""
+        """One sealed audit log for the whole remote: OAuth events and every tool call."""
         return self.state_dir / "remote-audit.sealed"
 
 
@@ -169,14 +167,14 @@ def _str(where: str, value: Any, *, required: bool = False, max_len: int = 500) 
 
 
 def https_url(where: str, value: str, *, allow_path: bool = True) -> str:
-    """https://host[:puerto][/ruta], sin usuario, query ni fragmento. Devuelve la URL sin "/" final."""
+    """https://host[:port][/path], no user info, query or fragment. Returns the URL without a trailing "/"."""
     parts = urlsplit(value)
     if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
         raise RemoteConfigError(f"{where} must be an https:// URL with a host (no user info)")
     if parts.query or parts.fragment or "?" in value or "#" in value:
         raise RemoteConfigError(f"{where} must not have a query or fragment")
     try:
-        parts.port  # noqa: B018 - valida el puerto
+        parts.port  # noqa: B018 - validates the port
     except ValueError:
         raise RemoteConfigError(f"{where} has an invalid port") from None
     if not allow_path and parts.path not in ("", "/"):
@@ -246,7 +244,7 @@ def _namespaces(value: Any) -> tuple[str, ...]:
 
 
 def load(path: Path | str | None = None) -> RemoteConfig:
-    """Lee y valida la config. RemoteConfigError si algo no cuadra (el servicio no arranca)."""
+    """Reads and validates the config. RemoteConfigError if anything is off (the service does not start)."""
     path = (Path(path).expanduser() if path is not None else resolve_path()).absolute()
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -265,7 +263,7 @@ def load(path: Path | str | None = None) -> RemoteConfig:
     if public_url.endswith("/mcp"):
         raise RemoteConfigError("server.public_url is the base URL (the connector URL adds /mcp)")
     approval_url = _str("consent.approval_url", consent.get("approval_url"), required=True) or ""
-    https_url("consent.approval_url", approval_url)  # se muestra tal cual en /pending
+    https_url("consent.approval_url", approval_url)  # shown as is on /pending
     if (urlsplit(approval_url).hostname or "").lower() == (urlsplit(public_url).hostname or "").lower():
         raise RemoteConfigError("consent.approval_url must not be on the public host (approvals are tailnet only)")
     login = _str("consent.tailnet_login", consent.get("tailnet_login"), required=True, max_len=130)

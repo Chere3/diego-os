@@ -1,4 +1,4 @@
-"""Adaptador career_ops: tracker, privacidad de notas, staged, bitácora, status_change e idempotencia."""
+"""career_ops adapter: tracker, notes privacy, staged, log, status_change and idempotency."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ def line(*cells: str) -> str:
     return "| " + " | ".join(cells) + " |"
 
 
-# Datos sintéticos (no son de Diego). Las notas traen texto hostil y comentarios de CV que nunca deben salir.
+# Synthetic data (not Diego's). The notes carry hostile text and CV remarks that must never come out.
 ROWS = [
     line("14", "2026-12-12", "Monthco", "Data Engineer", "3.0/5", "Applied", "❌",
          rpt(14, "monthco", "2026-12-12"), "Confirmation: 'Applied on Dec 2, 2026'; gap Spark per cv.md"),
@@ -142,12 +142,12 @@ def test_application_fields(tmp_path):
         "applied_time": "09:13", "applied_source": "notes", "staged": True,
     }
     assert events["14"].data["applied_date"] == "2026-12-02" and "applied_time" not in events["14"].data
-    # 03:30 UTC = 21:30 del día anterior en Ciudad de México.
+    # 03:30 UTC = 21:30 the day before in Mexico City.
     assert (events["13"].data["applied_date"], events["13"].data["applied_time"]) == ("2026-12-11", "21:30")
     assert events["13"].data["portal"] == "lever"
     assert events["11"].data["role"] == "Full-Stack Engineer | Cloud & AI"
     assert events["11"].data["portal"] == "getonbrd" and events["11"].data["staged"] is False
-    assert events["10"].data["portal"] == "greenhouse"  # el ATS gana a la bolsa (WWR) aunque aparezca después
+    assert events["10"].data["portal"] == "greenhouse"  # the ATS wins over the job board (WWR) even if it appears later
     assert events["10"].data["job_id"] == "7000000001" and events["10"].data["status"] == "skip"
     assert events["9"].data["rejected_date"] == "2026-12-10"
     assert events["9"].data["applied_time"] == "09:15"
@@ -156,17 +156,17 @@ def test_application_fields(tmp_path):
         "2026-11-28", "R-100002", "2026-12-09")
     assert "applied_time" not in e8
     e7 = events["7"].data
-    assert "company" not in e7 and "score" not in e7  # ausente ≠ cero
+    assert "company" not in e7 and "score" not in e7  # absent ≠ zero
     assert (e7["portal"], e7["job_id"]) == ("linkedin", "4000000001")
-    e6 = events["6"].data  # un `|` sin escapar en las notas no corre las columnas
+    e6 = events["6"].data  # an unescaped `|` in the notes does not shift the columns
     assert (e6["requisition"], e6["portal"], e6["status"]) == ("JR100003", "workday", "discarded")
     assert "applied_date" not in e6
-    e5 = events["5"].data  # staged sin reportPath: coincide por empresa + puesto
+    e5 = events["5"].data  # staged without reportPath: matches by company + role
     assert (e5["staged"], e5["portal"], e5["applied_time"]) == (True, "ashby", "14:58")
     e2 = events["2"].data
     assert e2["company"] == "Weird Co" and len(e2["role"]) <= 120
     assert (e2["status"], e2["status_label"]) == ("skip", "Monitor")
-    # Status fuera del vocabulario: ni status ni etiqueta (podría ser texto libre).
+    # Status outside the vocabulary: neither status nor label (it could be free text).
     assert "status" not in events["1"].data and "status_label" not in events["1"].data
     assert adapter.counts["unknown_status"] == 1 and adapter.counts["ledger_malformed"] == 1
 
@@ -182,7 +182,7 @@ def test_notes_ledger_notes_and_staged_pii_never_leak(tmp_path):
             assert not isinstance(value, str) or (len(value) <= 120 and value.isprintable())
 
 
-# (celda Status, status esperado, etiqueta esperada). El texto libre en Status nunca sale como etiqueta.
+# (Status cell, expected status, expected label). Free text in Status never comes out as a label.
 STATUS_CELLS = [
     ("Rechazo sin ingles avanzado", None, None),
     ("Cancelada por empresa", "discarded", None),
@@ -294,7 +294,7 @@ def test_staged_uncertain_company_is_omitted(tmp_path):
     adapter = CareerOpsAdapter(tracker=make_source(tmp_path, staged=staged), today=date(2026, 12, 13))
     events = {e.source_id: e.data for e in adapter.events()}
     assert events["12"]["staged"] is True
-    assert "staged" not in events["9"] and "staged" not in events["8"]  # otra Acme sin reportPath: incierto
+    assert "staged" not in events["9"] and "staged" not in events["8"]  # another Acme without reportPath: uncertain
     assert events["10"]["staged"] is False
 
 
@@ -302,7 +302,7 @@ def test_first_sighting_dates(tmp_path):
     adapter = CareerOpsAdapter(tracker=make_source(tmp_path), today=date(2026, 12, 13))
     list(adapter.events())
     changes = {e.data["application"]: e for e in adapter.status_changes({})}
-    assert 1 not in changes  # status desconocido: no se registra
+    assert 1 not in changes  # unknown status: not recorded
     assert len(changes) == 11
 
     def got(num):
@@ -368,19 +368,19 @@ def test_status_change_across_runs(dsns, tmp_path):
     tracker.write_text(rejected, encoding="utf-8")
     second = run(tracker, date(2026, 12, 13))
     third = run(tracker, date(2026, 12, 14))
-    tracker.write_text(applied, encoding="utf-8")  # el status vuelve: se registra otra vez
+    tracker.write_text(applied, encoding="utf-8")  # the status comes back: it is recorded again
     fourth = run(tracker, date(2026, 12, 15))
     rows = status_rows(dsns)
-    assert (second.inserted, second.updated) == (1, 1)  # status_change nuevo + application actualizada
+    assert (second.inserted, second.updated) == (1, 1)  # new status_change + updated application
     assert (third.inserted, third.updated) == (0, 0)
     assert (fourth.inserted, fourth.updated) == (1, 1)
     assert [r[0] for r in rows] == ["12:1:applied", "12:2:rejected", "12:3:applied"]
-    assert rows[0] == before[0]  # el primero nunca se reescribe (ni ts ni updated_at)
+    assert rows[0] == before[0]  # the first one is never rewritten (neither ts nor updated_at)
     assert rows[0][1] == local(2026, 12, 11, 9, 13)
     assert rows[1][1] == local(2026, 12, 12)
     assert rows[1][3] == {"application": 12, "seq": 2, "from_status": "applied", "to_status": "rejected",
                           "date_source": "notes", "first_sighting": False, "company": "Acme Corp"}
-    # La fecha "Applied" de las notas es de la primera vuelta: la nueva queda como observada.
+    # The "Applied" date in the notes is from the first round: the new one is recorded as observed.
     assert (rows[2][1], rows[2][3]["date_source"]) == (local(2026, 12, 15), "observed")
     assert [r[1] for r in rows] == sorted(r[1] for r in rows)
 
@@ -390,13 +390,13 @@ def test_same_day_change_never_goes_back_in_time(dsns, tmp_path):
                         "Applied 2026-12-11 09:13 CST via Eightfold UI |\n")
     tracker = make_source(tmp_path, tracker_md=applied, ledger=None, staged={})
     run(tracker, date(2026, 12, 11))
-    # Auto-rechazo el mismo día: la bitácora solo trae el día (medianoche), antes de las 09:13 del Applied.
+    # Same-day auto-rejection: the log only has the day (midnight), before the 09:13 of the Applied.
     tracker.write_text(applied.replace("| Applied |", "| Rejected |"), encoding="utf-8")
     (tracker.parent / "status-log.tsv").write_text("12\t2026-12-11\tApplied\tRejected\tset-status\t\n",
                                                    encoding="utf-8")
     run(tracker, date(2026, 12, 11))
     tracker.write_text(applied.replace("| Applied |", "| Interview |"), encoding="utf-8")
-    run(tracker, date(2026, 12, 11))  # observado hoy a medianoche: también antes de las 09:13
+    run(tracker, date(2026, 12, 11))  # observed today at midnight: also before 09:13
     rows = status_rows(dsns)
     assert [r[0] for r in rows] == ["12:1:applied", "12:2:rejected", "12:3:interview"]
     assert [r[1] for r in rows] == [local(2026, 12, 11, 9, 13)] * 3
@@ -404,7 +404,7 @@ def test_same_day_change_never_goes_back_in_time(dsns, tmp_path):
 
 
 def test_run_id_ignores_a_later_overlapping_run(dsns, tmp_path):
-    # Otra corrida de career_ops que empezó después y sigue en curso.
+    # Another career_ops run that started later and is still running.
     with psycopg.connect(dsns["admin"]) as conn:
         conn.execute("INSERT INTO adapter_runs (run_id, source, started_at) "
                      "VALUES (gen_random_uuid(), 'career_ops', now() + interval '1 hour')")

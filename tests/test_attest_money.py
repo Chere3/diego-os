@@ -1,7 +1,7 @@
-"""Verificador fuera de banda de Diego Money (src/diego_os/attest_money.py + attest_php.py).
+"""Out-of-band verifier of Diego Money (src/diego_os/attest_money.py + attest_php.py).
 
-Todo con dobles: podman, MySQL, PHP y 1Password nunca se tocan. Las fuentes PHP son sintéticas (mismas formas que
-Whisper Money: McpTool/WriteTool, #[IsReadOnly], $tools literal, routes/ai.php), no copias del upstream.
+All with doubles: podman, MySQL, PHP and 1Password are never touched. The PHP sources are synthetic (same shapes as
+Whisper Money: McpTool/WriteTool, #[IsReadOnly], literal $tools, routes/ai.php), not copies of the upstream.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ use App\\Mcp\\Servers\\WhisperMoneyServer;
 use Laravel\\Mcp\\Facades\\Mcp;
 
 /*
- | Mcp::web('/mcp', OtherServer::class) dentro de un comentario no cuenta.
+ | Mcp::web('/mcp', OtherServer::class) inside a comment does not count.
  */
 Mcp::web('/mcp', WhisperMoneyServer::class)
     ->middleware(['auth:sanctum', 'abilities:mcp:read', 'throttle:mcp']);
@@ -280,7 +280,7 @@ def failures(files: dict[str, str], allowlist=ALLOWLIST) -> dict[str, str]:
 
 
 class FakePodman:
-    """Doble de podman: responde solo a los comandos de solo lectura que el verificador debe usar y registra todo."""
+    """podman double: answers only the read-only commands the verifier must use, and records everything."""
 
     def __init__(self, *, files=None, grants=None, user=RO_USER, abilities=None, port="18881"):
         self.files = SOURCES if files is None else files
@@ -349,7 +349,7 @@ def check(doc, name):
     return found[0]
 
 
-# --- documento completo ---
+# --- whole document ---
 
 def test_all_layers_ok_for_a_read_only_instance(target):
     doc, _ = run(target)
@@ -360,12 +360,12 @@ def test_all_layers_ok_for_a_read_only_instance(target):
     assert len(doc["grants_sha256"]) == 64 and len(doc["source_sha256"]) == 64
     assert attest_file.validate_document(doc) is None
     assert check(doc, "code_tool_classes")["detail"] == "2 WriteTool + 2 #[IsReadOnly]"
-    # El hash cubre solo lo revisado: routes, server, McpTool, WriteTool, las 4 herramientas y los 2 traits.
+    # The hash covers only what was checked: routes, server, McpTool, WriteTool, the 4 tools and the 2 traits.
     assert check(doc, "code_checked_files")["detail"].startswith("10 files checked")
 
 
 def test_todays_production_is_honest(target):
-    """Hoy: el usuario de la app tiene ALL PRIVILEGES. database falla con el motivo exacto; las otras pasan."""
+    """Today: the app user has ALL PRIVILEGES. database fails with the exact reason; the others pass."""
     doc, _ = run(target, FakePodman(grants=OWNER_GRANTS, user="whisper_money@%"))
     assert doc["layers"]["database"] == {"ok": False, "reason": "not_enforced: app user has ALL PRIVILEGES"}
     assert doc["layers"]["binding"]["ok"] and doc["layers"]["token_scope"]["ok"]
@@ -386,7 +386,7 @@ def test_only_read_only_commands_are_sent(target):
     assert verbs == [["container", "inspect"], ["image", "inspect"], ["exec", "-i"], ["exec", "--"], ["exec", "-i"]]
     for argv, stdin in podman.calls:
         if argv[1] == "exec":
-            # El nombre del contenedor va siempre después de "--" (nunca se toma por opción).
+            # The container name always goes after "--" (never taken as an option).
             assert "--" in argv and argv[argv.index("--") + 1] in (am.APP_CONTAINER, am.MYSQL_CONTAINER)
         sql = stdin.decode().upper()
         for verb in ("INSERT", "UPDATE ", "DELETE", "DROP", "ALTER", "CREATE", "GRANT ", "TRUNCATE", "REPLACE"):
@@ -405,7 +405,7 @@ def test_bearer_failure_never_leaks_its_message(target):
     assert doc["layers"]["token_scope"] == {"ok": False, "reason": "bearer unavailable (RuntimeError)"}
     assert doc["token_id"] is None
     assert "LEAKME" not in json.dumps(doc) and FAKE_SECRET not in json.dumps(doc)
-    assert not any(argv[-3:-1] == ["sh", "-c"] for argv, _ in podman.calls)  # sin id, no se consulta
+    assert not any(argv[-3:-1] == ["sh", "-c"] for argv, _ in podman.calls)  # no id, no query
 
 
 def test_gateway_without_money_fails_closed(target):
@@ -471,7 +471,7 @@ def test_endpoint_must_be_loopback_ip_with_port(url):
         am.endpoint_port(url)
 
 
-# --- token_scope: id y habilidades ---
+# --- token_scope: id and abilities ---
 
 def test_token_id_from_bearer():
     assert am.token_id_from_bearer("4|abc") == 4
@@ -521,7 +521,7 @@ def test_write_ability_fails_the_layer(target):
     assert "expected exactly [mcp:read]" in doc["layers"]["token_scope"]["reason"]
 
 
-# --- token_scope: compuerta en el código ---
+# --- token_scope: gate in the code ---
 
 def test_code_gate_passes_on_the_synthetic_image():
     assert failures(SOURCES) == {}
@@ -558,7 +558,7 @@ def test_allowlisted_tool_extending_write_tool_fails():
                     "class ListThings extends WriteTool")
     found = failures(files)
     assert "list_things extends WriteTool" in found["code_allowlist_read_only"]
-    # Y además sobrescribe respond(): se salta la compuerta de WriteTool.
+    # And it also overrides respond(): it skips WriteTool's gate.
     assert "ListThings overrides ['respond']" in found["code_write_no_bypass"]
 
 
@@ -628,7 +628,7 @@ def test_code_gate_tripwires(path, old, new, check_name):
 
 
 def test_trait_adaptations_fail_closed():
-    """`use T { validateThing as respond; }` crearía un respond() que se salta la compuerta: no se sigue."""
+    """`use T { validateThing as respond; }` would create a respond() that skips the gate: not followed."""
     files = mutated("app/Mcp/Tools/CreateThing.php", "    use ValidatesThing;",
                     "    use ValidatesThing {\n        validateThing as respond;\n    }")
     assert "trait adaptation block" in failures(files)["code_tool_classes"]
@@ -698,7 +698,7 @@ def test_exact_read_only_grants_pass():
     "GRANT DELETE ON `whisper_money`.`mcp_tool_calls` TO {u}",
     "GRANT PROCESS ON *.* TO {u}",
     "GRANT SELECT ON *.* TO {u}",
-    "GRANT SELECT ON `whisper_money`.* TO {u}",  # sin escapar: comodín
+    "GRANT SELECT ON `whisper_money`.* TO {u}",  # unescaped: wildcard
     "GRANT SELECT ON `mysql`.* TO {u}",
     "GRANT CREATE TEMPORARY TABLES, LOCK TABLES ON `whisper\\_money`.* TO {u}",
     "GRANT BACKUP_ADMIN ON *.* TO {u}",
@@ -769,7 +769,7 @@ def test_identity_error_reports_only_the_exception_class(target):
     assert doc["layers"]["database"]["reason"] == "the app cannot query its database (unknown)"
 
 
-# --- archivo ---
+# --- file ---
 
 def test_write_is_atomic_0600_in_0700(target, tmp_path):
     doc, _ = run(target)
@@ -779,8 +779,8 @@ def test_write_is_atomic_0600_in_0700(target, tmp_path):
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     first = os.stat(path).st_ino
     am.write_attestation(doc, path)
-    assert os.stat(path).st_ino != first  # rename de un archivo nuevo, nunca reescritura en su lugar
-    assert sorted(p.name for p in path.parent.iterdir()) == ["money.json"]  # sin temporales
+    assert os.stat(path).st_ino != first  # rename of a new file, never an in-place rewrite
+    assert sorted(p.name for p in path.parent.iterdir()) == ["money.json"]  # no temp files
     loaded = attest_file.load_external_attestation(
         path, expected_endpoint="http://127.0.0.1:18881/mcp", expected_token_id=4,
         required_layers=["token_scope", "database"], max_age_seconds=8 * 3600,
@@ -869,7 +869,7 @@ def test_checked_at_is_utc_seconds(target):
     assert datetime.fromisoformat(doc["checked_at"]) - datetime(2026, 12, 14, 20, tzinfo=UTC) == timedelta(0)
 
 
-# --- artefactos de la fase 2 (deploy/money-ro): preparados, no aplicados ---
+# --- phase 2 artifacts (deploy/money-ro): prepared, not applied ---
 
 MONEY_RO = Path(__file__).resolve().parents[1] / "deploy" / "money-ro"
 
@@ -885,8 +885,8 @@ def test_compose_binds_only_loopback_18882_with_the_pinned_image():
     assert '- "127.0.0.1:18882:80"' in lines
     assert "18881" not in text and "0.0.0.0" not in text
     assert [ln for ln in lines if ln.startswith("- \"") and ":80\"" in ln] == ['- "127.0.0.1:18882:80"']
-    assert "image: ${WM_MCP_RO_IMAGE:?" in text  # sin el digest de compose.private.yml no arranca
-    assert "- /app/storage:rw,nosuid,nodev,noexec,size=64m,mode=0775" in lines  # tmpfs, nunca el volumen principal
+    assert "image: ${WM_MCP_RO_IMAGE:?" in text  # without the digest from compose.private.yml it does not start
+    assert "- /app/storage:rw,nosuid,nodev,noexec,size=64m,mode=0775" in lines  # tmpfs, never the main volume
     assert "whisper-storage" not in text and "- no-new-privileges:true" in lines
     assert "name: whisper-money-diego_default" in lines and "external: true" in lines
     mounts = [ln for ln in lines if ln.startswith("- ./")]
@@ -925,13 +925,13 @@ def test_create_user_sql_matches_what_the_verifier_expects():
         "GRANT INSERT ON `whisper_money`.`mcp_tool_calls` TO 'wm_mcp_ro'@'10.89.1.%';",
     ]
     assert "IDENTIFIED BY '{{ op://Hermes Automation/Diego Money MCP RO/db_password }}'" in lines
-    # Lo que MySQL 8.0 devolvió con esta plantilla (2026-12-14, contenedor desechable) pasa el verificador.
+    # What MySQL 8.0 returned with this template (2026-12-14, throwaway container) passes the verifier.
     shown = ["GRANT USAGE ON *.* TO `wm_mcp_ro`@`10.89.1.%`",
              "GRANT SELECT ON `whisper\\_money`.* TO `wm_mcp_ro`@`10.89.1.%`",
              ("GRANT UPDATE (`last_used_at`, `updated_at`) ON `whisper_money`.`personal_access_tokens` TO "
               "`wm_mcp_ro`@`10.89.1.%`")]
     assert am.grants_verdict(shown, RO_USER).startswith("exactly SELECT")
-    # La plantilla incluye por omisión el INSERT de la métrica (MONEY-7); el verificador acepta las dos variantes.
+    # The template includes the metric INSERT by default (MONEY-7); the verifier accepts both variants.
     assert am.grants_verdict(shown + ["GRANT INSERT ON `whisper_money`.`mcp_tool_calls` TO `wm_mcp_ro`@`10.89.1.%`"],
                              RO_USER).endswith("+ INSERT on mcp_tool_calls")
 
@@ -945,7 +945,7 @@ def test_env_template_has_no_literal_secrets():
     for key, value in pairs.items():
         if any(word in key for word in ("KEY", "PASSWORD", "SECRET", "TOKEN", "DSN")):
             assert value.startswith("{{ op://"), key
-    # Lo que el entrypoint y la prueba de la base exigen (MONEY-5): la conexión mysql por host, nada que la pise.
+    # What the entrypoint and the database probe require (MONEY-5): the mysql connection by host, nothing overriding it.
     assert pairs["DB_CONNECTION"] == "mysql"
     assert not {"DB_URL", "DATABASE_URL", "PROD_DB_URL", "DB_SOCKET", "APP_CONFIG_CACHE"} & set(pairs)
 
@@ -962,7 +962,7 @@ def test_units_are_prepared_not_enabled_and_clean_up():
     assert "Type=oneshot" in attest and not any(ln.startswith(("NoNewPrivileges", "PrivateTmp")) for ln in attest)
     timer = code_lines("diego-os-attest.timer")
     assert "OnUnitActiveSec=6h" in timer and "OnStartupSec=5min" in timer
-    # Nada de esto vive en deploy/systemd-user ni en un cron de Hermes: se instala a mano (README).
+    # None of this lives in deploy/systemd-user or in a Hermes cron: it is installed by hand (README).
     assert not (MONEY_RO.parent / "systemd-user" / "diego-money-mcp-ro.service").exists()
 
 
@@ -983,7 +983,7 @@ def test_prestart_pins_exactly_one_digest_and_never_reaches_op_without_a_token(t
     home.mkdir()
     proc = subprocess.run(["/bin/sh", str(tmp_path / "prestart.sh")], capture_output=True, text=True, timeout=30, check=False,
                           env={"PATH": "/usr/bin:/bin", "HOME": str(home), "XDG_RUNTIME_DIR": str(run_dir)})
-    assert proc.returncode == 1  # sin token de la service account: se detiene antes de `op inject`
+    assert proc.returncode == 1  # no service account token: stops before `op inject`
     out = run_dir / "diego-money-mcp-ro.compose.env"
     assert not (run_dir / "diego-money-mcp-ro.env").exists()
     if ok:
@@ -994,13 +994,13 @@ def test_prestart_pins_exactly_one_digest_and_never_reaches_op_without_a_token(t
         assert not out.exists() and "must pin exactly one" in proc.stderr
 
 
-# --- hallazgos de la revisión adversarial (MONEY-2, 3, 5, 6, 7) ---
+# --- findings from the adversarial review (MONEY-2, 3, 5, 6, 7) ---
 
-# MONEY-3: lo que PHP entiende distinto que el mini analizador tiene que fallar cerrado.
+# MONEY-3: whatever PHP reads differently from the mini parser must fail closed.
 
 def _b4_brace_desync() -> dict[str, str]:
-    """Un respond() que se salta la compuerta, escondido entre dos interpolaciones con comillas y llaves en la llave
-    del arreglo: "{$a["{"]}" … "{$b["}"]}". PHP lo corre (WROTE); antes, el analizador lo tomaba por un bloque."""
+    """A respond() that skips the gate, hidden between two interpolations with quotes and braces in the array
+    key: "{$a["{"]}" … "{$b["}"]}". PHP runs it (WROTE); before, the parser took it for a block."""
     src = SOURCES["app/Mcp/Tools/DeleteThing.php"].replace(
         "        return Response::text('{\"deleted\":true}');\n    }\n}\n",
         "        $a = ['{' => 1];\n"
@@ -1022,16 +1022,16 @@ def test_interpolation_with_quotes_cannot_hide_a_respond_override():
 
 
 @pytest.mark.parametrize("snippet", [
-    '$s = "{$a["{"]}";',                    # comilla doble dentro de {$…}
-    '$s = "{$a[\'}\']}";',                  # llave dentro de una cadena de la interpolación
-    '$s = "{$a[\'\\\'\']}";',               # barra dentro de la llave
-    '$s = "${a["x"]}";',                    # ${…} con comillas
-    '$s = "{$a[`id`]}";',                   # backtick dentro de la interpolación
-    '$s = "{$a /* } */ }";',                # comentario dentro de la interpolación
-    '$s = "{$f(function () { return 1; })}";',  # llaves anidadas
-    '$s = "{$a[\'x\']";',                   # interpolación sin cerrar
-    '$s = `ls {$x}`;',                      # backtick (shell) fuera de cadena
-    '$s = <<<EOT\n{$a["\nEOT\n"]}\nEOT;',   # etiqueta de cierre escondida en una interpolación del heredoc
+    '$s = "{$a["{"]}";',                    # double quote inside {$…}
+    '$s = "{$a[\'}\']}";',                  # brace inside a string in the interpolation
+    '$s = "{$a[\'\\\'\']}";',               # backslash inside the key
+    '$s = "${a["x"]}";',                    # ${…} with quotes
+    '$s = "{$a[`id`]}";',                   # backtick inside the interpolation
+    '$s = "{$a /* } */ }";',                # comment inside the interpolation
+    '$s = "{$f(function () { return 1; })}";',  # nested braces
+    '$s = "{$a[\'x\']";',                   # unclosed interpolation
+    '$s = `ls {$x}`;',                      # backtick (shell) outside a string
+    '$s = <<<EOT\n{$a["\nEOT\n"]}\nEOT;',   # closing label hidden in a heredoc interpolation
 ])
 def test_php_views_fail_closed_on_complex_interpolation(snippet):
     with pytest.raises(ap.PhpError):
@@ -1096,29 +1096,29 @@ def test_route_after_other_statements_still_passes():
     assert failures(files) == {}
 
 
-# MONEY-3, segunda revisión: donde PHP corta distinto que el analizador. Cada variante pasaba todos los code_*.
+# MONEY-3, second review: where PHP splits differently from the parser. Each variant used to pass every code_*.
 
 _WRITE = "    protected function write(Request $request, $user): Response\n"
 _RESPOND = ("protected function respond(Request $request, $user): Response {"
             " return $this->write($request, $user); }")
 _HIDDEN_RESPOND = {
-    # PHP cierra un heredoc/nowdoc en "\rEOT"; el analizador seguía hasta el siguiente "\nEOT".
+    # PHP closes a heredoc/nowdoc at "\rEOT"; the parser kept going until the next "\nEOT".
     "V1-heredoc-after-lone-cr": ("    private string $a = <<<EOT\nx\rEOT;\r    " + _RESPOND
                                  + "\r    private string $b = <<<EOT\nEOT;\n"),
     "V1b-nowdoc-after-lone-cr": ("    private string $a = <<<'EOT'\nx\rEOT;\r    " + _RESPOND
                                  + "\r    private string $b = <<<'EOT'\nEOT;\n"),
-    # "EOTé" no cierra <<<EOT en PHP (é es parte de la etiqueta); el analizador lo cerraba y leía "/*" como comentario.
+    # "EOTé" does not close <<<EOT in PHP (é is part of the label); the parser closed it and read "/*" as a comment.
     "V2-non-ascii-after-label": "    private string $a = <<<EOT\nEOTé /*\nEOT;\n    " + _RESPOND + "\n    // */\n",
-    # "?>" sale a HTML: "/*" es texto para PHP y comentario para el analizador.
+    # "?>" drops to HTML: "/*" is text for PHP and a comment for the parser.
     "V3-close-tag-in-method": ("    private function z(): void\n    {\n        ?>/*<?php\n    }\n    " + _RESPOND
                                + "\n    private function y(): void\n    {\n        // */\n    }\n"),
-    # Un // termina en "?>" para PHP.
+    # A // ends at "?>" for PHP.
     "V3b-close-tag-ends-line-comment": ("    private function z(): void\n    {\n        // done ?>\n/*<?php\n    }\n    "
                                         + _RESPOND + "\n    private function y(): void\n    {\n        // */\n    }\n"),
-    # Un // o # termina en un CR suelto para PHP.
+    # A // or # ends at a lone CR for PHP.
     "V4-lone-cr-ends-slash-comment": "    // note\r    " + _RESPOND + "\n",
     "V4b-lone-cr-ends-hash-comment": "    # note\r    " + _RESPOND + "\n",
-    # Las palabras clave de PHP no distinguen mayúsculas.
+    # PHP keywords are case-insensitive.
     "K1-function-in-capitals": "    protected Function respond(Request $request, $user): Response"
                                " { return $this->write($request, $user); }\n",
 }
@@ -1131,7 +1131,7 @@ def test_php_lexing_differences_cannot_hide_a_respond_override(hidden):
 
 
 def test_a_lone_cr_cannot_turn_is_read_only_false_into_true():
-    """V6: para PHP el // termina en el CR y queda #[IsReadOnly(false)]; el analizador veía #[IsReadOnly()]."""
+    """V6: for PHP the // ends at the CR and #[IsReadOnly(false)] remains; the parser saw #[IsReadOnly()]."""
     files = mutated("app/Mcp/Tools/ListThings.php", "#[IsReadOnly]\n", "#[IsReadOnly(// x\rfalse\n)]\n")
     found = failures(files)
     assert "code_allowlist_read_only" in found and "code_tool_classes" in found, found
@@ -1139,7 +1139,7 @@ def test_a_lone_cr_cannot_turn_is_read_only_false_into_true():
 
 @pytest.mark.parametrize("use", [
     "    USE ValidatesThing {\n        validateThing as respond;\n    }",                       # K2
-    "    use \\App\\Http\\Concerns\\Valida→ {\n        validateThing as respond;\n    }",   # K3: "→" es de la etiqueta
+    "    use \\App\\Http\\Concerns\\Valida→ {\n        validateThing as respond;\n    }",   # K3: "→" belongs to the label
 ], ids=["K2-use-in-capitals", "K3-non-ascii-trait-name"])
 def test_trait_adaptations_cannot_hide_behind_capitals_or_non_ascii_names(use):
     found = failures(mutated("app/Mcp/Tools/CreateThing.php", "    use ValidatesThing;", use))
@@ -1147,7 +1147,7 @@ def test_trait_adaptations_cannot_hide_behind_capitals_or_non_ascii_names(use):
 
 
 def test_code_before_the_class_fails_closed():
-    """PHP declara la clase del if y sale con return: la clase revisada (la de abajo) nunca se declara."""
+    """PHP declares the class inside the if and exits with return: the checked class (the one below) is never declared."""
     hidden = ("if (true) {\n    final class DeleteThing extends WriteTool\n    {\n        " + _RESPOND + "\n"
               "        protected function write(Request $request, $user): Response { return Response::text(''); }\n"
               "    }\n    return;\n}\n\n")
@@ -1157,8 +1157,8 @@ def test_code_before_the_class_fails_closed():
 
 
 def test_use_statements_count_anywhere_on_the_line():
-    """Para PHP, `extends WriteTool` es Ungated (un use después de otro, en la misma línea); antes el analizador solo
-    leía los use al inicio de una línea y revisaba App\\Mcp\\Tools\\WriteTool."""
+    """For PHP, `extends WriteTool` is Ungated (one use after another, on the same line); before, the parser only
+    read the use statements at the start of a line and checked App\\Mcp\\Tools\\WriteTool."""
     files = mutated("app/Mcp/Tools/DeleteThing.php", "use Laravel\\Mcp\\Request;",
                     "use Laravel\\Mcp\\Request; use App\\Mcp\\Tools\\Base\\Ungated as WriteTool;")
     files["app/Mcp/Tools/Base/Ungated.php"] = (
@@ -1169,12 +1169,12 @@ def test_use_statements_count_anywhere_on_the_line():
 
 
 @pytest.mark.parametrize("snippet", [
-    "x<?php\n",                          # no empieza con <?php (lo de antes es HTML)
-    "<?php\n$a = 1;\r$b = 2;\n",          # CR suelto
-    "<?php\n$a = '?>';\n",                # "?>" aunque sea en una cadena
-    "<?php\n/* <?= */\n",                 # "<?" después de la etiqueta de apertura
-    "<?php\n$café = 1;\n",           # no ASCII en el código (PHP lo lee como parte del nombre)
-    "<?php\n$a = 1;\x0c\n",               # byte de control en el código
+    "x<?php\n",                          # does not start with <?php (what comes before is HTML)
+    "<?php\n$a = 1;\r$b = 2;\n",          # lone CR
+    "<?php\n$a = '?>';\n",                # "?>" even inside a string
+    "<?php\n/* <?= */\n",                 # "<?" after the opening tag
+    "<?php\n$café = 1;\n",           # non-ASCII in the code (PHP reads it as part of the name)
+    "<?php\n$a = 1;\x0c\n",               # control byte in the code
 ])
 def test_php_views_fail_closed_where_php_reads_differently(snippet):
     with pytest.raises(ap.PhpError):
@@ -1196,7 +1196,7 @@ use Laravel\\Mcp\\Facades\\Mcp;
 use Laravel\\Passport\\Http\\Middleware\\CheckToken;
 
 /*
- | Misma forma que el routes/ai.php del upstream hoy (sintético): /mcp con Sanctum, /mcp/oauth con OAuth.
+ | Same shape as the upstream routes/ai.php today (synthetic): /mcp with Sanctum, /mcp/oauth with OAuth.
  */
 
 Mcp::oauthRoutes();
@@ -1221,11 +1221,11 @@ _OAUTH_MW = "CheckToken::using(OAuthScope::Mcp->value)"
 
 
 @pytest.mark.parametrize("old, new", [
-    # R1: una sentencia después de registrar /mcp le quita auth:sanctum.
+    # R1: a statement after registering /mcp strips auth:sanctum from it.
     ("'throttle:mcp']);\n",
      ("'throttle:mcp']);\n\nforeach (\\Illuminate\\Support\\Facades\\Route::getRoutes() as $r) {\n"
       "    if ($r->uri() === 'mcp') { $r->withoutMiddleware('auth:sanctum'); }\n}\n")),
-    # R2b: para PHP el // termina en el CR y ->withoutMiddleware(...) queda encadenado.
+    # R2b: for PHP the // ends at the CR and ->withoutMiddleware(...) stays chained.
     ("'abilities:mcp:read', 'throttle:mcp']);\n",
      "'abilities:mcp:read', 'throttle:mcp']) // x\r    ->withoutMiddleware('auth:sanctum')\n    ;\n"),
     ("Mcp::oauthRoutes();\n", "Route::middleware([])->group(fn () => null);\n"),
@@ -1246,7 +1246,7 @@ def test_routes_file_accepts_only_use_and_mcp_statements(old, new):
     assert "code_route" in found, found
 
 
-# MONEY-5: la prueba de la base se niega si Laravel podría conectarse con otra cuenta.
+# MONEY-5: the database probe refuses if Laravel could connect with another account.
 
 def test_php_probe_refuses_connections_it_cannot_reproduce():
     probe = am.PHP_GRANTS.decode()
@@ -1255,9 +1255,9 @@ def test_php_probe_refuses_connections_it_cannot_reproduce():
         assert f"'{name}'" in guard, name
     assert "$env('DB_CONNECTION') !== 'mysql'" in guard
     assert "'/app/bootstrap/cache/config.php'" in guard and "'/app/.env'" in guard
-    assert "file_exists('/app/.env.' . $env('APP_ENV'))" in guard and "glob(" not in guard  # no los .example
+    assert "file_exists('/app/.env.' . $env('APP_ENV'))" in guard and "glob(" not in guard  # not the .example files
     assert "'Unverifiable_' . $why" in guard
-    # Con config cacheada, la conexión por omisión de ese arreglo: solo mysql por host, sin url/socket/réplicas.
+    # With cached config, the default connection of that array: only mysql by host, no url/socket/replicas.
     assert "$c['database']['default']" in guard and "'cached_connection'" in guard
     for key in ("'url'", "'unix_socket'", "'read'", "'write'"):
         assert key in guard, key
@@ -1275,9 +1275,9 @@ def test_unverifiable_connection_fails_the_database_layer(target, error):
 
 
 def _entrypoint(tmp_path: Path) -> Path:
-    """mcp-ro-entrypoint.sh con /app → tmp_path/app y un `exit 0` justo después de las guardas (lo demás toca /app)."""
+    """mcp-ro-entrypoint.sh with /app → tmp_path/app and an `exit 0` right after the guards (the rest touches /app)."""
     text = (MONEY_RO / "mcp-ro-entrypoint.sh").read_text()
-    marker = "# /app/storage es tmpfs (compose): carpetas que Laravel espera."
+    marker = "# /app/storage is tmpfs (compose): folders Laravel expects."
     assert marker in text and 'APP_ROOT=/app\n' in text
     text = text.replace(marker, "exit 0").replace("APP_ROOT=/app\n", f"APP_ROOT={tmp_path}/app\n")
     (tmp_path / "app" / "bootstrap" / "cache").mkdir(parents=True)
@@ -1307,7 +1307,7 @@ def _run_entrypoint(script: Path, **env: str):
 def test_entrypoint_refuses_other_connection_sources(tmp_path, env, reason):
     proc = _run_entrypoint(_entrypoint(tmp_path), **env)
     assert proc.returncode == 1 and reason in proc.stderr
-    assert FAKE_SECRET not in proc.stdout + proc.stderr  # nunca imprime valores
+    assert FAKE_SECRET not in proc.stdout + proc.stderr  # never prints values
 
 
 @pytest.mark.parametrize("path", ["bootstrap/cache/config.php", ".env", ".env.production"])
@@ -1320,13 +1320,13 @@ def test_entrypoint_refuses_cached_config_or_dotenv(tmp_path, path):
 
 def test_entrypoint_guards_pass_for_the_shipped_environment(tmp_path):
     script = _entrypoint(tmp_path)
-    for name in (".env.example", ".env.production.example", ".env.staging"):  # la imagen trae los .example
+    for name in (".env.example", ".env.production.example", ".env.staging"):  # the image ships the .example files
         (tmp_path / "app" / name).write_text("DB_URL=mysql://x\n")
     proc = _run_entrypoint(script)
     assert proc.returncode == 0, proc.stderr
 
 
-# MONEY-6: el verificador siempre termina (y escribe) antes del límite de systemd.
+# MONEY-6: the verifier always finishes (and writes) before the systemd limit.
 
 class Clock:
     def __init__(self) -> None:
@@ -1337,7 +1337,7 @@ class Clock:
 
 
 def _hanging(clock: Clock, *, hang=lambda argv: True):
-    """Runner que se cuelga hasta su timeout (como subprocess.run con un podman atorado) y registra los timeouts."""
+    """Runner that hangs until its timeout (like subprocess.run with a stuck podman) and records the timeouts."""
     real = FakePodman()
     seen: list[float] = []
 
@@ -1357,7 +1357,7 @@ def test_a_hung_podman_never_outlives_the_deadline(target, hang):
     runner, seen = _hanging(clock, hang=hang)
 
     def slow_secret(ref):
-        clock.t += am.SECRET_READ_TIMEOUT  # el peor caso de `op read`
+        clock.t += am.SECRET_READ_TIMEOUT  # the worst case of `op read`
         return BEARER
 
     start = clock.t
@@ -1375,8 +1375,8 @@ def test_out_of_budget_checks_fail_with_the_deadline_reason(target):
     asked = []
     doc = am.verify(target, runner=runner, secret_reader=lambda ref: asked.append(ref) or BEARER, clock=clock,
                     deadline=100.0)
-    # container inspect (90; sin él, binding no sigue); token_id: quedan 10 < 30, no se llama a `op`; el tar recibe
-    # lo que quedaba (10); la prueba de la base ya no se lanza.
+    # container inspect (90; without it, binding does not continue); token_id: 10 left < 30, `op` is not called; the
+    # tar gets what was left (10); the database probe is no longer launched.
     assert seen == [90.0, 10.0] and asked == []
     assert check(doc, "token_id")["detail"] == am.DEADLINE_REASON
     assert check(doc, "db_identity")["detail"] == am.DEADLINE_REASON
@@ -1415,16 +1415,16 @@ def test_units_keep_the_verifier_inside_systemds_limit():
     assert am.DEADLINE_SECONDS + 30 <= float(attest["TimeoutStartSec"][0])
     assert "diego-money-mcp-ro.service" in attest["After"][0].split()
     ro = _unit("diego-money-mcp-ro.service")
-    # El unit de la instancia ya no corre el verificador: solo encola la atestación (sin esperar) y sigue.
+    # The instance unit no longer runs the verifier: it only queues the attestation (without waiting) and moves on.
     assert ro["ExecStartPost"] == ["-/usr/bin/systemctl --user start --no-block diego-os-attest.service"]
     assert not any("diego-os attest" in v for values in ro.values() for v in values)
 
 
-# MONEY-2: la línea documentada sobrevive a cómo systemd parte Environment= y $VAR.
+# MONEY-2: the documented line survives how systemd splits Environment= and $VAR.
 
 def _systemd_env(line: str) -> dict[str, str]:
-    """Environment=… como lo lee systemd: palabras con comillas al estilo shell; cada una, NOMBRE=valor (una palabra
-    sin "=" o con un nombre inválido la ignora systemd con "Invalid environment assignment": aquí falla)."""
+    """Environment=… as systemd reads it: shell-style quoted words; each one NAME=value (a word without "=" or with
+    an invalid name is ignored by systemd with "Invalid environment assignment": here it fails)."""
     import re
     import shlex
 
@@ -1447,15 +1447,15 @@ def _documented_dropins() -> list[str]:
 
 def test_documented_phase2_dropin_reaches_the_cli_intact(monkeypatch):
     dropins = _documented_dropins()
-    assert len(dropins) >= 2  # README (paso 8) y el comentario del unit
+    assert len(dropins) >= 2  # README (step 8) and the unit's comment
     exec_start = _unit("diego-os-attest.service")["ExecStart"][0].split()
     assert exec_start[1:] == ["attest", "money", "$DIEGO_OS_ATTEST_MONEY_ARGS"]
     parsed: list = []
     monkeypatch.setattr(am, "run_cli", lambda args: parsed.append(args) or 0)
     for line in dropins:
         value = _systemd_env(line)["DIEGO_OS_ATTEST_MONEY_ARGS"]
-        argv = exec_start[1:-1] + value.split()  # $VAR sin llaves: systemd lo parte en espacios
-        assert cli.main(argv) == 0, line  # argparse sale con 2 si --app-container se queda sin valor
+        argv = exec_start[1:-1] + value.split()  # $VAR without braces: systemd splits it on spaces
+        assert cli.main(argv) == 0, line  # argparse exits with 2 if --app-container is left without a value
         assert parsed.pop().app_container == "diego-money-mcp-ro", line
 
 
@@ -1464,13 +1464,13 @@ def test_the_old_dropin_form_is_rejected_by_the_parser_above():
         _systemd_env("Environment=DIEGO_OS_ATTEST_MONEY_ARGS=--app-container diego-money-mcp-ro")
 
 
-# MONEY-7: sin rastro en texto plano por llamada (INSERT de la métrica) y registros del contenedor acotados.
+# MONEY-7: no per-call plaintext trail (the metric INSERT) and bounded container logs.
 
 def test_metric_grant_is_the_default_and_passes_the_verifier():
     lines = code_lines("create-user.sql", "--")
     assert "GRANT INSERT ON `whisper_money`.`mcp_tool_calls` TO 'wm_mcp_ro'@'10.89.1.%';" in lines
     readme = (MONEY_RO / "README.md").read_text()
-    start = readme.index("Tiene que imprimir exactamente estas")
+    start = readme.index("It must print exactly these")
     block = readme[readme.index("```\n", start) + 4:]
     shown = [ln.strip() for ln in block[:block.index("```")].strip().splitlines()]
     assert len(shown) == 4 and any("mcp_tool_calls" in ln for ln in shown)
@@ -1481,3 +1481,66 @@ def test_ro_container_logs_stay_in_a_bounded_file_not_the_journal():
     lines = code_lines("compose.mcp-ro.yml")
     assert "logging:" in lines and "driver: k8s-file" in lines
     assert "max-size: 1mb" in lines and "journald" not in "\n".join(lines)
+
+
+# --- 1Password out of reads: inconclusive verdict (2026-12-18) ---
+
+def _secret_unavailable(ref):
+    from diego_os.secrets import SecretUnavailable
+
+    raise SecretUnavailable("1Password read failed (connect: unreachable; service_account: rate_limited)")
+
+
+def test_secret_outage_keeps_the_previous_verdict(target, tmp_path):
+    out = tmp_path / "state" / "attest" / "money.json"
+    good, _ = run(target)
+    am.write_attestation(good, out)
+    before = out.read_bytes()
+    doc, _ = run(target, secret=_secret_unavailable)
+    assert am.secret_inconclusive(doc)
+    with pytest.raises(am.AttestError, match="inconclusive"):
+        am.write_unless_inconclusive(doc, out)
+    assert out.read_bytes() == before                     # the good one stays (and expires on its own, max_age)
+
+
+def test_secret_outage_without_a_previous_verdict_writes_the_failure(target, tmp_path):
+    out = tmp_path / "state" / "attest" / "money.json"
+    doc, _ = run(target, secret=_secret_unavailable)
+    am.write_unless_inconclusive(doc, out)
+    assert json.loads(out.read_text())["layers"]["token_scope"]["ok"] is False   # fails closed
+
+
+def test_other_bearer_failures_are_real_failures(target, tmp_path):
+    """A broken bearer (not a 1Password outage) does replace the verdict: that does say something about the token."""
+    out = tmp_path / "state" / "attest" / "money.json"
+    good, _ = run(target)
+    am.write_attestation(good, out)
+    doc, _ = run(target, secret=lambda ref: (_ for _ in ()).throw(ValueError("bad bearer")))
+    assert not am.secret_inconclusive(doc)
+    am.write_unless_inconclusive(doc, out)
+    assert json.loads(out.read_text())["layers"]["token_scope"]["ok"] is False
+
+
+def test_cli_reports_an_inconclusive_run(target, tmp_path, monkeypatch, capsys):
+    from diego_os import cli
+
+    out = tmp_path / "state" / "attest" / "money.json"
+    good, _ = run(target)
+    am.write_attestation(good, out)
+    before = out.read_bytes()
+    doc, _ = run(target, secret=_secret_unavailable)
+    monkeypatch.setattr(am, "verify", lambda target: doc)
+    assert cli.main(["attest", "money", "--output", str(out)]) == 1
+    assert "inconclusive" in capsys.readouterr().err and out.read_bytes() == before
+
+
+def test_secret_outage_does_not_hide_a_real_failure(target, tmp_path):
+    """1Password down AND an independent check fails (here: the app user with write privileges): that is a real
+    verdict, and it is written even though the bearer could not be read."""
+    out = tmp_path / "state" / "attest" / "money.json"
+    good, _ = run(target)
+    am.write_attestation(good, out)
+    doc, _ = run(target, FakePodman(grants=OWNER_GRANTS, user="whisper_money@%"), secret=_secret_unavailable)
+    assert not am.secret_inconclusive(doc)
+    am.write_unless_inconclusive(doc, out)
+    assert json.loads(out.read_text())["layers"]["database"]["ok"] is False

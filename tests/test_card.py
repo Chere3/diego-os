@@ -1,4 +1,4 @@
-"""Tarjeta mensual con datos sintéticos (no son de Diego)."""
+"""Monthly card with synthetic data (not Diego's)."""
 
 from __future__ import annotations
 
@@ -44,9 +44,9 @@ def seed_month(month, *, steps=9000, azm=40, rhr=58.0, wake_minutes=None, streng
 def test_month_helpers():
     assert card.Month.previous(date(2026, 11, 1)).key == "2026-10"
     assert card.Month.previous(date(2026, 1, 15)).key == "2025-12"
-    assert OCT.days == 31 and OCT.prior.key == "2026-09" and OCT.name_es == "octubre 2026"
+    assert OCT.days == 31 and OCT.prior.key == "2026-09" and OCT.name == "October 2026"
     with pytest.raises(ValueError):
-        card.Month.parse("octubre")
+        card.Month.parse("October")
 
 
 def test_metrics_goals_and_no_composite_score(dsns):
@@ -59,32 +59,32 @@ def test_metrics_goals_and_no_composite_score(dsns):
     assert m["steps"]["prev"] == 7000 and m["steps"]["delta"] == 2000
     assert m["cardio_azm"]["value"] == 280 and m["cardio_azm"]["status"] == "met"
     assert m["wake_sd"]["value"] == round(statistics.stdev([360, 420] * 15 + [360])) == 30
-    assert m["wake_sd"]["status"] == "met"                      # se muestra 30 → en meta, sin contradicción
+    assert m["wake_sd"]["status"] == "met"                      # shows 30 → on goal, no contradiction
     assert m["wake_sd"]["median"] == "06:00"
-    assert m["wake_sd"]["n_days"] == 31                          # la siesta no cuenta
+    assert m["wake_sd"]["n_days"] == 31                          # the nap does not count
     assert m["strength"]["value"] == round(4 / 31 * 7, 1) and m["strength"]["status"] == "below"
     assert m["resting_hr"]["status"] == "trend_only" and isinstance(m["resting_hr"]["trend_90d_per_30d"], float)
     assert m["blood_pressure"]["status"] == "no_source"
     assert "score" not in str(c).lower() and "puntaje" not in c["text"].lower()
-    assert c["action"]["metric"] == "strength"                  # brecha mayor: 0.9 vs 2
+    assert c["action"]["metric"] == "strength"                  # largest gap: 0.9 vs 2
 
 
 def test_resting_hr_slope_per_30_days(dsns):
-    seed_month(OCT.prior, rhr=58.0)                             # +0.1 lpm por día, continuo sep → oct
+    seed_month(OCT.prior, rhr=58.0)                             # +0.1 bpm per day, continuous Sep → Oct
     seed_month(OCT, rhr=61.0)
     with db.connect("dos_reader") as conn:
         built = card.build(conn, OCT)
     r = built["metrics"]["resting_hr"]
     assert r["trend_90d_per_30d"] == 3.0 and r["n_days_90d"] == 61
-    assert "+3.0 lpm por mes en 90 días" in built["text"]
+    assert "+3.0 bpm per month over 90 days" in built["text"]
 
 
 def test_short_history_gives_no_90_day_trend(dsns):
-    seed_month(OCT)                                             # solo 31 días de historia
+    seed_month(OCT)                                             # only 31 days of history
     with db.connect("dos_reader") as conn:
         built = card.build(conn, OCT)
     assert built["metrics"]["resting_hr"]["trend_90d_per_30d"] is None
-    assert "aún sin historia suficiente para la tendencia de 90 días" in built["text"]
+    assert "not enough history yet for the 90-day trend" in built["text"]
 
 
 def test_cardio_above_range_is_not_scolded(dsns):
@@ -92,7 +92,7 @@ def test_cardio_above_range_is_not_scolded(dsns):
     with db.connect("dos_reader") as conn:
         c = card.build(conn, OCT)
     assert c["metrics"]["cardio_azm"]["status"] == "above_range"
-    assert "arriba del rango; también suma" in c["text"]
+    assert "above the range; it still counts" in c["text"]
     assert c["action"]["metric"] != "cardio_azm"
 
 
@@ -100,7 +100,7 @@ def test_all_met_suggests_keeping_course(dsns):
     seed_month(OCT, azm=30, steps=10000, strength=9, wake_minutes=[400, 410])
     with db.connect("dos_reader") as conn:
         c = card.build(conn, OCT)
-    assert c["action"] == {"metric": None, "text": "Todo lo medible está en meta. Sigue igual este mes."}
+    assert c["action"] == {"metric": None, "text": "Everything measurable is on goal. Keep it up this month."}
 
 
 def test_absent_days_are_not_zero_and_few_days_is_insufficient(dsns):
@@ -113,7 +113,7 @@ def test_absent_days_are_not_zero_and_few_days_is_insufficient(dsns):
     with db.connect("dos_reader") as conn:
         dec = card.build(conn, card.Month.parse("2026-12"))
     assert dec["metrics"]["steps"]["status"] == "insufficient_data"
-    assert "datos insuficientes" in dec["text"]
+    assert "not enough data" in dec["text"]
 
 
 def test_text_is_calm_and_has_one_action(dsns):
@@ -121,9 +121,9 @@ def test_text_is_calm_and_has_one_action(dsns):
     with db.connect("dos_reader") as conn:
         c = card.build(conn, OCT)
     text = c["text"]
-    assert text.startswith("Tarjeta de salud · octubre 2026")
-    assert text.count("Una acción para el mes:") == 1
-    for word in ("alerta", "peligro", "riesgo", "urgente", "⚠", "❌", "🔴"):
+    assert text.startswith("Health card · October 2026")
+    assert text.count("One action for the month:") == 1
+    for word in ("alert", "danger", "risk", "urgent", "⚠", "❌", "🔴"):
         assert word not in text.lower()
 
 
@@ -137,9 +137,9 @@ def test_save_is_idempotent_and_delivery_happens_once(dsns, capsys):
         assert n == 6
     assert cli.main(["card", "--month", "2026-10", "--deliver"]) == 0
     first = capsys.readouterr().out
-    assert first.startswith("Tarjeta de salud · octubre 2026")
+    assert first.startswith("Health card · October 2026")
     assert cli.main(["card", "--month", "2026-10", "--deliver"]) == 0
-    assert capsys.readouterr().out == ""                       # no se manda dos veces
+    assert capsys.readouterr().out == ""                       # not sent twice
 
 
 def test_reader_cannot_write_cards(dsns):

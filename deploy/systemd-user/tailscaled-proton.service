@@ -8,12 +8,12 @@ Wants=network-online.target
 Type=simple
 # Userspace networking: no TUN, no root, no routes/DNS changes on zephyr. No --socks5-server / --outbound-http-proxy-listen,
 # so nothing on zephyr can use this node to reach the tailnet. --port=0: random UDP port (main tailscaled keeps 41641).
-# Landlock de red: netstack reenvía TODA conexión del tailnet hacia la IP de este nodo a 127.0.0.1:<mismo puerto>
-# (userspace-networking). Sin esto, el tailnet alcanzaba por 100.100.10.4 la página de aprobación, el CDP de Chrome,
-# Postgres... Con esto tailscaled solo puede conectar por TCP a 53/80/443 (DNS, control plane, DERP) y 18799 (el
-# backend del Funnel). En 127.0.0.1 no escucha nada en 53/80/443. El mismo lanzador agrega un filtro seccomp para lo
-# que Landlock no ve (TCP Fast Open, MPTCP, SCTP, AF_SMC y otras familias, io_uring) y lo comprueba antes de ejecutar
-# tailscaled (si algo queda abierto, sale con 78 sin lanzarlo). Ver deploy/launchers/landlock_exec.py.
+# Network Landlock: netstack forwards EVERY tailnet connection to this node's IP to 127.0.0.1:<same port>
+# (userspace-networking). Without this, the tailnet reached the approval page, Chrome's CDP, Postgres... through
+# 100.100.10.4. With this, tailscaled can only connect over TCP to 53/80/443 (DNS, control plane, DERP) and 18799 (the
+# Funnel backend). Nothing listens on 53/80/443 at 127.0.0.1. The same launcher adds a seccomp filter for what
+# Landlock does not see (TCP Fast Open, MPTCP, SCTP, AF_SMC and other families, io_uring) and checks it before running
+# tailscaled (if anything stays open, it exits with 78 without launching it). See deploy/launchers/landlock_exec.py.
 ExecStart=/usr/bin/python3 -I /home/user/proyectos/diego-os/deploy/launchers/landlock_exec.py --connect-tcp 53,80,443,18799 -- /usr/bin/tailscaled --tun=userspace-networking --statedir=%S/tailscale-proton --state=%S/tailscale-proton/tailscaled.state --socket=%t/tailscale-proton/tailscaled.sock --port=0
 StateDirectory=tailscale-proton
 StateDirectoryMode=0700

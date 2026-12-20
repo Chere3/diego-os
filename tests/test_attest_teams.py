@@ -96,7 +96,7 @@ def _build_fake_proc(
             encoding="utf-8",
         )
         env_map = (
-            {"HOME": "/home/user", "PATH": "/usr/bin", "TEAMS_EVENTS": "0", "TEAMS_UPLOAD_ROOTS": ""}
+            {"HOME": "/home/user/.local/state/diego-os/teams-ro/home", "PATH": "/usr/bin", "TEAMS_EVENTS": "0", "TEAMS_UPLOAD_ROOTS": ""}
             if child_env is None
             else child_env
         )
@@ -207,13 +207,19 @@ def test_verify_and_external_file_loader_pass_end_to_end(tmp_path: Path):
         ("child_listens_tcp", {"child_listens": True}, {}, "child_sandbox"),
         (
             "child_leaked_op_env",
-            {"child_env": {"HOME": "/home/user", "TEAMS_EVENTS": "0", "TEAMS_UPLOAD_ROOTS": "", "OP_SERVICE_ACCOUNT_TOKEN": "x"}},
+            {"child_env": {"HOME": "/home/user/.local/state/diego-os/teams-ro/home", "TEAMS_EVENTS": "0", "TEAMS_UPLOAD_ROOTS": "", "OP_SERVICE_ACCOUNT_TOKEN": "x"}},
             {},
             "child_sandbox",
         ),
         (
             "child_events_enabled",
-            {"child_env": {"HOME": "/home/user", "TEAMS_EVENTS": "1", "TEAMS_UPLOAD_ROOTS": ""}},
+            {"child_env": {"HOME": "/home/user/.local/state/diego-os/teams-ro/home", "TEAMS_EVENTS": "1", "TEAMS_UPLOAD_ROOTS": ""}},
+            {},
+            "child_sandbox",
+        ),
+        (
+            "child_home_is_canonical_session",
+            {"child_env": {"HOME": "/home/user", "TEAMS_EVENTS": "0", "TEAMS_UPLOAD_ROOTS": ""}},
             {},
             "child_sandbox",
         ),
@@ -317,3 +323,44 @@ def test_deploy_gateway_toml_enforces_teams_external_file_attestation():
     assert teams.attestation_max_age_seconds == 28800
     assert teams.require_attestation is True
     assert teams.attestation_file == "/home/user/.local/state/diego-os/attest/teams.json"
+
+
+def test_secret_outage_keeps_the_previous_teams_verdict(tmp_path: Path):
+    """1Password out of reads (2026-12-18): the bearer could not be read; the previous verdict is kept."""
+    from diego_os.secrets import SecretUnavailable
+
+    target = _make_target(tmp_path)
+    kwargs = {"runner": _fake_systemctl(), "http_probe": _fake_http(), "now": lambda: NOW}
+    good = attest_teams.verify(target, secret_reader=lambda _ref: BEARER, **kwargs)
+    out = attest_money.write_attestation(good, tmp_path / "attest" / "teams.json")
+    before = out.read_bytes()
+
+    def outage(_ref):
+        raise SecretUnavailable("1Password read failed (connect: unreachable; service_account: rate_limited)")
+
+    bad = attest_teams.verify(target, secret_reader=outage, **kwargs)
+    assert attest_money.secret_inconclusive(bad)
+    with pytest.raises(attest_money.AttestError, match="inconclusive"):
+        attest_money.write_unless_inconclusive(bad, out)
+    assert out.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("label", "mutate"),
+    [
+        ("hide_instead_of_read", lambda c: [*c[:4], "--hide", "/x", *c[4:]]),
+        ("extra_write", lambda c: [*c[:4], "--write", "/home/user/.teams-mcp-server/session-state.json", *c[4:]]),
+        ("reads_canonical", lambda c: [*c[:4], "--read", "/home/user/.teams-mcp-server", *c[4:]]),
+        ("reads_home", lambda c: [*c[:4], "--read", "/home/user", *c[4:]]),
+        ("reads_op", lambda c: [*c[:4], "--read", "-/home/user/.config/op", *c[4:]]),
+        ("no_unix_dropped", lambda c: [a for a in c if a != "--no-unix-socket"]),
+        ("any_port", lambda c: [("80,443" if a == "443" else a) for a in c]),
+        ("no_published", lambda c: [a for a in c if "teams-ro/home" not in a]),
+    ],
+)
+def test_child_filesystem_policy_rejects_widening(label: str, mutate: Any):
+    mod = attest_teams._load_proxy_module(attest_teams.DEFAULT_PROXY_SCRIPT)
+    cmd = mod.build_child_command(use_landlock=True)
+    attest_teams._check_child_filesystem(cmd)                      # the real policy passes
+    with pytest.raises(attest_teams.CheckFailed):
+        attest_teams._check_child_filesystem(mutate(cmd))

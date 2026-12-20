@@ -1,16 +1,16 @@
-"""Archivos locales del gateway: caché de esquemas (0600; carpetas nuevas 0700) y bitácora de auditoría SELLADA.
+"""Gateway local files: schema cache (0600; new folders 0700) and SEALED audit log.
 
-- Caché: solo nombre, título, descripción y esquema de entrada de las herramientas verificadas en el último
-  descubrimiento exitoso. Nunca argumentos ni resultados. Sirve para listar si un remoto está caído.
-- Auditoría (append-only, sealed_log.SealedLog): ts, herramienta, resultado (ok o clase de error), duración y,
-  si se conocen, via ("stdio" | "remote") y client (prefijo corto y opaco del client_id OAuth). Nunca argumentos
-  ni resultados. Cada registro se cifra con age hacia config.AUDIT_RECIPIENTS (la privada no está en este
-  servidor); sin destinatarios válidos el registro se descarta (nunca texto plano) y gateway_status lo dice.
-  Con require_audit (el remoto de claude.ai) una llamada cuyo registro no quedó sellado NO devuelve su resultado:
+- Cache: only name, title, description and input schema of the tools verified in the last
+  successful discovery. Never arguments or results. Used for listing when a remote is down.
+- Audit (append-only, sealed_log.SealedLog): ts, tool, result (ok or error class), duration and,
+  if known, via ("stdio" | "remote") and client (short, opaque prefix of the OAuth client_id). Never arguments
+  or results. Each record is encrypted with age to config.AUDIT_RECIPIENTS (the private key is not on this
+  server); without valid recipients the record is dropped (never plain text) and gateway_status says so.
+  With require_audit (the claude.ai remote) a call whose record was not sealed does NOT return its result:
   AuditNotSealed.
-- AuditRelay: registros que nacen en OTRO hilo que no debe bloquearse (el del proxy IMAP: "proton.imap_refused:VERBO")
-  van a AuditLog.record por una cola acotada y un hilo propio. Lo que descarta (cola llena) se cuenta en `dropped` y
-  gateway_status lo muestra en audit.relay_dropped (core.Gateway.audit_status).
+- AuditRelay: records born on ANOTHER thread that must not block (the IMAP proxy's: "proton.imap_refused:VERB")
+  go to AuditLog.record through a bounded queue and a thread of its own. What it drops (queue full) is counted in `dropped` and
+  gateway_status shows it in audit.relay_dropped (core.Gateway.audit_status).
 """
 
 from __future__ import annotations
@@ -34,10 +34,10 @@ from ..sealed_log import SEAL_FAILED, SealedLog, private_dir
 __all__ = ["AUDIT_CLIENT", "VIA", "AuditLog", "AuditNotSealed", "AuditRelay", "SchemaCache", "private_dir"]
 
 _SAFE = re.compile(r"[^A-Za-z0-9_.:-]")
-VIA = frozenset({"stdio", "remote"})
+VIA = frozenset({"stdio", "remote", "api"})
 CLIENT_PREFIX_CHARS = 12
-# Cliente de la solicitud en curso (lo fija el servidor remoto alrededor de cada llamada). record() lo usa si
-# no recibe client explícito. Solo un prefijo corto del client_id: nunca tokens ni nombres.
+# Client of the current request (the remote server sets it around each call). record() uses it if it
+# gets no explicit client. Only a short prefix of the client_id: never tokens or names.
 AUDIT_CLIENT: ContextVar[str | None] = ContextVar("diego_os_audit_client", default=None)
 
 
@@ -91,15 +91,15 @@ class SchemaCache:
                     Path(tmp).unlink(missing_ok=True)
                     raise
             except OSError:
-                pass  # el caché es opcional; nunca rompe una llamada
+                pass  # the cache is optional; it never breaks a call
 
 
 class AuditNotSealed(RuntimeError):
-    """El registro de una llamada no quedó sellado y quien llama exige auditoría: el resultado no se entrega."""
+    """A call's record was not sealed and the caller requires auditing: the result is not delivered."""
 
 
 class AuditLog:
-    """Bitácora de auditoría del gateway (y de las herramientas nativas de diego-os-mcp), sellada con age."""
+    """Audit log of the gateway (and of diego-os-mcp's native tools), sealed with age."""
 
     def __init__(self, path: Path, *, via: str | None = None, recipients_path: Path | None = None):
         if via is not None and via not in VIA:
@@ -110,13 +110,13 @@ class AuditLog:
 
     @property
     def sealed(self) -> bool:
-        """True si se puede sellar ahora (destinatarios válidos y, tras un fallo, un sello de prueba bueno)."""
+        """True if it can seal now (valid recipients and, after a failure, a good test seal)."""
         return self._log.available
 
     def record(self, tool: str, outcome: str, duration_ms: int, *, via: str | None = None,
                client: str | None = None) -> bool:
-        """Sella un registro. True si quedó escrito; False si se descartó (sin destinatarios, age falló…).
-        Nunca levanta ni escribe a stdout."""
+        """Seals a record. True if it was written; False if it was dropped (no recipients, age failed…).
+        Never raises or writes to stdout."""
         try:
             entry: dict[str, Any] = {"ts": datetime.now(config.TZ).isoformat(timespec="milliseconds"),
                                      "tool": _label(str(tool)), "outcome": _label(str(outcome), 40),
@@ -127,12 +127,12 @@ class AuditLog:
             client = client if client is not None else AUDIT_CLIENT.get()
             if client:
                 entry["client"] = _label(str(client), CLIENT_PREFIX_CHARS)
-        except Exception:  # noqa: BLE001 - la bitácora nunca rompe una herramienta
+        except Exception:  # noqa: BLE001 - the log never breaks a tool
             return False
         return self._log.append(entry)
 
     def status(self) -> dict[str, Any]:
-        """{"sealed": true} o {"sealed": false, "reason": …}; "dropped" si se descartaron registros."""
+        """{"sealed": true} or {"sealed": false, "reason": …}; "dropped" if records were dropped."""
         reason = self._log.reason
         if reason is None and self._log.failing:
             reason = SEAL_FAILED
@@ -143,12 +143,12 @@ class AuditLog:
 
 
 class AuditRelay:
-    """(herramienta, resultado) desde un hilo que no debe bloquearse (el del proxy IMAP) hacia AuditLog.record.
+    """(tool, result) from a thread that must not block (the IMAP proxy's) to AuditLog.record.
 
-    Sellar con age tarda milisegundos: __call__ solo encola (cola acotada) y un hilo propio sella. El hilo nace con el
-    primer registro (en el remoto, después de confine(): restrict() sigue viendo un solo hilo). Con la cola llena el
-    registro se cuenta en `dropped` (visible en gateway_status: audit.relay_dropped) y se descarta. Nunca levanta ni
-    bloquea a quien llama."""
+    Sealing with age takes milliseconds: __call__ only enqueues (bounded queue) and a thread of its own seals. The thread
+    starts with the first record (in the remote, after confine(): restrict() still sees a single thread). With the queue
+    full the record is counted in `dropped` (visible in gateway_status: audit.relay_dropped) and dropped. Never raises or
+    blocks the caller."""
 
     def __init__(self, record: Callable[[str, str, int], object], *, maxsize: int = 256):
         self._record = record
@@ -161,7 +161,7 @@ class AuditRelay:
         try:
             self._ensure_thread()
             self._queue.put_nowait((str(tool), str(outcome)))
-        except Exception:  # noqa: BLE001 - cola llena o sin hilo: se cuenta y se descarta, nunca se bloquea
+        except Exception:  # noqa: BLE001 - queue full or no thread: counted and dropped, never blocks
             with self._lock:
                 self.dropped += 1
 
@@ -174,11 +174,11 @@ class AuditRelay:
 
     def _run(self) -> None:
         while (item := self._queue.get()) is not None:
-            with contextlib.suppress(Exception):          # AuditLog.record no levanta; esto es por si acaso
+            with contextlib.suppress(Exception):          # AuditLog.record does not raise; this is just in case
                 self._record(item[0], item[1], 0)
 
     def close(self, timeout: float = 5.0) -> None:
-        """Sella lo encolado y detiene el hilo (apagado y pruebas)."""
+        """Seals what is queued and stops the thread (shutdown and tests)."""
         with self._lock:
             thread, self._thread = self._thread, None
         if thread is None:

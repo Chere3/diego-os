@@ -1,17 +1,17 @@
-"""Deudas de Diego Money a lo largo del tiempo: historia, proyección de pago y cuadre entre vistas.
+"""Diego Money debts over time: history, payoff projection and reconciliation between views.
 
-Solo lectura sobre los eventos de `diego_money_balances` (una foto por día). Lo usan el MCP y la API con el
-rol dos_reader. Convenciones de Diego Money (verificadas 2026-12-13):
-- Tarjeta, vista de cuentas (`balance_snapshot` tipo credit_card): saldo negativo = deuda; deuda = −saldo.
-- Tarjeta, módulo de tarjetas (`card_statement.used_minor`): monto usado, en positivo. Va al lado: nunca se
-  suma al total ni se usa para "corregir" la otra vista.
-- Préstamo (`loan_balance`): saldo positivo = lo que se debe.
-- Total = tarjetas (vista de cuentas, la misma del patrimonio de Diego Money) + préstamos. Solo MXN.
-Ausente ≠ cero: un día sin foto queda en null. Una cuenta de deuda (tarjeta o préstamo) sin saldo ese día
-(según `balance_coverage` o porque solo está en el módulo de tarjetas) es deuda desconocida: no entra en los
-totales, se lista en `accounts_without_balance` y el día queda `complete: false`. Si alguna corrida del día
-trajo su saldo, ese saldo vale (la foto de un día es la unión de sus corridas).
-Montos en centavos (`*_minor`) y en pesos (`*_pesos`).
+Read only over the `diego_money_balances` events (one snapshot per day). Used by the MCP and the API with the
+dos_reader role. Diego Money conventions (verified 2026-12-13):
+- Card, accounts view (`balance_snapshot` of type credit_card): negative balance = debt; debt = −balance.
+- Card, cards module (`card_statement.used_minor`): amount used, positive. Kept on the side: never added to the
+  total nor used to "correct" the other view.
+- Loan (`loan_balance`): positive balance = what is owed.
+- Total = cards (accounts view, the same as Diego Money's net worth) + loans. MXN only.
+Absent ≠ zero: a day without a snapshot stays null. A debt account (card or loan) without a balance that day
+(per `balance_coverage` or because it only exists in the cards module) is unknown debt: it is left out of the
+totals, listed in `accounts_without_balance`, and the day is `complete: false`. If any run that day brought
+its balance, that balance counts (a day's snapshot is the union of its runs).
+Amounts in cents (`*_minor`) and in pesos (`*_pesos`).
 """
 
 from __future__ import annotations
@@ -33,11 +33,11 @@ AVG_DAYS_PER_MONTH = 365.2425 / 12
 MAX_PROJECTION_MONTHS = 1200
 DEBT_TYPES = ("credit_card", "loan")
 ROW_TYPES = ["balance_snapshot", "card_statement", "loan_balance", "balance_coverage"]
-CONVENTIONS = ("Tarjetas: saldo negativo de la cuenta = deuda. Préstamos: saldo positivo = deuda. "
-               "Total = tarjetas (saldos de cuentas) + préstamos; el módulo de tarjetas (used) va aparte. "
-               "Los totales solo suman cuentas con saldo conocido: si complete es false, las cuentas de "
-               "accounts_without_balance tienen deuda desconocida (no cero) y el total real puede ser mayor. "
-               "Días sin foto = null. Solo MXN.")
+CONVENTIONS = ("Cards: negative account balance = debt. Loans: positive balance = debt. "
+               "Total = cards (account balances) + loans; the cards module (used) is kept separate. "
+               "Totals only add accounts with a known balance: if complete is false, the accounts in "
+               "accounts_without_balance have unknown debt (not zero) and the real total may be higher. "
+               "Days without a snapshot = null. MXN only.")
 
 
 def _pesos(minor: int | None) -> float | None:
@@ -62,10 +62,10 @@ def _rows(conn: psycopg.Connection, since: date | None, until: date | None) -> l
 
 
 def _debt_by_day(rows: list[dict[str, Any]]) -> dict[date, dict[str, Any]]:
-    """Por día con foto (algún balance_snapshot): deuda conocida por tipo, cuentas de deuda sin saldo y detalle.
+    """Per day with a snapshot (some balance_snapshot): known debt by type, debt accounts without a balance, and detail.
 
-    Un tipo (tarjetas o préstamos) queda en None si ese día solo tiene cuentas de ese tipo sin saldo: no hay
-    ninguna cifra conocida y 0 sería inventar. `complete` es None si el día no tiene `balance_coverage`.
+    A type (cards or loans) is None if that day only has accounts of that type without a balance: there is no
+    known figure and 0 would be made up. `complete` is None if the day has no `balance_coverage`.
     """
     days: dict[date, dict[str, Any]] = {}
     for r in rows:
@@ -104,11 +104,11 @@ def _debt_by_day(rows: list[dict[str, Any]]) -> dict[date, dict[str, Any]]:
     for day in days.values():
         accounts, unknown = day["accounts"], day["unknown"]
         for account_id, a in accounts.items():
-            if a["debt_minor"] is None:  # tarjeta solo en el módulo de tarjetas: su saldo no se conoce
+            if a["debt_minor"] is None:  # card only in the cards module: its balance is unknown
                 unknown.setdefault(account_id, {"account_id": account_id, "account": a["account"], "type": a["type"]})
         for account_id in [k for k in unknown if k in day["excluded"]
                            or (k in accounts and accounts[k]["debt_minor"] is not None)]:
-            del unknown[account_id]  # alguna corrida del día sí trajo su saldo (o no es MXN)
+            del unknown[account_id]  # some run that day did bring its balance (or it is not MXN)
         for account_id, a in unknown.items():
             accounts.setdefault(account_id, {"account_id": account_id, "account": a.get("account"),
                                              "type": a.get("type"), "balance_minor": None, "debt_minor": None})
@@ -155,13 +155,13 @@ def _day_out(day: date, d: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def debt_history(conn: psycopg.Connection, since: date, until: date) -> dict[str, Any]:
-    """Deuda por día, de since a until (días locales, ambos incluidos, máx. 366 días), desde las fotos diarias.
+    """Debt per day, from since to until (local days, both included, max. 366 days), from the daily snapshots.
 
-    Por día: deuda de tarjetas según los saldos de las cuentas (saldo negativo = deuda), uso según el módulo de
-    tarjetas (`used`, aparte y sin mezclar), deuda de préstamos, total (tarjetas por saldo + préstamos) y el
-    detalle por cuenta. Montos en centavos (*_minor) y pesos (*_pesos), MXN. Un día sin foto queda en null,
-    no en cero. Los totales solo suman cuentas con saldo conocido: `complete: false` avisa que hay tarjetas o
-    préstamos sin saldo ese día (`accounts_without_balance`, deuda desconocida, no cero).
+    Per day: card debt from the account balances (negative balance = debt), usage from the cards module
+    (`used`, separate and never mixed in), loan debt, total (cards by balance + loans) and the per-account
+    detail. Amounts in cents (*_minor) and pesos (*_pesos), MXN. A day without a snapshot stays null,
+    not zero. Totals only add accounts with a known balance: `complete: false` flags cards or loans without a
+    balance that day (`accounts_without_balance`, unknown debt, not zero).
     """
     if not isinstance(since, date) or not isinstance(until, date):
         raise BadQuery("since and until must be dates")
@@ -193,7 +193,7 @@ def _payment_minor(monthly_payment_pesos: Any) -> int:
 
 
 def _rated_loans(rows: list[dict[str, Any]], day: date) -> dict[str, float]:
-    """Tasa anual (%) por préstamo, solo si la fuente la dio (`annual_rate_pct`). Hoy Diego Money no la da."""
+    """Annual rate (%) per loan, only if the source gave it (`annual_rate_pct`). Diego Money does not give it today."""
     out = {}
     for r in rows:
         rate = r["data"].get("annual_rate_pct")
@@ -204,8 +204,9 @@ def _rated_loans(rows: list[dict[str, Any]], day: date) -> dict[str, float]:
 
 
 def _months_with_interest(plain: int, loans: list[tuple[float, int]], payment: int) -> int | None:
-    """Mes a mes: interés mensual (tasa anual / 12) sobre los préstamos con tasa; el pago va primero a la
-    deuda de mayor tasa. None si no se liquida en MAX_PROJECTION_MONTHS (p. ej. el pago no cubre el interés)."""
+    """Month by month: monthly interest (annual rate / 12) on the loans with a rate; the payment goes first to the
+    highest-rate debt. None if it is not paid off within MAX_PROJECTION_MONTHS (e.g. the payment does not cover
+    the interest)."""
     debts = sorted(([rate, float(balance)] for rate, balance in loans if balance > 0), reverse=True)
     debts.append([0.0, float(plain)])
     for month in range(1, MAX_PROJECTION_MONTHS + 1):
@@ -221,15 +222,16 @@ def _months_with_interest(plain: int, loans: list[tuple[float, int]], payment: i
 
 
 def debt_projection(conn: psycopg.Connection, monthly_payment_pesos: float) -> dict[str, Any]:
-    """Cuánto tardaría en llegar a cero la deuda con un pago mensual fijo, en PESOS MXN (p. ej. 5000).
+    """How long the debt would take to reach zero with a fixed monthly payment, in MXN PESOS (e.g. 5000).
 
-    Parte de la foto más reciente: deuda de tarjetas según los saldos de las cuentas + préstamos, solo de las
-    cuentas con saldo conocido; si `complete` es false, `accounts_without_balance` dice qué deudas faltan
-    (desconocidas, no cero) y los meses son un mínimo. Devuelve los meses hasta cero (redondeados hacia
-    arriba), el mes estimado de liquidación y el supuesto explícito: sin intereses, porque Diego Money no da
-    tasas (si algún préstamo trae tasa de la fuente, ese se amortiza y se dice). No supone compras nuevas.
-    Incluye la tendencia observada (cambio promedio mensual entre la primera y la última foto, solo con las
-    cuentas con saldo conocido ambos días) cuando hay al menos dos días con foto. El pago debe ser mayor que 0.
+    Starts from the most recent snapshot: card debt from the account balances + loans, only for the accounts
+    with a known balance; if `complete` is false, `accounts_without_balance` says which debts are missing
+    (unknown, not zero) and the months are a minimum. Returns the months to zero (rounded up), the estimated
+    payoff month and the explicit assumption: no interest, because Diego Money does not give rates (if a loan
+    carries a rate from the source, it is amortized and that is stated). Assumes no new purchases.
+    Includes the observed trend (average monthly change between the first and the last snapshot, only with the
+    accounts with a known balance on both days) when there are at least two days with a snapshot. The payment
+    must be greater than 0.
     """
     payment = _payment_minor(monthly_payment_pesos)
     base: dict[str, Any] = {"currency": CURRENCY, **_money("monthly_payment", payment), "conventions": CONVENTIONS}
@@ -238,7 +240,7 @@ def debt_projection(conn: psycopg.Connection, monthly_payment_pesos: float) -> d
             "SELECT min(local_date) AS first, max(local_date) AS last, count(DISTINCT local_date) AS n FROM events "
             "WHERE source = %s AND type = 'balance_snapshot' AND deleted_at IS NULL", (SOURCE,)).fetchone()
     if span["last"] is None:
-        return {**base, "status": "no_data", "reason": "no hay fotos de saldos de diego_money_balances"}
+        return {**base, "status": "no_data", "reason": "no balance snapshots from diego_money_balances"}
     latest = span["last"]
     rows = _rows(conn, latest, latest)
     current = _debt_by_day(rows)[latest]
@@ -254,17 +256,17 @@ def debt_projection(conn: psycopg.Connection, monthly_payment_pesos: float) -> d
         months = _months_with_interest(total - sum(balance for _, balance in loans), loans, payment)
     else:
         months = math.ceil(total / payment)
-    assumption = ("Sin intereses: Diego Money no da tasa de tarjetas ni de préstamos; meses = techo(deuda / pago). "
-                  "No incluye compras ni cargos nuevos. Deuda de tarjetas según los saldos de las cuentas, no según "
-                  "el módulo de tarjetas.")
+    assumption = ("No interest: Diego Money gives no rate for cards or loans; months = ceil(debt / payment). "
+                  "Does not include new purchases or charges. Card debt from the account balances, not from "
+                  "the cards module.")
     if rated:
-        assumption = (f"{len(rated)} préstamo(s) con tasa anual dada por la fuente se amortizan con interés mensual "
-                      "= tasa / 12 y el pago va primero a la deuda de mayor tasa; el resto, sin intereses. "
-                      "No incluye compras ni cargos nuevos. Deuda de tarjetas según los saldos de las cuentas.")
+        assumption = (f"{len(rated)} loan(s) with an annual rate given by the source are amortized with monthly "
+                      "interest = rate / 12 and the payment goes first to the highest-rate debt; the rest, no "
+                      "interest. Does not include new purchases or charges. Card debt from the account balances.")
     if current["complete"] is False:
-        assumption += (f" Solo cuenta la deuda con saldo conocido: {len(current['unknown'])} cuenta(s) de deuda sin "
-                       "saldo (accounts_without_balance) quedan fuera; su deuda es desconocida, no cero, así que "
-                       "los meses reales pueden ser más.")
+        assumption += (f" Only debt with a known balance counts: {len(current['unknown'])} debt account(s) without a "
+                       "balance (accounts_without_balance) are left out; their debt is unknown, not zero, so "
+                       "the real months may be more.")
     out = {**base, "status": "ok", "as_of": latest.isoformat(), "complete": current["complete"],
            **_money("current_total_debt", total), **_money("credit_card_debt", current["credit_card"]),
            **_money("loan_debt", current["loan"]), **_money("card_module_used", current["module"]),
@@ -273,9 +275,9 @@ def debt_projection(conn: psycopg.Connection, monthly_payment_pesos: float) -> d
            "payoff_month": None if months is None else _add_months(latest, months),
            "assumption": assumption}
     if total is None:
-        out["note"] = "ninguna tarjeta ni préstamo tiene saldo conocido en la foto más reciente"
+        out["note"] = "no card or loan has a known balance in the most recent snapshot"
     elif months is None:
-        out["note"] = f"con ese pago no llega a cero en {MAX_PROJECTION_MONTHS} meses (no cubre el interés)"
+        out["note"] = f"with that payment it does not reach zero in {MAX_PROJECTION_MONTHS} months (it does not cover the interest)"
     if span["n"] < 2:
         out["trend"] = {"status": "insufficient_history", "snapshot_days": span["n"]}
         return out
@@ -290,8 +292,8 @@ def debt_projection(conn: psycopg.Connection, monthly_payment_pesos: float) -> d
         "snapshot_days": span["n"], "comparable_accounts": len(common),
         "accounts_not_comparable": [{"account_id": k, "account": names.get(k)} for k in
                                     sorted((set(oldest["accounts"]) | set(current["accounts"])) - common, key=str)],
-        "method": "(deuda del último día − deuda del primero) / meses transcurridos, solo con las tarjetas y "
-                  "préstamos con saldo conocido en ambos días",
+        "method": "(last day's debt − first day's debt) / months elapsed, only with the cards and "
+                  "loans with a known balance on both days",
         "short_history": days < 28}
     if not common:
         trend["status"] = "not_comparable"
@@ -306,12 +308,12 @@ def debt_projection(conn: psycopg.Connection, monthly_payment_pesos: float) -> d
 
 
 def finance_consistency(conn: psycopg.Connection, day: date | None = None) -> dict[str, Any]:
-    """Cuadre de tarjetas entre las dos vistas de Diego Money, para la foto más reciente (o el día dado).
+    """Card reconciliation between Diego Money's two views, for the most recent snapshot (or the given day).
 
-    Lista cada tarjeta donde la deuda según el saldo de la cuenta (−saldo, de get_net_worth) y el uso según el
-    módulo de tarjetas (used, de list_accounts.credit_card_usage) difieren por más de 1 peso, con ambas cifras
-    y su origen; y las tarjetas que solo aparecen en una de las dos vistas. Ambas cifras se guardan tal cual:
-    esto solo las compara, no corrige ninguna.
+    Lists each card where the debt from the account balance (−balance, from get_net_worth) and the usage from the
+    cards module (used, from list_accounts.credit_card_usage) differ by more than 1 peso, with both figures
+    and their origin; and the cards that only appear in one of the two views. Both figures are stored as is:
+    this only compares them, it corrects neither.
     """
     if day is not None and not isinstance(day, date):
         raise BadQuery("day must be a date")
@@ -354,10 +356,10 @@ def finance_consistency(conn: psycopg.Connection, day: date | None = None) -> di
     return {
         "day": day.isoformat(), "status": "ok", "currency": CURRENCY,
         **_money("threshold", CONSISTENCY_THRESHOLD_MINOR),
-        "rule": "diferencia = (−saldo de la cuenta) − used del módulo de tarjetas; se reporta si |diferencia| > 1 peso",
+        "rule": "difference = (−account balance) − cards module used; reported if |difference| > 1 peso",
         "compared": consistent + len(mismatches), "consistent": consistent, "mismatches": mismatches,
         "only_in_accounts": [label(accounts[k]) for k in sorted(set(accounts) - set(cards), key=str)],
         "only_in_card_module": [label(cards[k]) for k in sorted(set(cards) - set(accounts), key=str)],
         "card_module_without_used": without_used,
-        "note": "Ambas cifras vienen tal cual de Diego Money; esto no corrige ninguna.",
+        "note": "Both figures come as is from Diego Money; this corrects neither.",
     }

@@ -1,4 +1,4 @@
-"""Regla v1 de charged_at (pura): candidatos estrictos y unicidad mutua. Datos ficticios."""
+"""charged_at rule v1 (pure): strict candidates and mutual uniqueness. Fictional data."""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ def test_window_is_inclusive_at_seven_days_and_excludes_eight():
 
 
 def test_other_account_or_currency_never_matches():
-    assert status(match([t("t1", account="w-nu")], [line("l1")]), "t1") == "not_covered"  # sin estados de w-nu
+    assert status(match([t("t1", account="w-nu")], [line("l1")]), "t1") == "not_covered"  # no statements for w-nu
     assert status(match([t("t1", currency="USD")], [line("l1")]), "t1") == "no_candidate"
 
 
@@ -69,7 +69,7 @@ def test_one_row_with_two_lines_is_ambiguous():
 
 
 def test_no_nearest_date_tie_break():
-    # Un candidato exacto el mismo día y otro a 6 días: igual es ambiguo (sin desempate por cercanía).
+    # One exact candidate on the same day and another 6 days away: still ambiguous (no tie-break by closeness).
     results = match([t("t1")], [line("l1"), line("l2", day=D + timedelta(days=6))])
     assert status(results, "t1") == "ambiguous"
 
@@ -91,9 +91,9 @@ def test_split_child_is_excluded_and_does_not_make_the_parent_ambiguous():
 def test_not_covered_without_a_statement_period_for_the_date():
     results = match([t("t1", day=date(2026, 12, 1))], [line("l1")])
     assert status(results, "t1") == "not_covered"
-    # Un renglón sin periodo no da cobertura.
+    # A line without a period gives no coverage.
     assert status(match([t("t1", day=date(2026, 12, 1))], [line("l1", period=None)]), "t1") == "not_covered"
-    # Sin cuenta o sin moneda: no apta.
+    # No account or no currency: not eligible.
     assert status(match([t("t1", account=None)], [line("l1")]), "t1") == "not_covered"
     assert status(match([t("t1", currency=None)], [line("l1")]), "t1") == "not_covered"
 
@@ -104,19 +104,19 @@ def test_unmapped_line_is_never_used():
 
 
 def test_credit_card_sign_convention():
-    # Tarjeta: la compra es negativa en Whisper y en cuadra (flujo de caja) → empata.
+    # Card: the purchase is negative in Whisper and in cuadra (cash flow) → matches.
     assert status(match([t("buy", amount=-50000)], [line("l1", amount=-50000)]), "buy") == "matched"
-    # Una devolución (+) nunca empata con la compra (−) del mismo monto.
+    # A refund (+) never matches the purchase (−) of the same amount.
     assert status(match([t("buy", amount=-50000)], [line("refund", amount=50000)]), "buy") == "no_candidate"
-    # El pago a la tarjeta (+) empata con su abono (+).
+    # The card payment (+) matches its credit (+).
     assert status(match([t("pay", amount=300000)], [line("l2", amount=300000)]), "pay") == "matched"
-    # Un renglón con el signo nativo del banco (cuadra sin inverted) no se usa: ni candidato ni cobertura.
+    # A line with the bank's native sign (cuadra without inverted) is not used: neither candidate nor coverage.
     native = [line("n1", amount=50000, sign=BANK_NATIVE), line("n2", amount=-50000, sign=BANK_NATIVE)]
     assert status(match([t("buy", amount=-50000)], native), "buy") == "not_covered"
 
 
 def test_context_rows_count_for_line_uniqueness():
-    # El renglón tiene dos candidatos: uno de adentro y uno de contexto (fuera de la ventana leída).
+    # The line has two candidates: one inside and one from context (outside the window read).
     results = match([t("inside", day=D + timedelta(days=3)), t("context", day=D - timedelta(days=4))],
                     [line("l1")])
     assert status(results, "inside") == "ambiguous"
@@ -143,7 +143,7 @@ def test_never_changes_the_typed_date_or_the_inputs():
     before = (list(txns), list(lines))
     results = match(txns, lines)
     assert (txns, lines) == before and txns[0].day == date(2026, 10, 3)
-    assert results["t1"].line.date_op == D                    # la fecha del banco va aparte
+    assert results["t1"].line.date_op == D                    # the bank's date goes separately
     assert set(charge_fields(results["t1"])) == {"charged_at", "posted_at", "charge_match"}
 
 
@@ -166,7 +166,7 @@ def test_event_converters_are_strict():
         cd.txn_from_event("t1", D, {"amount_minor": True, "currency": "MXN"})
     ln = cd.line_from_event("l1", {"whisper_account_id": "a", "currency": "MXN", "amount_minor": -5,
                                    "date_op": "2026-10-10", "amount_sign": "something-else"})
-    assert ln.amount_sign == BANK_NATIVE and not ln.usable            # signo desconocido: nunca se compara
+    assert ln.amount_sign == BANK_NATIVE and not ln.usable            # unknown sign: never compared
     ln = cd.line_from_event("l1", {"whisper_account_id": "a", "currency": "MXN", "amount_minor": -5,
                                    "date_op": "2026-10-10", "amount_sign": "cash_flow", "date_post": "nope"})
     assert ln.usable and ln.date_post is None

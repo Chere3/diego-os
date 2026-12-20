@@ -1,0 +1,26 @@
+# 1Password Connect API (the REST API op read uses). Part of the op-connect pod (see op-connect.pod).
+# Image 1.8.5 pinned by the multi-arch index digest (2026-12-18). To update: change the digest of
+# BOTH (api and sync, same version), restart op-connect-pod and check GET /health.
+[Unit]
+Description=1Password Connect api for Diego OS
+Documentation=file:///home/user/proyectos/diego-os/docs/diego-os/setup/op-connect.md
+ConditionPathExists=%h/.config/hermes/credentials/op-connect/1password-credentials.json
+
+[Container]
+ContainerName=op-connect-api
+Image=docker.io/1password/connect-api@sha256:9b653c5e6dc66e7cf61f247a27044b8bb2abecc7a55911eb32916d4fbfb3be12
+Pod=op-connect.pod
+Environment=OP_HTTP_PORT=8080
+Environment=OP_BUS_PORT=11220
+Environment=OP_BUS_PEERS=localhost:11221
+Volume=%h/.config/hermes/credentials/op-connect/1password-credentials.json:/home/opuser/.op/1password-credentials.json:ro
+Volume=%t/op-connect/data:/home/opuser/.op/data
+ReadOnly=true
+ReadOnlyTmpfs=true
+NoNewPrivileges=true
+DropCapability=all
+Pull=never
+
+[Service]
+Restart=on-failure
+RestartSec=30

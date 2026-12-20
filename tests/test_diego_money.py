@@ -24,10 +24,10 @@ def txn(i: int, day: str, amount: int = -1000, **extra):
 
 
 class FakeServer:
-    """Imita search_transactions: filtra por fecha inclusiva y corta en `limit` (sin paginar)."""
+    """Mimics search_transactions: filters by inclusive date and cuts at `limit` (no pagination)."""
 
     def __init__(self, rows):
-        self.rows = rows  # misma lista: los cambios del test se ven en el "origen"
+        self.rows = rows  # same list: the test's changes show up at the "source"
         self.calls = []
 
     def call(self, name, arguments):
@@ -43,7 +43,7 @@ class FakeServer:
 
 
 def adapter(server, days=120):
-    """Sin Postgres: sin renglones de cuadra ni contexto (run() los vuelve a cargar con prepare)."""
+    """No Postgres: no cuadra lines or context (run() loads them again with prepare)."""
     a = DiegoMoneyAdapter(days=days, today=TODAY, client=server)
     a.use_charge_inputs([], [])
     return a
@@ -59,7 +59,7 @@ def test_normalize_excludes_notes_and_keeps_minor_units():
     assert e.data["amount_minor"] == -53350 and e.data["currency"] == "MXN"
     assert e.data["labels"] == ["a", "b"]
     assert "notes" not in e.data and "IGNORE" not in json.dumps(e.data)
-    assert "creditor_name" not in e.data  # None → ausente
+    assert "creditor_name" not in e.data  # None → absent
     assert e.local_date == date(2026, 11, 9)
     assert e.ts.utcoffset() == timedelta(hours=-6)
 
@@ -99,14 +99,14 @@ def test_run_twice_then_edit_then_delete_then_restore(dsns):
         s1 = adapter(server).run(conn)
         s2 = adapter(server).run(conn)
         assert (s1.inserted, s2.inserted, s2.unchanged) == (30, 0, 30)
-        rows[0]["amount"] = -2000                       # edición en origen
+        rows[0]["amount"] = -2000                       # edit at the source
         s3 = adapter(server).run(conn)
         assert (s3.updated, s3.unchanged) == (1, 29)
-        removed = rows.pop(5)                            # borrado en origen
+        removed = rows.pop(5)                            # deletion at the source
         s4 = adapter(server).run(conn)
         assert s4.deleted == 1 and count_live(conn) == 29
         assert conn.execute("SELECT deleted_at IS NOT NULL FROM events WHERE source_id = 't5'").fetchone()[0]
-        rows.append(removed)                             # vuelve a aparecer
+        rows.append(removed)                             # shows up again
         s5 = adapter(server).run(conn)
         assert s5.updated == 1 and count_live(conn) == 30
         assert conn.execute("SELECT count(*) FROM events").fetchone()[0] == 30
@@ -117,7 +117,7 @@ def test_deletion_only_inside_the_window(dsns):
     server = FakeServer(rows)
     with db.connect("dos_writer") as conn:
         adapter(server, days=None).run(conn)
-        server.rows = [rows[0]]                          # t2 ya no está, pero queda fuera de 120 días
+        server.rows = [rows[0]]                          # t2 is gone, but it is outside the 120 days
         stats = adapter(server, days=120).run(conn)
         assert stats.deleted == 0 and count_live(conn) == 2
 
@@ -152,7 +152,7 @@ def test_cli_silent_on_success(dsns, monkeypatch, capsys):
     assert capsys.readouterr().out == ""
 
 
-# --- cliente MCP ------------------------------------------------------------------------------
+# --- MCP client -------------------------------------------------------------------------------
 
 TOOLS = [{"name": "search_transactions", "annotations": {"readOnlyHint": True}},
          {"name": "create_transaction", "annotations": {"readOnlyHint": False}}]
@@ -231,8 +231,8 @@ def test_client_spaces_requests_and_honours_429_retry_after():
     client = ReadOnlyMcpClient("http://x", "tok", frozenset({"search_transactions"}), transport=transport,
                                min_interval=3.0, sleep=sleep, clock=lambda: now[0])
     assert client.call("search_transactions", {}) == {"transactions": []}
-    assert 7 in sleeps                                   # respetó Retry-After
-    assert all(s == 3.0 for s in sleeps if s != 7)      # espaciado entre solicitudes
+    assert 7 in sleeps                                   # honored Retry-After
+    assert all(s == 3.0 for s in sleeps if s != 7)      # spacing between requests
     assert len([s for s in sleeps if s == 3.0]) >= 3
 
 
@@ -273,10 +273,10 @@ def test_allowlist_is_exactly_the_two_read_tools(monkeypatch):
     assert seen["allowed"] == frozenset({"search_transactions", "list_categories"})
 
 
-# --- charged_at desde renglones de cuadra ---------------------------------------------------------------------
+# --- charged_at from cuadra lines -----------------------------------------------------------------------------
 
 def seed_lines(lines):
-    """Renglones cuadra/statement_line como los dejaría el adaptador cuadra (ficticios)."""
+    """cuadra/statement_line lines as the cuadra adapter would leave them (fake)."""
     from diego_os.adapters.base import Event, RunStats, upsert_events
     from diego_os.adapters.cuadra import day_start
 
@@ -309,12 +309,12 @@ def test_charged_at_from_seeded_statement_lines(dsns):
         assert data["charge_match"] == {"status": "matched", "statement_line": "txn_l1", "rule": "v1"}
         assert local_date == date(2026, 11, 8) and ts.astimezone(config.TZ).date() == date(2026, 11, 8)
         data2 = stored(conn, "t2")[0]
-        assert data2["charged_at"] is None and data2["posted_at"] is None         # null explícito, no ausente
+        assert data2["charged_at"] is None and data2["posted_at"] is None         # explicit null, not absent
         assert data2["charge_match"] == {"status": "no_candidate", "rule": "v1"}
-        assert stored(conn, "t3")[0]["charge_match"]["status"] == "not_covered"  # otra cuenta
+        assert stored(conn, "t3")[0]["charge_match"]["status"] == "not_covered"  # another account
         keys = conn.execute("SELECT count(*) FROM events WHERE source = 'diego_money' AND data ? 'charged_at' "
                             "AND data ? 'posted_at' AND data ? 'charge_match'").fetchone()[0]
-        assert keys == 3                                     # en TODAS las transacciones
+        assert keys == 3                                     # on ALL transactions
         version = conn.execute("SELECT adapter_version FROM sources WHERE source = 'diego_money'").fetchone()[0]
         assert version == "0.3.0"
 
@@ -326,16 +326,16 @@ def test_rerun_is_idempotent_and_a_statement_rollback_sets_charged_at_back_to_nu
         adapter(server).run(conn)
         again = adapter(server).run(conn)
         assert (again.updated, again.unchanged) == (0, 2)
-        # cuadra revirtió el estado: el adaptador cuadra marcó el renglón con deleted_at.
+        # cuadra rolled back the statement: the cuadra adapter marked the line with deleted_at.
         conn.execute("UPDATE events SET deleted_at = now() WHERE source = 'cuadra' AND source_id = 'txn_l1'")
         conn.commit()
         assert stored(conn, "t2")[0]["charge_match"]["status"] == "no_candidate"
         after = adapter(server).run(conn)
-        # t1 pierde su fecha; t2 pierde la cobertura (ya no hay estado de cuenta vivo que cubra su día).
+        # t1 loses its date; t2 loses coverage (no live statement covers its day anymore).
         assert (after.updated, after.unchanged, after.deleted) == (2, 0, 0)
         data, local_date, _, deleted_at = stored(conn, "t1")
         assert data["charged_at"] is None and data["charge_match"]["status"] == "not_covered"
-        assert deleted_at is None and local_date == date(2026, 11, 8)          # se actualiza, no se borra
+        assert deleted_at is None and local_date == date(2026, 11, 8)          # updated, not deleted
         assert stored(conn, "t2")[0]["charge_match"]["status"] == "not_covered"
 
 
@@ -350,8 +350,8 @@ def test_two_whisper_rows_for_one_line_stay_null(dsns):
 
 
 def test_rows_just_outside_the_window_still_count_for_uniqueness(dsns):
-    # Ventana de 120 días hasta 2026-11-16: empieza el 2026-07-20. Un renglón del 07-18 tiene dos candidatos:
-    # t-in (07-21, adentro) y t-old (07-15, guardado por una corrida --all, fuera de esta ventana).
+    # 120-day window up to 2026-11-16: it starts on 2026-07-20. A line from 07-18 has two candidates:
+    # t-in (07-21, inside) and t-old (07-15, stored by an --all run, outside this window).
     seed_lines([("txn_edge", "2026-07-18", -777, {"period_start": "2026-07-01", "period_end": "2026-07-31"})])
     rows = [txn("-old", "2026-07-15", amount=-777), txn("-in", "2026-07-21", amount=-777)]
     server = FakeServer(rows)
@@ -359,7 +359,7 @@ def test_rows_just_outside_the_window_still_count_for_uniqueness(dsns):
         adapter(server, days=None).run(conn)
         assert stored(conn, "t-in")[0]["charge_match"]["status"] == "ambiguous"
         adapter(server, days=120).run(conn)
-        assert stored(conn, "t-in")[0]["charge_match"]["status"] == "ambiguous"   # no "matched" por no verla
+        assert stored(conn, "t-in")[0]["charge_match"]["status"] == "ambiguous"   # not "matched" just because it cannot see it
 
 
 def last_run_window(conn):
@@ -368,8 +368,8 @@ def last_run_window(conn):
 
 
 def test_a_rollback_outside_the_window_still_sets_charged_at_back_to_null(dsns):
-    """Una corrida --all empató una transacción de marzo; luego cuadra revierte ese estado de cuenta. La siguiente
-    corrida normal (120 días) la vuelve a evaluar: nunca se queda un charged_at que apunta a un renglón muerto."""
+    """An --all run matched a March transaction; then cuadra rolls back that statement. The next normal run
+    (120 days) evaluates it again: a charged_at pointing to a dead line never stays."""
     seed_lines([("txn_march", "2026-03-10", -4200, {"period_start": "2026-03-01", "period_end": "2026-03-31"}),
                 ("txn_l1", "2026-11-09", -53350, {})])
     server = FakeServer([txn(1, "2026-03-09", amount=-4200), txn(2, "2026-11-08", amount=-53350)])
@@ -384,18 +384,18 @@ def test_a_rollback_outside_the_window_still_sets_charged_at_back_to_null(dsns):
         assert data["charged_at"] is None and data["posted_at"] is None
         assert data["charge_match"] == {"status": "not_covered", "rule": "v1"}
         assert deleted_at is None and local_date == date(2026, 3, 9) and (after.updated, after.deleted) == (1, 0)
-        assert stored(conn, "t2")[0]["charge_match"]["status"] == "matched"    # lo demás no cambia
-        assert min(args["from"] for _, args in server.calls) == "2026-03-09"   # la ventana llegó hasta marzo
-        assert last_run_window(conn) == date(2026, 3, 9)                      # y adapter_runs lo dice
+        assert stored(conn, "t2")[0]["charge_match"]["status"] == "matched"    # nothing else changes
+        assert min(args["from"] for _, args in server.calls) == "2026-03-09"   # the window reached back to March
+        assert last_run_window(conn) == date(2026, 3, 9)                      # and adapter_runs says so
         server.calls.clear()
-        again = adapter(server).run(conn)                                      # converge: vuelve a 120 días
+        again = adapter(server).run(conn)                                      # converges: back to 120 days
         assert min(args["from"] for _, args in server.calls) == "2026-07-20" and again.updated == 0
         assert last_run_window(conn) == date(2026, 7, 20)
 
 
 def test_a_superseded_or_changed_line_outside_the_window_is_rematched(dsns):
-    """cuadra reemplaza un estado de marzo: el renglón viejo muere y entra otro (otro id). La transacción se
-    vuelve a empatar con el nuevo. Y un renglón vivo que dejó de coincidir (signo nativo) tampoco respalda el match."""
+    """cuadra supersedes a March statement: the old line dies and another one comes in (another id). The transaction
+    is matched again with the new one. And a live line that stopped matching (native sign) does not back the match either."""
     march = {"period_start": "2026-03-01", "period_end": "2026-03-31"}
     seed_lines([("txn_march", "2026-03-10", -4200, march), ("txn_april", "2026-04-10", -900, march)])
     server = FakeServer([txn(1, "2026-03-09", amount=-4200), txn(3, "2026-04-09", amount=-900)])
@@ -410,8 +410,8 @@ def test_a_superseded_or_changed_line_outside_the_window_is_rematched(dsns):
         adapter(server).run(conn)
         data = stored(conn, "t1")[0]
         assert data["charged_at"] == "2026-03-11" and data["charge_match"]["statement_line"] == "txn_march_v2"
-        assert stored(conn, "t3")[0]["charged_at"] is None                     # signo nativo: nunca se usa
-        assert charge_dates.stale_match_dates(conn) is None                    # converge
+        assert stored(conn, "t3")[0]["charged_at"] is None                     # native sign: never used
+        assert charge_dates.stale_match_dates(conn) is None                    # converges
         conn.execute("UPDATE events SET deleted_at = now() WHERE source = 'cuadra' AND source_id = 'txn_march_v2'")
         assert charge_dates.stale_match_dates(conn) == (date(2026, 3, 9), date(2026, 3, 9))
         conn.rollback()
@@ -424,11 +424,11 @@ def test_events_refuse_to_run_without_prepare():
 
 
 def test_context_txn_outside_window_is_rescored_when_new_txn_competes(dsns):
-    """DP-8 V1: una transacción vieja justo fuera de la ventana ya estaba `matched`; luego entra otra con el mismo
-    monto dentro de la ventana y compite por el mismo renglón. La corrida normal debe bajar ambas a `ambiguous`."""
+    """DP-8 V1: an old transaction just outside the window was already `matched`; then another one with the same
+    amount comes in inside the window and competes for the same line. The normal run must drop both to `ambiguous`."""
     seed_lines([("txn_edge", "2026-07-19", -4200, {"period_start": "2026-07-01", "period_end": "2026-07-31"})])
-    t_old = txn(101, "2026-07-18", amount=-4200)   # 2 días antes de la ventana (2026-07-20)
-    t_in = txn(102, "2026-07-21", amount=-4200)    # dentro de la ventana, a 2 días del mismo renglón
+    t_old = txn(101, "2026-07-18", amount=-4200)   # 2 days before the window (2026-07-20)
+    t_in = txn(102, "2026-07-21", amount=-4200)    # inside the window, 2 days from the same line
     with db.connect("dos_writer") as conn:
         adapter(FakeServer([t_old]), days=None).run(conn)
         assert stored(conn, "t101")[0]["charge_match"]["status"] == "matched"
@@ -441,8 +441,8 @@ def test_context_txn_outside_window_is_rescored_when_new_txn_competes(dsns):
 
 
 def test_new_competing_statement_line_outside_window_downgrades_old_match(dsns):
-    """DP-8 V2: llega un segundo renglón vivo de cuadra para una transacción vieja ya `matched` fuera de los 120 días.
-    `stale_match_dates` la detecta y la corrida normal la pasa a `ambiguous` con `charged_at = None`."""
+    """DP-8 V2: a second live cuadra line arrives for an old transaction already `matched` outside the 120 days.
+    `stale_match_dates` detects it and the normal run moves it to `ambiguous` with `charged_at = None`."""
     march = {"period_start": "2026-03-01", "period_end": "2026-03-31"}
     seed_lines([("txn_m1", "2026-03-10", -4200, march)])
     server = FakeServer([txn(1, "2026-03-09", amount=-4200)])
@@ -458,8 +458,8 @@ def test_new_competing_statement_line_outside_window_downgrades_old_match(dsns):
 
 
 def test_extended_window_does_not_trip_suspicious_deletion_on_old_whisper_deletions(dsns):
-    """DP-8 V3: si `stale_match_dates` extiende la ventana hasta marzo para limpiar un `charged_at` viejo,
-    borrados históricos en Whisper entre marzo y julio (fuera de `base_range()`) no bloquean el borrado de `charged_at`."""
+    """DP-8 V3: if `stale_match_dates` extends the window back to March to clear an old `charged_at`,
+    past deletions in Whisper between March and July (outside `base_range()`) do not block clearing `charged_at`."""
     seed_lines([("txn_march", "2026-03-10", -4200, {"period_start": "2026-03-01", "period_end": "2026-03-31"})])
     old_txns = [txn(i, f"2026-04-{(i % 28) + 1:02d}", amount=-100 * i) for i in range(10, 40)]
     t_march = txn(1, "2026-03-09", amount=-4200)
@@ -469,11 +469,11 @@ def test_extended_window_does_not_trip_suspicious_deletion_on_old_whisper_deleti
         assert stored(conn, "t1")[0]["charge_match"]["status"] == "matched"
         conn.execute("UPDATE events SET deleted_at = now() WHERE source = 'cuadra' AND source_id = 'txn_march'")
         conn.commit()
-        # Whisper ya no devuelve las 30 transacciones viejas de abril, pero t1 y t2 siguen vivas.
+        # Whisper no longer returns the 30 old April transactions, but t1 and t2 are still alive.
         server = FakeServer([t_march, t_recent])
         res = adapter(server, days=120).run(conn)
         data = stored(conn, "t1")[0]
         assert data["charged_at"] is None and data["charge_match"]["status"] == "not_covered"
-        assert res.deleted == 0  # los borrados fuera de la ventana base de 120 días no se tocan ni disparan guardia
+        assert res.deleted == 0  # deletions outside the 120-day base window are not touched and do not trip the guard
         assert charge_dates.stale_match_dates(conn) is None
 

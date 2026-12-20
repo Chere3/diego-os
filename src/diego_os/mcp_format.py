@@ -146,6 +146,27 @@ def _md_source_status(data: dict[str, Any]) -> str:
         lines.append(
             f"| `{s.get('source')}` | {s.get('domain')} | **{s.get('status')}** | {s.get('last_success_at') or '—'} |"
         )
+    sec = data.get("secrets")
+    if isinstance(sec, dict):
+        line = f"- 1Password: backend **{sec.get('backend')}** (status {sec.get('status')}, cache {sec.get('cache')})"
+        account = ((sec.get("service_account") or {}).get("ratelimit") or {}).get("account_read_write")
+        if isinstance(account, dict):
+            line += (f"; account reads {account.get('used')}/{account.get('limit')}"
+                     f" (resets {account.get('reset_at') or 'n/a'})")
+        failure = sec.get("last_failure")
+        if isinstance(failure, dict):
+            line += "; last failure " + ", ".join(f"{b}: {k}" for b, k in failure.get("failures") or [])
+        lines += ["", line]
+        lines += [f"- ⚠️ {w.get('warning')}" for w in sec.get("warnings") or [] if isinstance(w, dict)]
+    ts = data.get("teams_session")
+    if isinstance(ts, dict):
+        line = (f"- Teams (UAG) session: **{ts.get('status')}**, {ts.get('session_minutes_remaining')} min left; "
+                f"last refresh {ts.get('last_refresh_at') or 'never'}")
+        if ts.get("last_refresh_error_class"):
+            line += f"; last error {ts.get('last_refresh_error_class')}"
+        if ts.get("needs_relogin"):
+            line += " — Diego must sign in again (docs/diego-os/setup/teams-relogin.md)"
+        lines += ["", line] if not isinstance(sec, dict) else [line]
     return "\n".join(lines)
 
 

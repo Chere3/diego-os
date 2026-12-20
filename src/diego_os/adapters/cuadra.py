@@ -1,27 +1,27 @@
-"""Adaptador cuadra → eventos `finanzas/statement_line`: renglones de estados de cuenta CONCILIADOS.
+"""cuadra adapter → `finanzas/statement_line` events: lines from RECONCILED account statements.
 
-cuadra (github Chere3/cuadra) convierte los estados de cuenta (PDF/CSV/XLSX) en un libro SQLite
-(`finance.sqlite`). Lo escribe SOLO cuadra, con su flujo mensual (`finance ingest` → `finance commit`). Diego OS:
-- Lo abre con `mode=ro` y `PRAGMA query_only`, en una sola transacción de lectura (una foto consistente aunque
-  cuadra esté escribiendo). Lee todo en cada corrida: el libro es chico. Nunca escribe en cuadra.
-- Ruta: `config.CUADRA_DB` (`DIEGO_OS_CUADRA_DB`), en el vault cifrado. Sin archivo, la corrida falla.
-- Solo entran renglones COMMITTEADOS de estados que:
-  - están `COMMITTED`, no reemplazados (`superseded_by_statement_id` nulo) y fuera de `quarantine`;
-  - tienen una conciliación y la MÁS RECIENTE es `OK` (WARNING, BLOCKED o REVIEW_REQUIRED no entran);
-  - y el renglón: `dup_of` nulo, `review_status` distinto de `cuarentena`, de un import committeado y no revertido.
-- Mapeo de cuentas: `config.CUADRA_ACCOUNTS` (`~/.config/diego-os/cuadra_accounts.toml`), explícito
-  (`[accounts]` cuenta de cuadra = cuenta de Whisper), nunca por nombre. Debe ser un archivo normal del usuario
-  con modo 600 (o más estricto) en una carpeta que solo él puede escribir; si no, la corrida se niega. Un
-  renglón de una cuenta sin mapear entra sin `whisper_account_id` y nunca empata.
-- Allowlist del evento: cuenta de cuadra, cuenta de Whisper, banco, monto (centavos, con signo), signo, moneda,
-  fechas (operación, cargo, valor), estado de cuenta y su periodo, y si trae tipo de cambio (`fx`, solo bool).
-  NUNCA: descripciones (cruda/normalizada), comercio, texto crudo, `bank_ref`, saldos, categoría ni fingerprint.
-- Signo: cuadra guarda flujo de caja (negativo = salida). Una tarjeta de crédito leída con plantilla PDF nativa y
-  SIN `sign_convention = inverted` queda con el signo del banco (compra positiva) aunque concilie OK (lo documenta
-  cuadra): ese renglón entra como `amount_sign = bank_native` y nunca se usa para empatar.
-- Borrados: un rollback de cuadra BORRA sus renglones; aquí lo que deja de aparecer se marca con `deleted_at`
-  (nunca DELETE) y si vuelve se restaura. Si desaparecería más de max(50, 20 %), o todo, se niega.
-- Errores: mensajes seguros (motivo y ruta, nunca valores del libro) en subclases de `CuadraError`.
+cuadra (github Chere3/cuadra) turns account statements (PDF/CSV/XLSX) into a SQLite ledger
+(`finance.sqlite`). ONLY cuadra writes it, through its monthly flow (`finance ingest` → `finance commit`). Diego OS:
+- Opens it with `mode=ro` and `PRAGMA query_only`, in a single read transaction (a consistent snapshot even while
+  cuadra is writing). Reads everything on each run: the ledger is small. Never writes to cuadra.
+- Path: `config.CUADRA_DB` (`DIEGO_OS_CUADRA_DB`), in the encrypted vault. With no file, the run fails.
+- Only COMMITTED lines get in, from statements that:
+  - are `COMMITTED`, not superseded (`superseded_by_statement_id` null) and not in `quarantine`;
+  - have a reconciliation and the MOST RECENT one is `OK` (WARNING, BLOCKED or REVIEW_REQUIRED stay out);
+  - and the line: `dup_of` null, `review_status` other than `cuarentena`, from a committed, not rolled back import.
+- Account mapping: `config.CUADRA_ACCOUNTS` (`~/.config/diego-os/cuadra_accounts.toml`), explicit
+  (`[accounts]` cuadra account = Whisper account), never by name. It must be a regular file owned by the user
+  with mode 600 (or stricter) in a folder only they can write; otherwise the run refuses. A line from an
+  unmapped account gets in without `whisper_account_id` and never matches.
+- Event allowlist: cuadra account, Whisper account, bank, amount (minor units, signed), sign, currency,
+  dates (operation, posting, value), statement and its period, and whether it has an exchange rate (`fx`, bool only).
+  NEVER: descriptions (raw/normalized), merchant, raw text, `bank_ref`, balances, category or fingerprint.
+- Sign: cuadra stores cash flow (negative = outflow). A credit card read with a native PDF template and
+  WITHOUT `sign_convention = inverted` keeps the bank's sign (purchase positive) even if it reconciles OK (cuadra
+  documents this): that line gets in as `amount_sign = bank_native` and is never used for matching.
+- Deletions: a cuadra rollback DELETES its lines; here whatever stops appearing is marked with `deleted_at`
+  (never DELETE) and restored if it comes back. If more than max(50, 20 %), or everything, would vanish, it refuses.
+- Errors: safe messages (reason and path, never ledger values) in subclasses of `CuadraError`.
 """
 
 from __future__ import annotations
@@ -46,14 +46,14 @@ DOMAIN = "finanzas"
 TYPE = "statement_line"
 ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
-DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")  # solo AAAA-MM-DD (fromisoformat también acepta semanas ISO)
-# = services._RX_PLANTILLA_NATIVA de cuadra: plantillas PDF (también por OCR) con el signo NATIVO del banco.
+DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")  # only YYYY-MM-DD (fromisoformat also accepts ISO weeks)
+# = cuadra's services._RX_PLANTILLA_NATIVA: PDF templates (also via OCR) with the bank's NATIVE sign.
 NATIVE_TEMPLATE = re.compile(r"^pdf(?:_ocr)?_template:")
 CREDIT_TYPES = frozenset({"credito", "credito_personal"})
 MAX_MAPPING_BYTES = 64 * 1024
-MAX_DELETE_ABSOLUTE = 50  # un estado de cuenta grande
+MAX_DELETE_ABSOLUTE = 50  # one large statement
 MAX_DELETE_FRACTION = 0.2
-# Subconjunto del esquema de cuadra (src/finance/db.py, versión 3) que se lee. Si falta algo, no se adivina.
+# Subset of cuadra's schema (src/finance/db.py, version 3) that is read. If anything is missing, no guessing.
 REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
     "accounts": frozenset({"account_id", "institution_id", "type", "sign_convention"}),
     "statements": frozenset({"statement_id", "account_id", "period_start", "period_end", "extraction_method",
@@ -82,7 +82,7 @@ LINES_SQL = (
 
 
 class CuadraError(RuntimeError):
-    """Error con mensaje SEGURO (motivo y ruta, nunca valores del libro): la CLI lo puede mostrar."""
+    """Error with a SAFE message (reason and path, never ledger values): the CLI can show it."""
 
 
 class CuadraLedgerMissing(CuadraError):
@@ -129,19 +129,19 @@ def _owner_ok(st: os.stat_result) -> bool:
     return st.st_uid in (os.geteuid(), 0)
 
 
-# --- mapeo de cuentas ---------------------------------------------------------------------------------------
+# --- account mapping ----------------------------------------------------------------------------------------
 
 def load_account_map(path: Path) -> dict[str, str]:
-    """{cuenta de cuadra: cuenta de Whisper}. Se niega si el archivo no es privado (600) o no es válido."""
+    """{cuadra account: Whisper account}. Refuses if the file is not private (600) or not valid."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
         raise CuadraMappingMissing(f"cuadra account map not found: {path}") from None
     except OSError:
-        # O_NOFOLLOW sobre un symlink da ELOOP; cualquier otro error tampoco se adivina.
+        # O_NOFOLLOW on a symlink gives ELOOP; any other error is not guessed at either.
         raise CuadraMappingInsecure(f"cuadra account map is a symlink or unreadable: {path}") from None
     try:
-        st = os.fstat(fd)  # lo revisado es exactamente lo que se lee (sin carrera entre revisar y abrir)
+        st = os.fstat(fd)  # what is checked is exactly what is read (no race between check and open)
         if not stat.S_ISREG(st.st_mode):
             raise CuadraMappingInsecure(f"cuadra account map is not a regular file: {path}")
         if not _owner_ok(st) or st.st_mode & 0o077:
@@ -166,14 +166,14 @@ def load_account_map(path: Path) -> dict[str, str]:
         raise CuadraMappingInvalid(f"cuadra account map: [accounts] must be a table: {path}")
     out: dict[str, str] = {}
     for key, value in accounts.items():
-        # Ni la llave ni el valor salen en el mensaje: solo que hay una entrada inválida.
+        # Neither the key nor the value goes in the message: only that there is an invalid entry.
         if not (isinstance(value, str) and ID_RE.fullmatch(key) and ID_RE.fullmatch(value)):
             raise CuadraMappingInvalid(f"cuadra account map: every entry must be id = \"id\" ({path})")
         out[key] = value
     return out
 
 
-# --- libro de cuadra ----------------------------------------------------------------------------------------
+# --- cuadra ledger -------------------------------------------------------------------------------------------
 
 def _iso_date(value: Any) -> date | None:
     if not isinstance(value, str) or not DATE_RE.fullmatch(value):
@@ -194,7 +194,7 @@ def _check_ledger_file(path: Path) -> None:
         raise CuadraLedgerUnreadable(f"cuadra ledger unreadable: {path}") from None
     if not stat.S_ISREG(st.st_mode):
         raise CuadraLedgerInsecure(f"cuadra ledger is not a regular file: {path}")
-    # Quien pudiera reescribir el libro podría inventar renglones (y con ellos fechas de cargo).
+    # Whoever could rewrite the ledger could invent lines (and with them, charge dates).
     if not _owner_ok(st) or st.st_mode & 0o022 or not _owner_ok(parent) or parent.st_mode & 0o022:
         raise CuadraLedgerInsecure(f"cuadra ledger or its folder is writable by others: {path}")
 
@@ -208,7 +208,7 @@ def _check_schema(conn: sqlite3.Connection) -> None:
 
 
 def _reconciled_ok(checks: list[tuple[Any, Any, Any]]) -> set[str]:
-    """Estados cuya conciliación más reciente es OK. Un empate en la más reciente con otro resultado: no."""
+    """Statements whose most recent reconciliation is OK. A tie on the most recent with another result: no."""
     latest: dict[str, tuple[str, set[str]]] = {}
     for statement_id, created_at, result in checks:
         if not isinstance(statement_id, str) or not isinstance(created_at, str):
@@ -222,7 +222,7 @@ def _reconciled_ok(checks: list[tuple[Any, Any, Any]]) -> set[str]:
 
 
 def connect_ledger(path: Path) -> sqlite3.Connection:
-    """Conexión de SOLO lectura al libro: mode=ro (el archivo se abre O_RDONLY) y además query_only."""
+    """READ-ONLY connection to the ledger: mode=ro (the file is opened O_RDONLY) plus query_only."""
     _check_ledger_file(path)
     try:
         conn = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=10)
@@ -238,10 +238,10 @@ def connect_ledger(path: Path) -> sqlite3.Connection:
 
 
 def read_ledger(path: Path) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """(renglones, estados elegibles) en una sola foto de lectura. Nada de esto sale tal cual en un evento."""
+    """(lines, eligible statements) in a single read snapshot. None of this goes into an event as is."""
     conn = connect_ledger(path)
     try:
-        conn.execute("BEGIN")  # una sola foto: cuadra puede estar committeando mientras tanto
+        conn.execute("BEGIN")  # a single snapshot: cuadra may be committing meanwhile
         _check_schema(conn)
         ok = _reconciled_ok(conn.execute(CHECKS_SQL).fetchall())
         statements = {row["statement_id"]: dict(row) for row in conn.execute(STATEMENTS_SQL)
@@ -298,7 +298,7 @@ class CuadraAdapter(Adapter):
     version = "1.0.0"
 
     def __init__(self, db_path: Path | None = None, accounts_path: Path | None = None, days: int | None = None):
-        # `days` se acepta (contrato de `diego-os run`) pero se ignora: siempre se lee el libro completo.
+        # `days` is accepted (`diego-os run` contract) but ignored: the whole ledger is always read.
         self.db_path = Path(db_path or config.CUADRA_DB)
         self.accounts_path = Path(accounts_path or config.CUADRA_ACCOUNTS)
         self.days = days
@@ -307,7 +307,7 @@ class CuadraAdapter(Adapter):
     def events(self) -> Iterable[Event]:
         self._seen = set()
         account_map = load_account_map(self.accounts_path)
-        lines, statements = read_ledger(self.db_path)  # se lee todo y se cierra antes de escribir en Postgres
+        lines, statements = read_ledger(self.db_path)  # read everything and close before writing to Postgres
         for row in lines:
             event = normalize_line(row, statements[row["statement_id"]], account_map)
             if event.source_id in self._seen:

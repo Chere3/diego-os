@@ -1,58 +1,58 @@
-# MCP remoto de Diego OS para claude.ai (reemplaza a los conectores "Hermes MCP" y "Proton MCP").
-# Lo lee `python -m diego_os.remote serve --config <este archivo>` (deploy/systemd-user/diego-os-remote.service).
-# Ver docs/diego-os/12-remote.md.
+# Diego OS remote MCP for claude.ai (replaces the "Hermes MCP" and "Proton MCP" connectors).
+# Read by `python -m diego_os.remote serve --config <this file>` (deploy/systemd-user/diego-os-remote.service).
+# See docs/diego-os/12-remote.md.
 #
-# Reglas (src/diego_os/remote/settings.py), todas fallan cerrado (el servicio no arranca):
-# - Cualquier clave desconocida o valor fuera de rango invalida el archivo.
-# - host y consent.host solo pueden ser 127.0.0.1. La exposición la hace Tailscale: Funnel para el puerto
-#   público (nodo propio "diego-os") y `tailscale serve` (nunca funnel) para las aprobaciones.
-# - URLs https sin query ni fragmento; la página de aprobación no puede estar en el host público.
-# - Sin destinatarios válidos para la bitácora sellada (audit_recipients) no arranca: nunca hay registros en claro.
-# - Este archivo, deploy/gateway.toml y sus carpetas no pueden ser escribibles por grupo u otros; state_dir debe
-#   ser 0700. Validar: `.venv/bin/python -m diego_os.remote check-config --config deploy/remote.toml`.
-# Rutas: `~` se expande; las relativas son relativas a la carpeta de este archivo.
+# Rules (src/diego_os/remote/settings.py), all fail closed (the service does not start):
+# - Any unknown key or out-of-range value invalidates the file.
+# - host and consent.host can only be 127.0.0.1. Exposure is done by Tailscale: Funnel for the public port
+#   (its own "diego-os" node) and `tailscale serve` (never funnel) for approvals.
+# - https URLs with no query or fragment; the approval page cannot be on the public host.
+# - Without valid recipients for the sealed log (audit_recipients) it does not start: there are never plaintext records.
+# - This file, deploy/gateway.toml and their folders cannot be writable by group or others; state_dir must
+#   be 0700. Validate: `.venv/bin/python -m diego_os.remote check-config --config deploy/remote.toml`.
+# Paths: `~` is expanded; relative paths are relative to this file's folder.
 
 [server]
-# URL base pública (sin /mcp). El conector de claude.ai es EXACTAMENTE public_url + "/mcp" (el recurso OAuth
-# RFC 8707 se compara byte a byte: sin "/" final). El paso de despliegue puede cambiarla.
+# Public base URL (without /mcp). The claude.ai connector is EXACTLY public_url + "/mcp" (the RFC 8707 OAuth
+# resource is compared byte for byte: no trailing "/"). The deploy step may change it.
 public_url = "https://diego-os.tailnet-example.ts.net"
 host = "127.0.0.1"
 port = 18799
-# Tope del cuerpo de cualquier solicitud (también chunked): más → 413.
+# Body cap for any request (chunked too): more → 413.
 max_body_bytes = 262144
-# Almacén OAuth (solo hashes de códigos y tokens) y bitácora sellada remote-audit.sealed. Carpeta 0700.
+# OAuth store (only hashes of codes and tokens) and the sealed log remote-audit.sealed. Folder 0700.
 state_dir = "~/.local/state/diego-os-remote"
-# Caché de esquemas del gateway (solo nombres, descripciones y esquemas; nunca datos).
+# Gateway schema cache (only names, descriptions and schemas; never data).
 cache_path = "~/.cache/diego-os-remote/gateway-tools.json"
-# Llaves PÚBLICAS age/ssh hacia las que se sella la bitácora. Por omisión ~/.config/diego-os/audit-recipients.txt
-# (config.AUDIT_RECIPIENTS); la privada NO está en este servidor.
+# PUBLIC age/ssh keys the log is sealed to. Default ~/.config/diego-os/audit-recipients.txt
+# (config.AUDIT_RECIPIENTS); the private key is NOT on this server.
 # audit_recipients = "~/.config/diego-os/audit-recipients.txt"
-# Huellas de las ÚNICAS llaves permitidas en audit_recipients (obligatorio). Huella = SHA-256 en hex de
-# "<tipo> <base64>" para ssh (sin comentario) o de la cadena "age1…" para age. Si el archivo trae otra llave, no
-# arranca (check-config dice la huella que falta) y, si cambia en caliente, deja de sellar y de atender.
-# Esta es la de "Diego OS Location" (~/.config/diego-os/location-recipient.pub), fijada el 2026-12-14.
+# Fingerprints of the ONLY keys allowed in audit_recipients (mandatory). Fingerprint = hex SHA-256 of
+# "<type> <base64>" for ssh (without the comment) or of the "age1…" string for age. If the file holds another key, it
+# does not start (check-config names the missing fingerprint) and, if it changes while running, it stops sealing and serving.
+# This one is "Diego OS Location" (~/.config/diego-os/location-recipient.pub), pinned on 2026-12-14.
 audit_recipient_sha256 = ["e79215eba45e81b16ec5a4adcc2e9b02395a2c3ac5f033fac2498d44892737da"]
 
 [consent]
-# Página de aprobación: su propio puerto, publicado SOLO con `tailscale serve` (https :18798, tailnet). Era el puerto
-# de aprobaciones de hermes-mcp; este servicio lo reemplaza (Conflicts=hermes-mcp.service en el unit).
+# Approval page: its own port, published ONLY with `tailscale serve` (https :18798, tailnet). It was hermes-mcp's
+# approvals port; this service replaces it (Conflicts=hermes-mcp.service in the unit).
 host = "127.0.0.1"
 port = 18798
 tailnet_login = "Chere3@github"
 approval_url = "https://zephyr-vps.tailnet-example.ts.net:18798/"
-# IPs del tailnet de los ÚNICOS dispositivos desde los que se aprueba (obligatorio). `tailscale serve` pone
-# Tailscale-User-Login = Chere3@github a TODO nodo sin tags de Diego, incluidos los nodos de Funnel de zephyr
-# (diego-os, proton-mcp), cuyas llaves viven en ~/.local/state: el login solo no basta. Poner la IPv4 Y la IPv6
-# (fd7a:…) de cada dispositivo (`tailscale ip` en cada uno): el navegador puede llegar por cualquiera. Nunca
-# zephyr-vps (100.100.10.1) ni los nodos de Funnel. Un dispositivo que falte ve "no está en
-# consent.allowed_peers" con su IP. Tomadas de `tailscale status` el 2026-12-14.
+# Tailnet IPs of the ONLY devices approvals can come from (mandatory). `tailscale serve` sets
+# Tailscale-User-Login = Chere3@github on EVERY untagged node of Diego's, including zephyr's Funnel nodes
+# (diego-os, proton-mcp), whose keys live in ~/.local/state: the login alone is not enough. Put the IPv4 AND the IPv6
+# (fd7a:…) of each device (`tailscale ip` on each one): the browser can arrive over either. Never
+# zephyr-vps (100.100.10.1) or the Funnel nodes. A missing device sees "is not in
+# consent.allowed_peers" with its IP. Taken from `tailscale status` on 2026-12-14.
 allowed_peers = [
   "100.100.10.2", "fd7a:115c:a1e0::a2",    # Diego's MacBook Air
   "100.100.10.3", "fd7a:115c:a1e0::a3",   # Pixel 9 Pro
 ]
 
 [oauth]
-# Los únicos callbacks aceptados en el registro y en /authorize (claude.ai registra con el primero).
+# The only callbacks accepted at registration and at /authorize (claude.ai registers with the first one).
 allowed_redirect_uris = ["https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"]
 access_token_ttl_seconds = 3600
 refresh_token_ttl_seconds = 2592000
@@ -63,19 +63,18 @@ client_idle_ttl_seconds = 86400
 
 [gateway]
 config = "gateway.toml"
-# Allowlist de namespaces que se publican por aquí (como <namespace>__<herramienta>). Las herramientas cruzadas
-# (gateway_status, get_day_full) siempre van y solo ven estos. smartlife está PROHIBIDO por el cargador:
-# devices.py reescribe ~/.config/hermes/smartlife.json (tmp + replace) y eso exigiría poder escribir en la carpeta
-# del token de la service account de 1Password.
-namespaces = ["money", "oralb", "proton", "alexa", "kasa", "hermes", "teams"]
+# Allowlist of namespaces published here (as <namespace>__<tool>). The cross tools
+# (gateway_status, get_day_full) are always included and only see these. smartlife: only reads the snapshot from
+# diego-os-smartlife-snapshot.timer (BindReadOnlyPaths in the unit); devices.py never runs here.
+namespaces = ["money", "oralb", "proton", "alexa", "kasa", "hermes", "teams", "smartlife"]
 
 [rate_limits]
-# Ventanas de 60 s → 429. /register: una sola. /authorize: por client_id registrado. /token y /revoke: por cliente
-# AUTENTICADO (client_id + secreto). Los anónimos o desconocidos comparten UNA ventana por endpoint: quien la agote
-# no toca la del conector ya conectado (su refresh sigue).
+# 60 s windows → 429. /register: a single one. /authorize: per registered client_id. /token and /revoke: per
+# AUTHENTICATED client (client_id + secret). Anonymous or unknown clients share ONE window per endpoint: whoever
+# exhausts it does not touch the already-connected connector's window (its refresh keeps working).
 oauth_per_minute = 30
-# /pending: por navegador que espera (su cookie; se recarga cada 3 s, ~20/min) y una compartida para el resto. Al
-# pasarse, la página reintenta sola a los 10 s.
+# /pending: per waiting browser (its cookie; it reloads every 3 s, ~20/min) and a shared one for the rest. When
+# over the limit, the page retries on its own after 10 s.
 pending_per_minute = 30
-# Por client_id OAuth → error JSON-RPC (-32000), sin tumbar la sesión.
+# Per OAuth client_id → JSON-RPC error (-32000), without dropping the session.
 tool_calls_per_minute = 60

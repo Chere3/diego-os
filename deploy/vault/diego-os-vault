@@ -1,7 +1,7 @@
 #!/bin/bash
-# Abre/cierra el volumen cifrado de Diego OS (contenedor LUKS2 en un archivo).
-# Lo corre root vía diego-os-vault.service. La clave sale de 1Password por una tubería: nunca toca disco.
-# Instalado en /usr/local/libexec/diego-os-vault (propiedad de root: un proceso de diego no puede cambiar lo que root corre).
+# Opens/closes the Diego OS encrypted volume (LUKS2 container in a file).
+# Run by root via diego-os-vault.service. The key comes from 1Password through a pipe: it never touches disk.
+# Installed at /usr/local/libexec/diego-os-vault (owned by root: a diego process cannot change what root runs).
 set -euo pipefail
 
 IMG=/var/lib/diego-os/vault.img
@@ -14,7 +14,7 @@ PG_UNIT=diego-os-postgres.service
 user_systemctl() { systemctl --machine=diego@.host --user "$@"; }
 
 passphrase() {
-  # HOME aislado para que `op` no escriba config en /root.
+  # Isolated HOME so `op` does not write config to /root.
   HOME="${RUNTIME_DIRECTORY:-/run/diego-os-vault}" OP_SERVICE_ACCOUNT_TOKEN="$(cat "$TOKEN_FILE")" \
     /usr/bin/op read --no-newline "$PASSPHRASE_REF"
 }
@@ -25,7 +25,7 @@ case "${1:-}" in
       passphrase | cryptsetup open --type luks2 --key-file=- "$IMG" "$MAPPER"
     fi
     mountpoint -q "$MNT" || mount -o noatime,nodev,nosuid,noexec "/dev/mapper/$MAPPER" "$MNT"
-    user_systemctl start --no-block "$PG_UNIT" || echo "no pude arrancar $PG_UNIT (se reintenta a mano)" >&2
+    user_systemctl start --no-block "$PG_UNIT" || echo "could not start $PG_UNIT (retry by hand)" >&2
     ;;
   close)
     user_systemctl stop "$PG_UNIT" || true
@@ -33,5 +33,5 @@ case "${1:-}" in
     if [ -e "/dev/mapper/$MAPPER" ]; then cryptsetup close "$MAPPER"; fi
     ;;
   *)
-    echo "uso: $0 open|close" >&2; exit 2 ;;
+    echo "usage: $0 open|close" >&2; exit 2 ;;
 esac

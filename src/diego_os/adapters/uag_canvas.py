@@ -1,20 +1,20 @@
-"""Adaptador `uag_canvas` (dominio aprendizaje): actividades, entregas y calificaciones publicadas de UAG.
+"""`uag_canvas` adapter (aprendizaje domain): UAG assignments, submissions and posted grades.
 
-Lee la API REST de Canvas LMS con `CanvasReadClient` (solo GET, allowlist cerrada de host, ruta y query).
-El token personal de Canvas se lee por corrida desde 1Password (`secrets.op_read`) y vive solo en memoria;
-nunca se escribe en disco, logs ni `provenance`, y jamás se carga en `diego-os-mcp` ni en `diego-os-remote`.
+Reads the Canvas LMS REST API with `CanvasReadClient` (GET only, closed allowlist of host, path and query).
+The personal Canvas token is read per run from 1Password (`secrets.op_read`) and lives only in memory;
+it is never written to disk, logs or `provenance`, and never loaded in `diego-os-mcp` or `diego-os-remote`.
 
-Eventos emitidos (`source = 'uag_canvas'`, `domain = 'aprendizaje'`):
-- `uag_deadline`: `<course_id>:<assignment_id>`, `ts = due_at`. Sin `due_at` no hay evento (se cuenta).
-- `uag_submission`: `<course_id>:<assignment_id>:<attempt>`, `ts = submitted_at`. Sin `submitted_at` no hay evento.
-- `uag_grade` (en `reconcile`, solo append): `<course_id>:<assignment_id>:<seq>`, `ts = posted_at`. Solo si está
-  publicada (`posted_at` no nulo) y tiene calificación o `excused=true`. Una calificación oculta queda ausente,
-  nunca 0. Un nuevo `seq` solo se agrega si cambia `(score, grade, excused)`.
-- `uag_sync_day`: `<día local>`, latido diario con conteos de la corrida y `token_expires_in_days` (para el
-  vigilante).
+Events emitted (`source = 'uag_canvas'`, `domain = 'aprendizaje'`):
+- `uag_deadline`: `<course_id>:<assignment_id>`, `ts = due_at`. No `due_at`, no event (it is counted).
+- `uag_submission`: `<course_id>:<assignment_id>:<attempt>`, `ts = submitted_at`. No `submitted_at`, no event.
+- `uag_grade` (in `reconcile`, append only): `<course_id>:<assignment_id>:<seq>`, `ts = posted_at`. Only if it is
+  posted (`posted_at` not null) and has a grade or `excused=true`. A hidden grade stays absent, never 0.
+  A new `seq` is only added if `(score, grade, excused)` changes.
+- `uag_sync_day`: `<local day>`, daily heartbeat with the run's counts and `token_expires_in_days` (for the
+  watchdog).
 
-Nunca se guardan descripciones, rúbricas, comentarios, adjuntos, cuerpo de entregas, usuarios, compañeros,
-profesores, revisiones entre pares ni `html_url`.
+Descriptions, rubrics, comments, attachments, submission bodies, users, classmates, teachers, peer reviews
+and `html_url` are never stored.
 """
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ _WHITESPACE = re.compile(r"\s+")
 
 
 class SuspiciousDeletion(RuntimeError):
-    """Demasiadas actividades desaparecieron en cursos activos; se aborta sin borrar."""
+    """Too many assignments disappeared in active courses; aborting without deleting."""
 
 
 @dataclass(frozen=True)
@@ -82,7 +82,7 @@ class _GradeCandidate:
 
 
 def sanitize_text(value: Any, *, max_len: int) -> str | None:
-    """Limpia texto de terceros (títulos/claves de materia): sin HTML, URLs, correos ni caracteres de control."""
+    """Cleans third-party text (titles/course codes): no HTML, URLs, emails or control characters."""
     if not isinstance(value, str):
         return None
     text = value
@@ -179,7 +179,7 @@ class UagCanvasAdapter(Adapter):
         now: datetime | None = None,
         secret_reader: Callable[[str], str] | None = None,
     ) -> None:
-        self.days = days  # siempre lee todos los cursos activos; se acepta por contrato de `diego-os run`
+        self.days = days  # always reads every active course; accepted for the `diego-os run` contract
         self._client = client
         self._base_url_override = base_url
         self._token_expires = token_expires
@@ -209,7 +209,7 @@ class UagCanvasAdapter(Adapter):
         return self._client
 
     def prefetch_secrets(self) -> None:
-        """Precarga token y metadatos de 1Password antes de confinar el sistema de archivos con Landlock."""
+        """Preloads the token and metadata from 1Password before confining the filesystem with Landlock."""
         self._get_client()
 
     def events(self) -> Iterable[Event]:
@@ -500,6 +500,6 @@ class UagCanvasAdapter(Adapter):
     def reconcile(self, conn: psycopg.Connection, stats: RunStats) -> None:
         self._reconcile_grades(conn, stats)
         self._reconcile_deletions(conn, stats)
-        # Fechas límite futuras nunca pueden adelantar last_event_ts más allá de ahora (congelarían el vigilante).
+        # Future deadlines can never push last_event_ts past now (they would freeze the watchdog).
         if stats.max_ts is not None and stats.max_ts > self.now:
             stats.max_ts = self.now

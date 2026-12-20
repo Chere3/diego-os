@@ -1,6 +1,6 @@
--- Diego OS: fuentes opcionales de la fase "centralizar todo" (2026-12-13), dominio social.
--- linkedin: KPIs diarios que escribe el Director de LinkedIn (~/linkedin/metrics/days/<día>/kpi.json).
--- whatsapp_bot: solo CONTEOS diarios del ledger del bot de WhatsApp; nunca contenido, contactos ni nombres.
+-- Diego OS: optional sources from the "centralize everything" phase (2026-12-13), social domain.
+-- linkedin: daily KPIs written by the LinkedIn Director (~/linkedin/metrics/days/<day>/kpi.json).
+-- whatsapp_bot: only daily COUNTS from the WhatsApp bot ledger; never content, contacts or names.
 
 INSERT INTO sources (source, domain, expected_every, stale_after, enabled, manual_action) VALUES
     ('linkedin',     'social', interval '12 hours', interval '72 hours', true, NULL),

@@ -1,7 +1,7 @@
-"""OAuth 2.1 del MCP remoto: registro con lista permitida, resource (RFC 8707), códigos de un uso, rotación con
-detección de reuso, revocación por concesión, almacén solo con hashes y permisos, tope de pendientes, auditoría.
+"""Remote MCP OAuth 2.1: allowlisted registration, resource (RFC 8707), single-use codes, rotation with reuse
+detection, per-grant revocation, hash-only store and permissions, pending cap, audit.
 
-Todo es local: almacén en tmp_path, reloj falso y, para el flujo HTTP, las rutas del SDK con TestClient.
+Everything is local: store in tmp_path, fake clock and, for the HTTP flow, the SDK routes with TestClient.
 """
 
 from __future__ import annotations
@@ -90,7 +90,7 @@ def provider(make):
 
 
 def client_info(**overrides) -> OAuthClientInformationFull:
-    """Como lo arma RegistrationHandler del SDK antes de llamar a register_client."""
+    """As the SDK's RegistrationHandler builds it before calling register_client."""
     data = {"client_id": str(uuid.uuid4()), "client_secret": secrets.token_hex(32), "client_id_issued_at": 1,
             "client_secret_expires_at": 0, "redirect_uris": [CB], "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"], "scope": SCOPE, "token_endpoint_auth_method": "client_secret_post",
@@ -123,7 +123,7 @@ def wait_token(url: str) -> str:
 
 
 def approve(provider, client, challenge=None, **param_overrides) -> tuple[str, dict]:
-    """authorize → aprobación de Diego → código. Devuelve (código, secretos vistos) para buscarlos en el almacén."""
+    """authorize -> Diego's approval -> code. Returns (code, secrets seen) to look for them in the store."""
     challenge = challenge or pkce()[1]
     p = params(challenge, **param_overrides)
     url = run(provider.authorize, client, p)
@@ -149,7 +149,7 @@ def tokens_for(provider, client):
     {},
     {"redirect_uris": [CLAUDE_REDIRECT_URIS[1]]},
     {"redirect_uris": list(CLAUDE_REDIRECT_URIS)},
-    {"redirect_uris": ["HTTPS://Claude.AI:443/api/mcp/auth_callback"]},  # el SDK lo normaliza a la misma URL
+    {"redirect_uris": ["HTTPS://Claude.AI:443/api/mcp/auth_callback"]},  # the SDK normalizes it to the same URL
     {"token_endpoint_auth_method": "client_secret_basic"},
     {"token_endpoint_auth_method": "none", "client_secret": None},
     {"grant_types": ["authorization_code"]},
@@ -181,8 +181,8 @@ def test_registration_accepts_allowlisted(provider, overrides):
     ({"scope": "admin"}, "invalid_client_metadata"),
     ({"token_endpoint_auth_method": "private_key_jwt"}, "invalid_client_metadata"),
     ({"token_endpoint_auth_method": "tls_client_auth"}, "invalid_client_metadata"),
-    ({"token_endpoint_auth_method": "none"}, "invalid_client_metadata"),  # "none" con secreto: incoherente
-    ({"client_secret": None}, "invalid_client_metadata"),  # client_secret_post sin secreto
+    ({"token_endpoint_auth_method": "none"}, "invalid_client_metadata"),  # "none" with a secret: inconsistent
+    ({"client_secret": None}, "invalid_client_metadata"),  # client_secret_post without a secret
     ({"client_secret": "short"}, "invalid_client_metadata"),
 ])
 def test_registration_rejects(provider, store_path, overrides, error):
@@ -207,22 +207,22 @@ def test_registration_keeps_only_needed_metadata(provider, store_path):
     assert stored.software_id is None and stored.jwks is None
     raw = store_path.read_text()
     assert "evil.example" not in raw and "SENTINEL" not in raw
-    # La respuesta del registro (mismo objeto) refleja lo guardado.
+    # The registration response (same object) reflects what was stored.
     assert info.logo_uri is None and info.contacts is None and info.client_name == stored.client_name
 
 
 def test_registration_cap_and_idle_eviction(make, clock, audit):
     provider = make(max_clients=3)
     first = register(provider)
-    clock.advance(1)  # created_at es en segundos: sin esto el desempate sería por id
+    clock.advance(1)  # created_at is in seconds: without this the tie-break would be by id
     register(provider)
     clock.advance(1)
     busy = register(provider)
-    tokens_for(provider, busy)  # este tiene una concesión viva: nunca se desaloja
+    tokens_for(provider, busy)  # this one has a live grant: never evicted
     with pytest.raises(RegistrationError) as exc:
         run(provider.register_client, client_info())
     assert exc.value.error == "invalid_client_metadata"
-    clock.advance(86400 + 1)  # ya pasaron client_idle_ttl: el más viejo sin concesiones se desaloja
+    clock.advance(86400 + 1)  # client_idle_ttl has passed: the oldest without grants is evicted
     newcomer = register(provider)
     assert run(provider.get_client, first.client_id) is None
     assert run(provider.get_client, busy.client_id) is not None
@@ -272,7 +272,7 @@ def test_authorize_creates_pending_with_one_shot_wait(provider, clock):
     provider.complete_consent(txn, pend["csrf"], True)
     state, info = provider.poll_decision(w)
     assert state == "done" and info["url"].startswith(CB + "?")
-    assert provider.poll_decision(w) == ("gone", None)  # un solo uso
+    assert provider.poll_decision(w) == ("gone", None)  # single use
 
 
 def test_pending_cap(make, clock, audit):
@@ -284,15 +284,15 @@ def test_pending_cap(make, clock, audit):
         run(provider.authorize, register(provider), params(pkce()[1]))
     assert exc.value.error == "temporarily_unavailable"
     assert audit.records[-1]["reason"] == "pending_full"
-    clock.advance(601)  # expiran los pendientes (y se auditan)
+    clock.advance(601)  # the pending requests expire (and are audited)
     run(provider.authorize, clients[0], params(pkce()[1]))
     assert len(provider.pending) == 1
     assert audit.events().count("oauth.consent_expired") == 3
 
 
 def test_pending_cap_per_client_replaces_the_oldest(provider, audit):
-    """Un solo cliente (p. ej. de un atacante) no llena el tope global: su nueva solicitud reemplaza a la más
-    vieja. claude.ai que reintenta tampoco se bloquea."""
+    """A single client (e.g. an attacker's) does not fill the global cap: its new request replaces the oldest.
+    claude.ai retrying does not get blocked either."""
     client = register(provider)
     urls = []
     for _ in range(oauth.MAX_PENDING_PER_CLIENT + 3):
@@ -304,21 +304,21 @@ def test_pending_cap_per_client_replaces_the_oldest(provider, audit):
 
 
 def test_pending_requests_do_not_protect_unproven_clients_from_eviction(make, clock, audit):
-    """Diez clientes con una solicitud pendiente cada uno ya no llenan el tope para siempre: uno que nunca recibió
-    tokens se desaloja a los 15 min (con sus pendientes); uno con concesión, solo tras client_idle_ttl."""
+    """Ten clients with one pending request each no longer fill the cap forever: one that never received tokens is
+    evicted after 15 min (with its pending requests); one with a grant, only after client_idle_ttl."""
     provider = make(max_clients=3)
     granted = register(provider)
     tokens_for(provider, granted)
-    provider.store.revoke_all()                  # ya no tiene tokens vivos, pero sí recibió: no es "nuevo"
+    provider.store.revoke_all()                  # no live tokens any more, but it did receive some: not "new"
     squatters = []
     for _ in range(2):
         clock.advance(1)
         squatters.append(register(provider))
         run(provider.authorize, squatters[-1], params(pkce()[1]))
     with pytest.raises(RegistrationError):
-        run(provider.register_client, client_info())                  # recién registrados: aún no
+        run(provider.register_client, client_info())                  # just registered: not yet
     clock.advance(oauth.UNPROVEN_CLIENT_TTL + 1)
-    newcomer = register(provider)                                      # desaloja al squatter más viejo
+    newcomer = register(provider)                                      # evicts the oldest squatter
     assert run(provider.get_client, squatters[0].client_id) is None
     assert all(p["client_id"] != squatters[0].client_id for p in provider.pending.values())
     assert run(provider.get_client, granted.client_id) is not None and newcomer is not None
@@ -338,7 +338,7 @@ def test_consent_csrf_and_deny(provider):
     q = parse_qs(urlsplit(redirect).query)
     assert q == {"error": ["access_denied"], "state": ["xyz"]}
     assert provider.poll_decision(wait_token(url))[0] == "done"
-    with pytest.raises(PermissionError):  # la transacción ya no existe
+    with pytest.raises(PermissionError):  # the transaction no longer exists
         provider.complete_consent(txn, pend["csrf"], True)
 
 
@@ -352,7 +352,7 @@ def test_consent_for_deleted_client_issues_nothing(provider, store_path):
     assert json.loads(store_path.read_text())["codes"] == {}
 
 
-# ---------------------------------------------------------------- códigos y tokens
+# ---------------------------------------------------------------- codes and tokens
 
 
 def test_full_flow_refresh_rotation_and_reuse_detection(provider, audit):
@@ -366,10 +366,10 @@ def test_full_flow_refresh_rotation_and_reuse_detection(provider, audit):
     assert rt is not None and rt.resource == RESOURCE
     tok2 = run(provider.exchange_refresh_token, client, rt, [])
     assert tok2.refresh_token != tok.refresh_token and tok2.access_token != tok.access_token
-    assert run(provider.load_access_token, tok.access_token) is None  # el access anterior muere con la rotación
+    assert run(provider.load_access_token, tok.access_token) is None  # the previous access token dies with the rotation
     assert run(provider.load_access_token, tok2.access_token) is not None
 
-    # Un atacante presenta el refresh viejo (ya rotado): se revoca TODA la concesión.
+    # An attacker presents the old (already rotated) refresh: the WHOLE grant is revoked.
     assert run(provider.load_refresh_token, client, tok.refresh_token) is None
     assert run(provider.load_access_token, tok2.access_token) is None
     assert run(provider.load_refresh_token, client, tok2.refresh_token) is None
@@ -377,7 +377,7 @@ def test_full_flow_refresh_rotation_and_reuse_detection(provider, audit):
 
 
 def test_reuse_detected_at_exchange_too(provider, audit):
-    """Carrera/robo: dos canjes con el mismo RefreshToken ya cargado. El segundo revoca la concesión."""
+    """Race/theft: two exchanges with the same already-loaded RefreshToken. The second revokes the grant."""
     client = register(provider)
     tok, _ = tokens_for(provider, client)
     rt = run(provider.load_refresh_token, client, tok.refresh_token)
@@ -395,7 +395,7 @@ def test_reuse_does_not_touch_other_grants(provider):
     tok_b, _ = tokens_for(provider, client)
     rt = run(provider.load_refresh_token, client, tok_a.refresh_token)
     run(provider.exchange_refresh_token, client, rt, [])
-    run(provider.load_refresh_token, client, tok_a.refresh_token)  # reuso en la concesión A
+    run(provider.load_refresh_token, client, tok_a.refresh_token)  # reuse in grant A
     assert run(provider.load_access_token, tok_b.access_token) is not None
     assert run(provider.load_refresh_token, client, tok_b.refresh_token) is not None
 
@@ -406,8 +406,8 @@ def test_code_single_use_and_reuse_revokes(provider, audit):
     ac = run(provider.load_authorization_code, client, code)
     assert ac.resource == RESOURCE and str(ac.redirect_uri) == CB
     tok = run(provider.exchange_authorization_code, client, ac)
-    assert run(provider.load_authorization_code, client, code) is None  # ya no existe...
-    assert run(provider.load_access_token, tok.access_token) is None  # ...y su reuso revoca lo que emitió
+    assert run(provider.load_authorization_code, client, code) is None  # it no longer exists...
+    assert run(provider.load_access_token, tok.access_token) is None  # ...and its reuse revokes what it issued
     assert {"event": "oauth.code_reuse", "client": client.client_id[:8], "reason": "grant_revoked"} in audit.records
     with pytest.raises(TokenError):
         run(provider.exchange_authorization_code, client, ac)
@@ -419,7 +419,7 @@ def test_code_bound_to_client_redirect_challenge_and_resource(provider, make):
     code, _ = approve(provider, client)
     assert run(provider.load_authorization_code, other, code) is None
     ac = run(provider.load_authorization_code, client, code)
-    with pytest.raises(TokenError):  # otro cliente presentando el código: se quema
+    with pytest.raises(TokenError):  # another client presenting the code: it is burned
         run(provider.exchange_authorization_code, other, ac.model_copy(update={"client_id": other.client_id}))
     assert run(provider.load_authorization_code, client, code) is None
 
@@ -430,9 +430,9 @@ def test_code_bound_to_client_redirect_challenge_and_resource(provider, make):
             run(provider.exchange_authorization_code, client, ac.model_copy(update=tamper))
 
     code, _ = approve(provider, client)
-    moved = make(resource_url="https://diego-os.example.ts.net/otro/mcp")
+    moved = make(resource_url="https://diego-os.example.ts.net/other/mcp")
     ac = run(moved.load_authorization_code, client, code)
-    with pytest.raises(TokenError):  # el código se emitió para otro resource
+    with pytest.raises(TokenError):  # the code was issued for another resource
         run(moved.exchange_authorization_code, client, ac)
 
 
@@ -449,19 +449,19 @@ def test_expired_code_and_tokens_rejected(provider, clock):
     clock.advance(2)
     assert run(provider.load_access_token, tok.access_token) is None
     assert run(provider.load_refresh_token, client, tok.refresh_token) is not None
-    clock.advance(30 * 86400 - 3601)                                   # 30 días después de emitido: aún vive…
+    clock.advance(30 * 86400 - 3601)                                   # 30 days after issuance: still alive…
     assert run(provider.load_refresh_token, client, tok.refresh_token) is not None
-    clock.now = oauth._ceil(issued + 30 * 86400, 86400)                # …hasta el fin de ese día (expiración gruesa)
+    clock.now = oauth._ceil(issued + 30 * 86400, 86400)                # …until the end of that day (coarse expiry)
     assert run(provider.load_refresh_token, client, tok.refresh_token) is None
 
 
 def test_access_token_resource_mismatch(provider, make, store_path):
     client = register(provider)
     tok, _ = tokens_for(provider, client)
-    moved = make(resource_url="https://diego-os.example.ts.net/otro/mcp")
+    moved = make(resource_url="https://diego-os.example.ts.net/other/mcp")
     assert run(moved.load_access_token, tok.access_token) is None
     assert run(moved.load_refresh_token, client, tok.refresh_token) is None
-    # Registro alterado a mano en el almacén: tampoco pasa.
+    # Record altered by hand in the store: does not pass either.
     data = json.loads(store_path.read_text())
     for rec in data["access"].values():
         rec["resource"] = "https://evil.example/mcp"
@@ -489,7 +489,7 @@ def test_identity_assertion_unsupported(provider):
     assert exc.value.error == "unsupported_grant_type"
 
 
-# ---------------------------------------------------------------- almacén
+# ---------------------------------------------------------------- store
 
 
 def test_store_has_only_hashes(provider, store_path):
@@ -504,7 +504,7 @@ def test_store_has_only_hashes(provider, store_path):
                     wait_token(pending_url), "SENTINEL-STATE-123"]
     for value in secrets_seen:
         assert value.encode() not in raw, value
-    assert oauth.h(tok2.access_token).encode() in raw  # lo que sí está es el hash
+    assert oauth.h(tok2.access_token).encode() in raw  # what is there is the hash
 
 
 def test_store_modes(store_path):
@@ -515,7 +515,7 @@ def test_store_modes(store_path):
         d["clients"]["x"] = {"info": {}, "created_at": 1}
     assert stat.S_IMODE(os.stat(store_path).st_mode) == 0o600
     assert stat.S_IMODE(os.stat(s.lock_path).st_mode) == 0o600
-    os.chmod(store_path, 0o644)  # aunque alguien lo abra, la siguiente escritura lo deja en 0600
+    os.chmod(store_path, 0o644)  # even if someone opens it up, the next write puts it back to 0600
     with s.edit():
         pass
     assert stat.S_IMODE(os.stat(store_path).st_mode) == 0o600
@@ -554,7 +554,7 @@ def test_store_prunes_expired_and_corrupt_is_empty(store_path, clock):
 
 def test_store_cli_helpers(provider, store_path):
     client = register(provider, client_name="Claude")
-    other = register(provider, client_name="Otro", redirect_uris=[CLAUDE_REDIRECT_URIS[1]])
+    other = register(provider, client_name="Other", redirect_uris=[CLAUDE_REDIRECT_URIS[1]])
     tok, _ = tokens_for(provider, client)
     tokens_for(provider, client)
     listed = provider.store.list_clients()
@@ -573,10 +573,10 @@ def test_store_cli_helpers(provider, store_path):
     tokens_for(provider, other)
     counts = provider.store.revoke_all()
     assert counts == {"codes": 0, "access": 1, "refresh": 1}
-    assert run(provider.get_client, other.client_id) is not None  # revoke_all no borra clientes
+    assert run(provider.get_client, other.client_id) is not None  # revoke_all does not delete clients
 
 
-# ---------------------------------------------------------------- auditoría
+# ---------------------------------------------------------------- audit
 
 
 def test_audit_fields_are_minimal(provider, audit):
@@ -612,11 +612,11 @@ def test_audit_failure_fails_closed(store_path, clock):
     bad.pending[txn] = p
     with pytest.raises(RuntimeError):
         bad.complete_consent(txn, pend["csrf"], True)
-    assert bad.results == {}  # el código no se entrega a nadie
+    assert bad.results == {}  # the code is delivered to nobody
 
 
 class FailingOnce:
-    """Hook de auditoría que falla (como AuditUnavailable con age caído) en los eventos pedidos, una sola vez."""
+    """Audit hook that fails (like AuditUnavailable with age down) on the requested events, once."""
 
     def __init__(self, *events):
         self.events, self.records = set(events), []
@@ -629,8 +629,9 @@ class FailingOnce:
 
 
 def test_seal_failure_during_refresh_keeps_the_old_refresh_usable(store_path, clock):
-    """Si el sello de "token_refreshed" falla, NADA de la rotación se guarda: el reintento de claude.ai con el mismo
-    refresh funciona (antes, el refresh ya estaba en `rotated`, el reintento parecía reuso y revocaba todo)."""
+    """If the "token_refreshed" seal fails, NOTHING of the rotation is saved: claude.ai's retry with the same
+    refresh works (before, the refresh was already in `rotated`, the retry looked like reuse and revoked
+    everything)."""
     hook = FailingOnce("oauth.token_refreshed")
     provider = OAuthProvider(Store(store_path, clock=clock), PUBLIC, audit=hook, clock=clock)
     client = register(provider)
@@ -639,8 +640,8 @@ def test_seal_failure_during_refresh_keeps_the_old_refresh_usable(store_path, cl
     rt = run(provider.load_refresh_token, client, tok.refresh_token)
     with pytest.raises(RuntimeError):
         run(provider.exchange_refresh_token, client, rt, [])
-    assert json.loads(store_path.read_text()) == before                    # ni rotación ni tokens nuevos
-    assert run(provider.load_access_token, tok.access_token) is not None   # el access anterior sigue
+    assert json.loads(store_path.read_text()) == before                    # no rotation and no new tokens
+    assert run(provider.load_access_token, tok.access_token) is not None   # the previous access token still works
     retry = run(provider.load_refresh_token, client, tok.refresh_token)
     tok2 = run(provider.exchange_refresh_token, client, retry, [])
     assert run(provider.load_access_token, tok2.access_token) is not None
@@ -678,9 +679,9 @@ def test_seal_failure_during_registration_and_approval_stores_nothing(store_path
 
 
 def test_store_keeps_no_usage_timeline(provider, clock, store_path):
-    """oauth.json no debe delatar cuándo se usó el conector: refrescos a +1 h, +2 h, +5 h, +9 h y +26 h dejan
-    rotados con UNA misma expiración (la de la concesión), un refresh con expiración en múltiplo del día y el alta
-    del cliente por día."""
+    """oauth.json must not reveal when the connector was used: refreshes at +1 h, +2 h, +5 h, +9 h and +26 h leave
+    rotated hashes with ONE shared expiry (the grant's), a refresh expiring on a multiple of a day and the client's
+    creation time per day."""
     client = register(provider)
     tok, _ = tokens_for(provider, client)
     refresh = tok.refresh_token
@@ -693,16 +694,16 @@ def test_store_keeps_no_usage_timeline(provider, clock, store_path):
     rotated = [v["expires_at"] for v in data["rotated"].values()]
     assert len(rotated) == 5 and len(set(rotated)) == 1 and rotated[0] % 86400 == 0
     (live,) = data["refresh"].values()
-    assert live["expires_at"] == rotated[0]                          # la misma: la de la concesión
+    assert live["expires_at"] == rotated[0]                          # the same: the grant's
     assert data["clients"][client.client_id]["created_at"] % 86400 == 0
     assert data["clients"][client.client_id]["granted"] is True
-    # La detección de reuso sigue funcionando con la expiración de la concesión.
+    # Reuse detection still works with the grant's expiry.
     assert run(provider.load_refresh_token, client, tok.refresh_token) is None
     assert run(provider.load_refresh_token, client, refresh) is None
 
 
 def test_planted_or_orphan_tokens_are_refused(provider, clock):
-    """Una entrada escrita a mano en oauth.json (expiración lejana, o de un cliente que no existe) no sirve."""
+    """An entry written by hand into oauth.json (far expiry, or for a client that does not exist) does not work."""
     client = register(provider)
     tok, _ = tokens_for(provider, client)
     planted, orphan = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -726,7 +727,7 @@ def test_wait_known_has_no_side_effects(provider, clock):
     assert provider.wait_known(wait) and not provider.wait_known("nope") and not provider.wait_known("")
     txn, pend = provider.list_pending()[0]
     provider.complete_consent(txn, pend["csrf"], True)
-    assert provider.wait_known(wait) and provider.wait_known(wait)      # no consume la decisión
+    assert provider.wait_known(wait) and provider.wait_known(wait)      # does not consume the decision
     assert provider.poll_decision(wait)[0] == "done" and not provider.wait_known(wait)
 
 
@@ -742,7 +743,7 @@ def test_constructor_validation(store_path):
     assert p.resource_url == RESOURCE and p.scope == "diego-os.read"
 
 
-# ---------------------------------------------------------------- flujo HTTP con las rutas del SDK
+# ---------------------------------------------------------------- HTTP flow with the SDK routes
 
 
 def http_app(provider: OAuthProvider) -> Starlette:
@@ -756,7 +757,7 @@ def http_app(provider: OAuthProvider) -> Starlette:
         ref, wait = consent.wait_from_headers(request.headers, request.scope["query_string"])
         return consent.pending_page(provider, ref, wait, "https://approve.example/", "Diego OS MCP")
 
-    # Como el puerto público: el token de espera sale de la URL y queda en una cookie de este navegador.
+    # Like the public port: the wait token is taken out of the URL and kept in a cookie of this browser.
     return consent.WaitCookie(Starlette(routes=[*routes, Route("/pending", pending, methods=["GET"])]),
                               PUBLIC, 900)
 
@@ -798,11 +799,11 @@ def test_http_flow_through_sdk_routes(provider, audit):
     tok = http.post("/token", data=form)
     assert tok.status_code == 200, tok.text
     t1 = tok.json()
-    assert http.post("/token", data=form).json()["error"] == "invalid_grant"  # código de un solo uso
-    # ...y ese reuso revocó la concesión que emitió.
+    assert http.post("/token", data=form).json()["error"] == "invalid_grant"  # single-use code
+    # ...and that reuse revoked the grant it issued.
     assert run(provider.load_access_token, t1["access_token"]) is None
 
-    # Otra aprobación para probar refresh + reuso por HTTP.
+    # Another approval to test refresh + reuse over HTTP.
     verifier, challenge = pkce()
     r = http.get("/authorize", params={**query, "code_challenge": challenge, "resource": RESOURCE})
     pending_path = r.headers["location"].removeprefix(PUBLIC)
@@ -825,15 +826,15 @@ def test_http_flow_through_sdk_routes(provider, audit):
     assert "oauth.refresh_reuse" in audit.events() and "oauth.code_reuse" in audit.events()
 
 
-# ---------------------------------------------------------------- segunda revisión
+# ---------------------------------------------------------------- second review
 
 
 def test_rotated_refresh_hashes_are_bounded_per_grant(provider, store_path, audit):
-    """F7: cada rotación deja el hash del refresh viejo para detectar su reuso; sin tope, oauth.json crecía sin
-    límite (un refresh por hora durante 30 días → 720 hashes por concesión). Se guardan los 32 más recientes."""
+    """F7: every rotation leaves the old refresh's hash to detect its reuse; without a cap, oauth.json grew without
+    bound (one refresh per hour for 30 days -> 720 hashes per grant). The 32 most recent are kept."""
     client = register(provider)
     tok, _ = tokens_for(provider, client)
-    other, _ = tokens_for(provider, client)                             # otra concesión: no se toca
+    other, _ = tokens_for(provider, client)                             # another grant: left alone
     other_rt = run(provider.load_refresh_token, client, other.refresh_token)
     run(provider.exchange_refresh_token, client, other_rt, [])
     history = [tok.refresh_token]
@@ -844,19 +845,19 @@ def test_rotated_refresh_hashes_are_bounded_per_grant(provider, store_path, audi
     grant = data["refresh"][oauth.h(history[-1])]["grant"]
     mine = [k for k, v in data["rotated"].items() if v["grant"] == grant]
     assert len(mine) == oauth.MAX_ROTATED_PER_GRANT
-    assert mine == [oauth.h(t) for t in history[-1 - oauth.MAX_ROTATED_PER_GRANT:-1]]   # los más recientes
-    assert len(data["rotated"]) == oauth.MAX_ROTATED_PER_GRANT + 1                       # + el de la otra
-    # El más viejo ya no se reconoce como reuso (solo es inválido); uno reciente sí revoca la concesión.
+    assert mine == [oauth.h(t) for t in history[-1 - oauth.MAX_ROTATED_PER_GRANT:-1]]   # the most recent
+    assert len(data["rotated"]) == oauth.MAX_ROTATED_PER_GRANT + 1                       # + the other grant's
+    # The oldest is no longer recognized as reuse (it is just invalid); a recent one does revoke the grant.
     assert run(provider.load_refresh_token, client, history[0]) is None
     assert "oauth.refresh_reuse" not in audit.events()
     assert run(provider.load_refresh_token, client, history[-2]) is None
     assert "oauth.refresh_reuse" in audit.events()
-    assert run(provider.load_refresh_token, client, history[-1]) is None                # concesión revocada
+    assert run(provider.load_refresh_token, client, history[-1]) is None                # grant revoked
 
 
 def test_store_and_seal_never_run_on_the_event_loop(store_path, clock):
-    """SEAL-LOOP-7: cada método async del proveedor corre su cuerpo (flock del almacén + sello) en un hilo de
-    trabajo; antes, age (ms, hasta 10 s si se cuelga) y el flock bloqueaban TODAS las conexiones."""
+    """SEAL-LOOP-7: every async provider method runs its body (store flock + seal) in a worker thread; before, age
+    (ms, up to 10 s if it hangs) and the flock blocked ALL connections."""
     import asyncio
 
     on_loop: list[tuple[str, bool]] = []
@@ -881,7 +882,7 @@ def test_store_and_seal_never_run_on_the_event_loop(store_path, clock):
             await provider.authorize(client, params(pkce()[1]))
             with pytest.raises(AuthorizeError):
                 await provider.authorize(client, params(pkce()[1], resource=None))
-            # Lo síncrono, como lo llama la página de aprobación: en un hilo.
+            # The sync parts, as the approval page calls them: in a thread.
             txn, pend = (await anyio.to_thread.run_sync(provider.list_pending))[-1]
             url = await anyio.to_thread.run_sync(provider.complete_consent, txn, pend["csrf"], True)
             code = parse_qs(urlsplit(url).query)["code"][0]
@@ -911,9 +912,9 @@ def _loop_here() -> bool:
 
 
 def test_a_store_lock_held_by_the_cli_does_not_stall_the_event_loop(provider, store_path):
-    """La CLI (otro proceso) toma el flock exclusivo del almacén: mientras lo tiene, el proveedor espera en un hilo
-    y el loop sigue atendiendo (antes, load_access_token esperaba el flock EN el loop). Al soltarlo, todo sigue:
-    no hay interbloqueo."""
+    """The CLI (another process) takes the store's exclusive flock: while it holds it, the provider waits in a
+    thread and the loop keeps serving (before, load_access_token waited for the flock ON the loop). Once released,
+    everything continues: no deadlock."""
     import fcntl
 
     client = register(provider)
@@ -941,7 +942,7 @@ def test_a_store_lock_held_by_the_cli_does_not_stall_the_event_loop(provider, st
 
                 tg.start_soon(load)
                 await anyio.sleep(0.3)
-                assert ticks >= 10 and result == []          # el loop corre; la lectura espera el flock
+                assert ticks >= 10 and result == []          # the loop runs; the read waits for the flock
                 fcntl.flock(fd, fcntl.LOCK_UN)
                 with anyio.fail_after(5):
                     while not result:

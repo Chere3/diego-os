@@ -12,7 +12,7 @@ python3.12 -m venv .venv
 DIEGO_OS_TEST_ADMIN_DSN=postgresql://postgres:…@127.0.0.1:5432/postgres .venv/bin/pytest   # or reuse a server
 ```
 
-To see your change in the dashboard, run `.venv/bin/python scripts/demo.py`. For the dashboard source, use `cd web && npm ci && npm run dev`. `npm run build` writes into `src/diego_os/ui/`, and the built files are committed.
+To see your change in the dashboard, run `.venv/bin/python scripts/demo.py` (synthetic data on `127.0.0.1:18994`). For the dashboard source, use `cd web && npm ci && npm run dev`. `npm run build` writes into `src/diego_os/ui/`, and the built files are committed.
 
 ## Rules the code keeps
 
@@ -27,4 +27,4 @@ To see your change in the dashboard, run `.venv/bin/python scripts/demo.py`. For
 
 - Python 3.12, `ruff` (line length 110). Type hints on public functions.
 - Commit messages: `area: what changed` (for example `gateway: bound IMAP folder names`).
-- The design docs in `docs/diego-os/` are in Spanish. New docs may be in either language.
+- Docs are in English. Design docs go in `docs/diego-os/`, numbered.

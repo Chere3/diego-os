@@ -1,11 +1,11 @@
-"""Mecanismos "imap-proxy" (proton) y "external-file" (money) de gateway/attest.py.
+"""The "imap-proxy" (proton) and "external-file" (money) mechanisms of gateway/attest.py.
 
-- imap-proxy: el resultado con un proxy FALSO (solo channel_report) y, de punta a punta, con el proxy REAL, el
-  lanzador REAL (readonly_stdio.py con Landlock y sin TCP) y el Bridge falso de tests/test_imap_proxy.py (STARTTLS con
-  certificados de prueba de una carpeta temporal): needs_landlock + openssl.
-- external-file: archivos escritos aquí con el esquema exacto de gateway/attest_file.py.
+- imap-proxy: the result with a FAKE proxy (only channel_report) and, end to end, with the REAL proxy, the REAL
+  launcher (readonly_stdio.py with Landlock and no TCP) and the fake Bridge from tests/test_imap_proxy.py (STARTTLS with
+  test certificates from a temporary folder): needs_landlock + openssl.
+- external-file: files written here with the exact schema of gateway/attest_file.py.
 
-Nada de aquí toca servicios reales, el Bridge real ni la bitácora real (la sellada es la desechable de conftest.py).
+Nothing here touches real services, the real Bridge or the real log (the sealed one is conftest.py's throwaway).
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ SYSTEM_PYTHON = "/usr/bin/python3"
 ll = landlock.impl()
 needs_landlock = pytest.mark.skipif(ll.abi() < 6 or not Path(SYSTEM_PYTHON).exists(),
                                     reason="Landlock ABI >= 6 and /usr/bin/python3 required")
-CA = "/nonexistent/diego-os-test/ca.pem"          # solo tiene que ser absoluta (el proxy falso no la abre)
+CA = "/nonexistent/diego-os-test/ca.pem"          # only has to be absolute (the fake proxy does not open it)
 
 
 @pytest.fixture()
@@ -78,7 +78,7 @@ def alive(pid: int) -> bool:
 
 def mail_args(*, connect: str = "none", extra: tuple[str, ...] = (), launcher: Path = READONLY,
               module: str = "fakeproton.server", reads: tuple[str, ...] = ("/usr",)) -> list[str]:
-    """Como la estrofa de proton: Python de root con -I -S, sin TCP, sin D-Bus ni sockets UNIX."""
+    """Like proton's stanza: root's Python with -I -S, no TCP, no D-Bus and no UNIX sockets."""
     args = ["-I", "-S", "-B", "-W", "ignore", str(launcher), "--connect-tcp", connect, "--bind-tcp", "none",
             "--scope", "--no-udp", "--no-dbus", "--no-unix-socket", "--write", "/dev/null"]
     for path in reads:
@@ -187,12 +187,12 @@ def test_channel_env_is_the_same_on_both_sides():
     rs = landlock.readonly_impl()
     assert attest.IMAP_CHANNEL_ENV == tip.chan.ENV_CHANNEL_FD == rs.IMAP_CHANNEL_ENV == "DIEGO_OS_IMAP_CHANNEL_FD"
     assert rs.IMAP_BRIDGE_PORTS == (1143, 1025)
-    # El canal va por entorno: el parser del lanzador (y por lo tanto la política que deriva el gateway) no cambia.
+    # The channel goes through the environment: the launcher's parser (so the gateway's derived policy) is unchanged.
     spec = attest.launcher_spec([SYSTEM_PYTHON, *mail_args()])
     assert spec is not None and spec.kind == "readonly_stdio" and spec.policy.connect == frozenset()
 
 
-# ------------------------------------------------------------------------------------------------ imap-proxy (falso)
+# ------------------------------------------------------------------------------------------------ imap-proxy (fake)
 
 def report(*, probe_ok=False, tls=False, checked=True, anomalies=0, open_=True, error=None, refused=24, sessions=0,
            refusals=0) -> dict:
@@ -206,7 +206,7 @@ PASSED = report(probe_ok=True, tls=True)
 
 
 class FakeProxy:
-    """Lo que el mecanismo usa del proxy, con canales REALES (socketpair) para ver cuándo el padre suelta su copia."""
+    """What the mechanism uses from the proxy, with REAL channels (socketpair) to see when the parent drops its copy."""
 
     def __init__(self) -> None:
         self.reports: dict[str, dict] = {}
@@ -235,7 +235,7 @@ class FakeProxy:
             sock.close()
 
     def eof(self, cid: str, timeout: float = 5.0) -> bool:
-        """True si ya nadie tiene el otro extremo (ni el padre ni un hijo)."""
+        """True if nobody holds the other end anymore (neither the parent nor a child)."""
         sock = self.peers[cid]
         sock.settimeout(timeout)
         try:
@@ -267,15 +267,15 @@ def test_imap_outcome_follows_only_the_current_channel(tmp_path, closing):
     assert checks == {"child_tcp": "none", "channel": "open", "probe": {"result": "passed", "refused": 24},
                       "upstream_tls": "pinned", "anomalies": 0, "sessions": 0, "refusals": 0,
                       "last_error_class": None}
-    # Un hijo nuevo = un canal nuevo: el resultado del viejo (aunque haya pasado) ya no cuenta.
+    # A new child = a new channel: the old one's result (even if it passed) no longer counts.
     second = mech.prepare()
     assert second.cid == "c2" and mech.outcome().reason == "no_child_probe"
-    first.closed()                                       # el viejo se cierra después: no toca al actual
+    first.closed()                                       # the old one closes later: it does not touch the current one
     assert fake.closed == ["c1"] and mech.outcome().reason == "no_child_probe"
     fake.reports["c2"] = PASSED
     assert mech.outcome().state == "ok"
     second.started(None)
-    second.closed()                                      # el actual pasó y se cerró: no corre nada atestiguado
+    second.closed()                                      # current one passed and closed: nothing attested runs
     assert mech.outcome() == attest.NOT_RUNNING and fake.closed == ["c1", "c2"]
 
 
@@ -297,11 +297,11 @@ def test_imap_failures_fail_closed_and_stay_until_a_new_child(tmp_path, closing,
     expected = f"check_failed:imap-proxy.{reason.removeprefix('check_failed:')}" if reason.startswith(
         "check_failed:") else reason
     assert att.state() == ("failed", expected)
-    assert mech.due()                                    # require: se corta en el próximo tools/list/gateway_status
+    assert mech.due()                                    # require: cut off at the next tools/list/gateway_status
     spawn.closed()
     kept = mech.outcome()
-    assert (kept.state, kept.reason) == ("failed", reason) and not mech.due()      # se queda, sin hijo que cortar
-    mech.prepare()                                       # el siguiente hijo empieza limpio
+    assert (kept.state, kept.reason) == ("failed", reason) and not mech.due()      # it stays, with no child to cut off
+    mech.prepare()                                       # the next child starts clean
     assert (mech.outcome().state, mech.outcome().reason) == ("pending", "no_child_probe")
 
 
@@ -356,24 +356,25 @@ for line in sys.stdin:
 
 
 def test_the_parent_always_drops_its_copy_of_the_channel(tmp_path, closing):
-    """El fd va SOLO por entorno + pass_fds (argv = command) y el padre cierra su copia después del Popen: si no, el
-    proxy nunca vería EOF cuando el hijo muere. También si el Popen falla o si otro mecanismo rechaza al hijo."""
+    """The fd goes ONLY through the environment + pass_fds (argv = command) and the parent closes its copy after
+    Popen: otherwise the proxy would never see EOF when the child dies. Also if Popen fails or another mechanism
+    rejects the child."""
     _att, mech, fake = mail_mechanism(tmp_path)
     closing(fake)
     transport = StdioTransport([sys.executable, "-c", CHANNEL_CHILD, "arg"], env={"PATH": "/usr/bin"}, timeout=10,
                                spawn_hook=mech.spawn_hook())
     _, raw = transport({"jsonrpc": "2.0", "id": 1, "method": "x"}, {})
     assert json.loads(raw)["result"] == {"fd_ok": True, "argv": ["arg"], "env": ["DIEGO_OS_IMAP_CHANNEL_FD"]}
-    assert not fake.eof("c1", timeout=0.3)               # el hijo vivo todavía lo tiene
+    assert not fake.eof("c1", timeout=0.3)               # the live child still holds it
     transport.close()
-    assert fake.eof("c1") and fake.closed == ["c1"]      # el hijo salió y el padre ya no tenía copia
-    # Popen falla: el canal se suelta igual (abandon).
+    assert fake.eof("c1") and fake.closed == ["c1"]      # the child exited and the parent no longer had a copy
+    # Popen fails: the channel is dropped anyway (abandon).
     broken = StdioTransport([str(tmp_path / "missing-binary")], spawn_hook=mech.spawn_hook())
     with pytest.raises(McpError):
         broken({"jsonrpc": "2.0", "id": 1, "method": "x"}, {})
     assert fake.eof("c2") and fake.closed == ["c1", "c2"]
 
-    # Otro mecanismo rechaza al hijo en started(): el canal también se suelta (y el hijo se mata).
+    # Another mechanism rejects the child in started(): the channel is dropped too (and the child is killed).
     class Refuses:
         def __init__(self):
             self.env: dict[str, str] = {}
@@ -409,7 +410,7 @@ def test_a_part_that_cannot_be_prepared_abandons_the_others(tmp_path, closing):
 
     with pytest.raises(McpError):
         attest._CombinedHook([mech, Broken()]).prepare()
-    assert fake.eof("c1") and fake.closed == ["c1"]      # el canal ya abierto se soltó
+    assert fake.eof("c1") and fake.closed == ["c1"]      # the channel already open was dropped
 
 
 def test_the_proxy_and_its_thread_are_created_lazily(tmp_path, closing):
@@ -417,11 +418,11 @@ def test_the_proxy_and_its_thread_are_created_lazily(tmp_path, closing):
     gw = Gateway(load(write_config(tmp_path, mail_stanza())))
     closing(gw)
     mech = next(m for m in gw.remotes["mail"].attestation.mechanisms if m.name == "imap-proxy")
-    assert mech._proxy is None                            # construir el gateway no crea nada
+    assert mech._proxy is None                            # building the gateway creates nothing
     mech = attest.ImapProxyMechanism(cfg, canary_dir=tmp_path)
     proxy = mech._proxy_instance()
     assert proxy._thread is None and proxy.upstream == ("127.0.0.1", 1143) and proxy.ca_file == CA
-    spawn = mech.prepare()                                # el hilo nace con el primer canal
+    spawn = mech.prepare()                                # the thread starts with the first channel
     assert proxy._thread is not None and proxy._thread.is_alive()
     thread = proxy._thread
     spawn.closed()
@@ -438,18 +439,18 @@ def test_refusals_reach_the_sealed_audit_without_blocking(tmp_path, closing, aud
     mech._audit = relay
     mech._audit_refused("imap_refused", "UID STORE")
     mech._audit_refused("imap_refused", "SELECT")
-    mech._audit_refused("imap_refused", "uid store; DROP")          # fuera del vocabulario: UNKNOWN
-    mech._audit_refused("something_else", "SELECT")                 # evento desconocido: nada
-    # Las repetidas de un verbo en un canal: UN registro con la cuenta (IMAP-3), mismo nombre de herramienta.
+    mech._audit_refused("imap_refused", "uid store; DROP")          # outside the vocabulary: UNKNOWN
+    mech._audit_refused("something_else", "SELECT")                 # unknown event: nothing
+    # Repeats of a verb on a channel: ONE record with the count (IMAP-3), same tool name.
     mech._audit_refused("imap_refused_repeated", "UID STORE", 41)
-    mech._audit_refused("imap_refused_repeated", "SELECT", "41; DROP")  # cuenta que no es entero: invalid
+    mech._audit_refused("imap_refused_repeated", "SELECT", "41; DROP")  # count that is not an integer: invalid
     relay.close()
     records = audit_keys.records(tmp_path / "audit.sealed")
     assert [(r["tool"], r["outcome"], r["via"]) for r in records] == [
         ("mail.imap_refused:UID_STORE", "refused", "remote"), ("mail.imap_refused:SELECT", "refused", "remote"),
         ("mail.imap_refused:UNKNOWN", "refused", "remote"), ("mail.imap_refused:UID_STORE", "repeated:41", "remote"),
         ("mail.imap_refused:SELECT", "repeated:invalid", "remote")]
-    # Nunca bloquea a quien llama: con quien sella atascado y la cola llena, se cuenta y se descarta.
+    # Never blocks the caller: with the sealer stuck and the queue full, it is counted and dropped.
     gate = threading.Event()
     stuck = AuditRelay(lambda *a: gate.wait(10), maxsize=2)
     start = time.monotonic()
@@ -493,7 +494,7 @@ def test_external_file_is_pending_until_the_bearer_is_read(tmp_path):
     mech = att.mechanisms[0]
     assert att.state() == ("pending", "not_checked_yet") and not att.needs_refresh()
     att.ensure_fresh()
-    mech.refresh()                                       # sin bearer leído no hay nada que ligar
+    mech.refresh()                                       # with no bearer read there is nothing to bind
     assert att.state() == ("pending", "not_checked_yet")
     att.bearer_read(attest.bearer_token_id("4|SECRET-TOKEN-VALUE"))
     assert att.state() == ("ok", None) and att.ok
@@ -501,7 +502,7 @@ def test_external_file_is_pending_until_the_bearer_is_read(tmp_path):
     assert {c["name"]: (c["ok"], c["observed"]) for c in data["checks"]} == {
         "external-file.file": (True, "ok"), "external-file.binding": (True, "ok"),
         "external-file.token_scope": (True, "ok"), "external-file.database": (True, "ok")}
-    assert data["age_seconds"] == 3600                   # la edad es la del archivo, no la de la lectura
+    assert data["age_seconds"] == 3600                   # the age is the file's, not the read's
     assert data["checked_at"] == (NOW - timedelta(hours=1)).astimezone(dos_config.TZ).isoformat(timespec="seconds")
     assert "SECRET" not in json.dumps(data)
 
@@ -536,7 +537,7 @@ def test_external_file_fails_closed(tmp_path, prepare, bearer, check, observed):
     assert (state, reason) == ("failed", f"check_failed:external-file.{check}") and not att.ok
     checks = checks_of({"attestation": att.status()})
     assert checks[f"external-file.{check}"]["observed"] == observed and not checks[f"external-file.{check}"]["ok"]
-    assert not att.blocked                               # money no es obligatoria: honesto, sin cortar
+    assert not att.blocked                               # money is not required: honest, not cut off
 
 
 def test_external_file_never_shows_file_text_or_secrets(tmp_path):
@@ -571,11 +572,11 @@ def test_external_file_is_reread_and_expires_with_the_file(tmp_path):
     att.bearer_read(4)
     assert att.state() == ("failed", "check_failed:external-file.database") and not att.needs_refresh()
     write_doc(path, good_doc(checked_at=(NOW - timedelta(seconds=28000)).isoformat()))   # fase 2 hecha
-    clock[0] += attest.EXTERNAL_FILE_RELOAD_SECONDS                                      # se relee cada minuto
+    clock[0] += attest.EXTERNAL_FILE_RELOAD_SECONDS                                      # reread every minute
     assert att.needs_refresh()
     att.ensure_fresh()
     assert att.state() == ("ok", None) and att.status()["age_seconds"] == 28060
-    clock[0] += 900                                     # el ARCHIVO venció (28 960 s > 28 800): ya no cuenta
+    clock[0] += 900                                     # the FILE expired (28 960 s > 28 800): it no longer counts
     assert att.state() == ("stale", "stale") and att.needs_refresh()
     att.ensure_fresh()
     assert att.state() == ("failed", "check_failed:external-file.file")
@@ -596,9 +597,9 @@ def test_an_error_while_loading_fails_closed(tmp_path, monkeypatch):
 
 
 def test_http_money_is_bound_to_its_bearer_id_through_the_gateway(tmp_path, closing, audit_keys):
-    """De punta a punta por el gateway (transporte HTTP falso): pending hasta leer el bearer; después, ligado a la
-    url y al id del token. database "not_enforced" = attested_read_only false con un motivo preciso, y money se sigue
-    publicando (no es obligatoria). Nada del bearer sale en el estado ni en la bitácora."""
+    """End to end through the gateway (fake HTTP transport): pending until the bearer is read; then, bound to the
+    url and the token id. database "not_enforced" = attested_read_only false with a precise reason, and money is still
+    published (it is not required). Nothing from the bearer shows up in the status or the log."""
     path = write_doc(tmp_path / "money.json", fail_layer(
         good_doc(checked_at=(datetime.now(UTC) - timedelta(hours=1)).isoformat(timespec="seconds")),
         "database", "not_enforced: app user has ALL PRIVILEGES"))
@@ -617,7 +618,7 @@ def test_http_money_is_bound_to_its_bearer_id_through_the_gateway(tmp_path, clos
     assert not error and payload["accounts"] == []
     write_doc(path, good_doc(checked_at=(datetime.now(UTC) - timedelta(minutes=5)).isoformat(timespec="seconds")))
     mech = gw.remotes["money"].attestation.mechanisms[0]
-    mech._loaded -= attest.EXTERNAL_FILE_RELOAD_SECONDS                   # ya toca releer
+    mech._loaded -= attest.EXTERNAL_FILE_RELOAD_SECONDS                   # time to reread
     assert status(gw, "money")["attested_read_only"] is True              # gateway_status relee
     text = json.dumps(status(gw, "money"))
     assert "tok-SECRET" not in text and "SECRET" not in text
@@ -649,26 +650,26 @@ def test_deploy_stanzas_wire_both_mechanisms():
     assert proton.imap_proxy is not None and proton.imap_proxy.upstream == "127.0.0.1:1143"
     assert proton.imap_proxy.ca_file == "/home/user/.config/himalaya/proton-bridge-tls/cert.pem"
     spec = attest.launcher_spec(proton.command)
-    # Sin TCP y, desde ATT-2, sin D-Bus ni sockets UNIX (su lanzador lee el keyring antes de la capa).
+    # No TCP and, since ATT-2, no D-Bus or UNIX sockets (its launcher reads the keyring before the layer).
     assert spec is not None and spec.policy.connect == frozenset() and spec.policy.no_unix and spec.attest
     assert spec.policy.no_dbus and dict(spec.extra)["prefetch_secret_tool"] == [["application", "himalaya"],
                                                                                ["account", "proton"]]
-    assert ll.declared_connect_ports(proton.command) == frozenset()           # el hijo: nada
+    assert ll.declared_connect_ports(proton.command) == frozenset()           # the child: nothing
     assert money.attestation == ("external-file",) and money.require_attestation
     assert money.attestation_file == "/home/user/.local/state/diego-os/attest/money.json"
     assert money.attestation_layers == ("token_scope", "database") and money.attestation_max_age_seconds == 28800
     assert money.url == "http://127.0.0.1:18882/mcp" and money.bearer_op_ref
-    # El verificador (deploy/money-ro) escribe ahí por omisión y corre cada 6 h (8 h de frescura le dan margen).
+    # The verifier (deploy/money-ro) writes there by default and runs every 6 h (8 h of freshness gives it slack).
     from diego_os import attest_money
 
     assert str(attest_money.DEFAULT_OUTPUT).replace(str(dos_config.HOME), "/home/user") == money.attestation_file
 
 
 def test_the_remote_unit_mounts_the_attestation_folder_and_confine_keeps_it_readable():
-    """Dentro del unit: el bind de la carpeta (no del archivo: el verificador lo reemplaza por rename). Después de
-    confine(): la capa solo esconde el token de 1Password y ~/.config/op; --hide permite todo hermano de cada carpeta
-    que los contiene, y ~/.local (donde está el archivo) es hermano de ~/.config. 1143 sigue en la capa: ahora la usa
-    el proxy IMAP del gateway."""
+    """Inside the unit: the bind of the folder (not the file: the verifier replaces it with rename). After
+    confine(): the layer only hides the 1Password token and ~/.config/op; --hide allows every sibling of each folder
+    that contains them, and ~/.local (where the file is) is a sibling of ~/.config. 1143 stays in the layer: the
+    gateway's IMAP proxy uses it now."""
     unit = UNIT.read_text()
     assert "\nBindReadOnlyPaths=-%h/.local/state/diego-os/attest\n" in unit
     money = {s.namespace: s for s in load(DEPLOY).servers}["money"]
@@ -676,12 +677,12 @@ def test_the_remote_unit_mounts_the_attestation_folder_and_confine_keeps_it_read
     hidden = [Path(h) for h in remote_server.hidden_after_startup()]
     assert not any(target == h or h in target.parents for h in hidden)
     spine = {parent for h in hidden for parent in h.parents}
-    below = next(p for p in [target, *target.parents] if p.parent in spine)   # lo que --hide permite entero
+    below = next(p for p in [target, *target.parents] if p.parent in spine)   # what --hide allows whole
     assert below == dos_config.HOME / ".local" and below not in spine and below not in hidden
     assert str(target.parent).replace(str(dos_config.HOME), "%h") == "%h/.local/state/diego-os/attest"
 
 
-# ------------------------------------------------------------------------------------------------ de punta a punta
+# ------------------------------------------------------------------------------------------------ end to end
 
 FAKE_PROTON = r'''
 import imaplib, json, os, socket, sys
@@ -691,8 +692,8 @@ BRIDGE_PORT = int(open(os.path.join(HERE, "bridge_port")).read())
 
 
 def session():
-    conn = imaplib.IMAP4("127.0.0.1", 1143, timeout=10)     # host y puerto se ignoran: va por el canal
-    conn.starttls()                                         # el TLS fijado lo hace el proxy
+    conn = imaplib.IMAP4("127.0.0.1", 1143, timeout=10)     # host and port are ignored: it goes through the channel
+    conn.starttls()                                         # the proxy does the pinned TLS
     conn.login("usuario@example.invalid", "clave-ficticia")
     return conn
 
@@ -707,18 +708,18 @@ def list_folders():
 
 
 def peek_inbox():
-    """Un hijo COMPROMETIDO: escribe directo al socket (sin la revisión de imaplib que pone imap_channel.install)."""
+    """A COMPROMISED child: writes straight to the socket (without the imaplib check that imap_channel.install adds)."""
     conn = session()
     try:
-        conn.sock.sendall(b'x1 SELECT "INBOX"\r\n')     # SELECT (no EXAMINE): escribe \Seen; el proxy lo niega
+        conn.sock.sendall(b'x1 SELECT "INBOX"\r\n')     # SELECT (not EXAMINE): writes \Seen; the proxy refuses it
         return conn.sock.recv(4096).split(b" ")[1].decode()
     except Exception as exc:
         return type(exc).__name__
 
 
 def wild_uid():
-    """El código LEGÍTIMO con un argumento que eligió un lector: imaplib lo revisa con check_command y lo niega sin
-    mandarlo (IMAP4.error); el proxy nunca lo ve, así que no es una anomalía."""
+    """The LEGITIMATE code with an argument a reader chose: imaplib checks it with check_command and refuses it
+    without sending it (IMAP4.error); the proxy never sees it, so it is not an anomaly."""
     conn = session()
     try:
         conn.select('"INBOX"', readonly=True)
@@ -770,11 +771,11 @@ def build():
 
 @needs_landlock
 def test_a_proton_shaped_child_reads_only_through_the_proxy_end_to_end(tmp_path, closing, audit_keys):
-    """El lanzador REAL (sin TCP, Landlock, --attest) + el proxy REAL en el gateway + un Bridge falso con STARTTLS:
-    la herramienta funciona, la atestación pasa (launcher + imap-proxy), el hijo no alcanza el Bridge por TCP, y un
-    SELECT (escritura de \\Seen) se niega en el proxy, se sella en la bitácora y deja al hijo como comprometido: con
-    require_attestation se mata y el siguiente uso lo relanza y atestigua desde cero. El Bridge nunca ve un comando
-    prohibido."""
+    """The REAL launcher (no TCP, Landlock, --attest) + the REAL proxy in the gateway + a fake Bridge with STARTTLS:
+    the tool works, the attestation passes (launcher + imap-proxy), the child cannot reach the Bridge over TCP, and a
+    SELECT (a \\Seen write) is refused at the proxy, sealed in the log and marks the child as compromised: with
+    require_attestation it is killed and the next use relaunches it and attests it from scratch. The Bridge never sees
+    a forbidden command."""
     audit_keys.require()
     (tmp_path / "certs").mkdir()
     certs = tip.make_certs(tmp_path / "certs")
@@ -802,25 +803,25 @@ def test_a_proton_shaped_child_reads_only_through_the_proxy_end_to_end(tmp_path,
         error, folders = call(gw, "mail.list_folders")
         assert not error and folders == ["INBOX", "Folders/Caja ficticia"]
         error, direct = call(gw, "mail.direct_tcp")
-        assert not error and direct == 13                                   # EACCES: el hijo no tiene TCP
+        assert not error and direct == 13                                   # EACCES: the child has no TCP
         assert checks_of(status(gw, "mail"))["imap-proxy.sessions"]["observed"] == 1
-        # Un uid fuera de rango por el código legítimo: el hijo lo niega antes de mandarlo; ni negativa ni anomalía.
+        # An out-of-range uid from legitimate code: the child refuses it before sending; no refusal, no anomaly.
         error, outcome = call(gw, "mail.wild_uid")
         assert not error and outcome == "refused_locally"
         data = status(gw, "mail")
         assert data["attested_read_only"] is True and checks_of(data)["imap-proxy.anomalies"]["observed"] == 0
         assert checks_of(data)["imap-proxy.refusals"]["observed"] == 0
-        # Una escritura (SELECT marca \Seen) desde un hijo comprometido (directo al socket): el proxy la niega, la sella
-        # y el canal queda comprometido.
+        # A write (SELECT sets \Seen) from a compromised child (straight to the socket): the proxy refuses it, seals it
+        # and the channel is marked compromised.
         error, outcome = call(gw, "mail.peek_inbox")
         assert not error and outcome in ("NO", "abort", "error")
         remote = gw.remotes["mail"]
         assert remote.attestation.state() == ("failed", "check_failed:imap-proxy.anomalies")
-        data = status(gw, "mail")                                           # lo corta sin esperar otra llamada
+        data = status(gw, "mail")                                           # cut off without waiting for another call
         assert data["attested_read_only"] is False and data["listed_tools"] == []
         assert data["excluded"]["list_folders"] == "attestation_failed"
         assert wait_until(lambda: not alive(first_pid))
-        error, folders = call(gw, "mail.list_folders")                     # el siguiente uso: hijo y canal nuevos
+        error, folders = call(gw, "mail.list_folders")                     # the next use: new child and channel
         assert not error and folders == ["INBOX", "Folders/Caja ficticia"]
         data = status(gw, "mail")
         assert data["attested_read_only"] is True and checks_of(data)["launcher.pid"]["observed"] != first_pid
@@ -831,8 +832,8 @@ def test_a_proton_shaped_child_reads_only_through_the_proxy_end_to_end(tmp_path,
     tip.assert_bridge_clean(bridge)
     sent = [tip._verb(line) for line in bridge.lines()]
     assert "SELECT" not in sent and "LOGIN" in sent and "LIST" in sent
-    assert not [line for line in bridge.lines() if b"4294967296" in line]     # el uid fuera de rango nunca salió
-    # La primera conexión al Bridge es la prueba del primer hijo: solo NOOP y LOGOUT después del STARTTLS.
+    assert not [line for line in bridge.lines() if b"4294967296" in line]     # the out-of-range uid never went out
+    # The first connection to the Bridge is the first child's probe: only NOOP and LOGOUT after STARTTLS.
     assert [tip._verb(line) for line in bridge.connections[0].post_tls] == ["NOOP", "LOGOUT"]
     records = [r for r in audit_keys.records(tmp_path / AUDIT) if r["tool"].startswith("mail.imap_refused")]
     assert [(r["tool"], r["outcome"]) for r in records] == [("mail.imap_refused:SELECT", "refused")]

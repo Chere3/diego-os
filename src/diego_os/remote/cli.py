@@ -1,14 +1,14 @@
-"""CLI del MCP remoto: `python -m diego_os.remote <comando> [--config RUTA]` (o `diego-os-remote`).
+"""Remote MCP CLI: `python -m diego_os.remote <command> [--config PATH]` (or `diego-os-remote`).
 
-- serve: los dos puertos en un proceso (lo corre diego-os-remote.service).
-- check-config: valida y muestra lo que se publicaría (namespaces, nombres, puertos, URLs) y por qué no
-  arrancaría. Sin secretos; no arranca nada, no crea carpetas, no lee 1Password. Sale 1 si no arrancaría.
-- clients: clientes OAuth registrados (prefijo del id, nombre, hosts de redirect, alta, concesiones vivas).
-- delete-client ID: borra un cliente (id o prefijo único de ≥8) y revoca sus concesiones.
-- revoke-all: revoca todos los códigos y tokens (no los clientes). Funciona con el servicio corriendo.
+- serve: both ports in one process (run by diego-os-remote.service).
+- check-config: validates and shows what would be published (namespaces, names, ports, URLs) and why it would not
+  start. No secrets; starts nothing, creates no folders, does not read 1Password. Exits 1 if it would not start.
+- clients: registered OAuth clients (id prefix, name, redirect hosts, created, live grants).
+- delete-client ID: deletes a client (id or unique prefix of >=8) and revokes its grants.
+- revoke-all: revokes every code and token (not the clients). Works while the service is running.
 
-Las acciones sobre el almacén quedan en la bitácora sellada (si se puede sellar; si no, se hacen igual y se avisa
-en stderr: revocar nunca debe fallar por la bitácora).
+Actions on the store go to the sealed audit log (if it can be sealed; if not, they still happen and a warning goes
+to stderr: revoking must never fail because of the audit log).
 """
 
 from __future__ import annotations
@@ -108,7 +108,7 @@ def _delete_client(args: argparse.Namespace) -> int:
         return 1
     try:
         result = _store(cfg).delete_client(args.client_id)
-    except ValueError as exc:  # prefijo ambiguo
+    except ValueError as exc:  # ambiguous prefix
         print(str(exc), file=sys.stderr)
         return 1
     if result is None:
@@ -152,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     except settings.RemoteConfigError as exc:
         print(f"diego-os-remote {args.command}: invalid config: {exc}", file=sys.stderr)
         return 2
-    except Exception as exc:  # noqa: BLE001 - frontera de proceso: solo la clase (y el mensaje de ConfigError)
+    except Exception as exc:  # noqa: BLE001 - process boundary: only the class (and the ConfigError message)
         from ..gateway import ConfigError
 
         detail = f": {exc}" if isinstance(exc, ConfigError) else ""

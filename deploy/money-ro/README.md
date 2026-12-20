@@ -1,173 +1,173 @@
-# Diego Money: instancia MCP de solo lectura (fase 2). PREPARADA, NO APLICADA
+# Diego Money: read-only MCP instance (phase 2). PREPARED, NOT APPLIED
 
-Nada de esta carpeta está instalado ni corriendo. Los pasos de abajo los corre Diego, en orden. La pila principal
-(`whisper-money-diego`, `compose.private.yml`, `diego-money.service`) no se modifica en ningún paso.
+Nothing in this folder is installed or running. Diego runs the steps below, in order. The main stack
+(`whisper-money-diego`, `compose.private.yml`, `diego-money.service`) is not changed in any step.
 
-## Qué es y por qué
+## What it is and why
 
-Hoy el namespace `money` del gateway es de solo lectura por tres cosas, y ninguna está en la base:
+Today the gateway's `money` namespace is read only because of three things, and none of them is in the database:
 
-1. El token Sanctum "hermes" (id 4) solo tiene la habilidad `mcp:read`.
-2. `WriteTool::respond()` rechaza la escritura si el token no tiene `mcp:write`. Es una compuerta por herencia en
-   el código del upstream, y ese código se actualiza solo cada domingo (`diego-money-update.timer`).
-3. La allowlist del gateway, más `policy.py`.
+1. The Sanctum token "hermes" (id 4) only has the `mcp:read` ability.
+2. `WriteTool::respond()` rejects the write if the token does not have `mcp:write`. It is an inherited gate in
+   the upstream code, and that code updates itself every Sunday (`diego-money-update.timer`).
+3. The gateway allowlist, plus `policy.py`.
 
-La base de la app principal no frena nada por sí sola: su usuario puede escribir.
+The main app's database does not stop anything on its own: its user can write.
 
-La fase 2 agrega una frontera en MySQL. Es una segunda instancia con el **mismo digest** que la app principal:
+Phase 2 adds a boundary in MySQL. It is a second instance with the **same digest** as the main app:
 
-- Escucha solo en `127.0.0.1:18882`. Nunca va a Funnel ni a `tailscale serve`.
-- Se conecta a la misma MySQL con el usuario `wm_mcp_ro`, que solo tiene `SELECT` sobre la base, `UPDATE` sobre
-  dos columnas de fecha (`personal_access_tokens.last_used_at` y `updated_at`, que Sanctum escribe en cada
-  solicitud) e `INSERT` en `mcp_tool_calls` (la métrica de uso; ver paso 3).
+- It listens only on `127.0.0.1:18882`. It never goes on Funnel or `tailscale serve`.
+- It connects to the same MySQL with the user `wm_mcp_ro`, which only has `SELECT` on the database, `UPDATE` on
+  two date columns (`personal_access_tokens.last_used_at` and `updated_at`, which Sanctum writes on every
+  request) and `INSERT` on `mcp_tool_calls` (the usage metric; see step 3).
 
-Aunque el upstream rompa la compuerta, MySQL rechaza cualquier escritura (error 1142 o 1143). Esto se comprobó el
-2026-12-14 en un MySQL 8.0 desechable con `create-user.sql` tal cual:
+Even if upstream breaks the gate, MySQL rejects any write (error 1142 or 1143). This was checked on
+2026-12-14 on a throwaway MySQL 8.0 with `create-user.sql` as is:
 
-- `UPDATE` de `abilities`: 1143.
-- `INSERT`, `DELETE` y `DROP` en otras tablas: 1142.
-- `UPDATE` de `last_used_at`: funciona.
+- `UPDATE` of `abilities`: 1143.
+- `INSERT`, `DELETE` and `DROP` on other tables: 1142.
+- `UPDATE` of `last_used_at`: works.
 
-`diego-os attest money` (src/diego_os/attest_money.py) lo verifica fuera de banda y deja su resultado en
-`~/.local/state/diego-os/attest/money.json`. Revisa tres capas:
+`diego-os attest money` (src/diego_os/attest_money.py) verifies it out of band and leaves its result in
+`~/.local/state/diego-os/attest/money.json`. It checks three layers:
 
-- **binding:** la imagen y el digest, el puerto exacto y que el gateway apunte a él.
-- **token_scope:** las habilidades del token del gateway, y la compuerta revisada en el código que corre.
-- **database:** `SHOW GRANTS` por la propia conexión de la app.
+- **binding:** the image and the digest, the exact port and that the gateway points at it.
+- **token_scope:** the abilities of the gateway's token, and the gate checked in the code that is running.
+- **database:** `SHOW GRANTS` over the app's own connection.
 
-El gateway lo lee con `src/diego_os/gateway/attest_file.py:load_external_attestation` (mecanismo `external-file` de
-`src/diego_os/gateway/attest.py`; estrofa money de `deploy/gateway.toml`: `attestation_file`, capas `token_scope` y
-`database`, 8 h de frescura, ligado a la url y al id del bearer). No es obligatorio: mientras database dé
-`not_enforced`, `gateway_status` dice `attested_read_only: false` con `reason: check_failed:external-file.database` y
-money se sigue publicando. Volverlo obligatorio (`require_attestation = true`) es decisión de Diego después de la
-fase 2. Dentro de `diego-os-remote.service` la carpeta se monta de solo lectura
-(`BindReadOnlyPaths=-%h/.local/state/diego-os/attest`): tiene que existir antes de arrancar el servicio.
+The gateway reads it with `src/diego_os/gateway/attest_file.py:load_external_attestation` (`external-file` mechanism in
+`src/diego_os/gateway/attest.py`; money stanza in `deploy/gateway.toml`: `attestation_file`, layers `token_scope` and
+`database`, 8 h freshness, bound to the url and the bearer id). It is not mandatory: while database gives
+`not_enforced`, `gateway_status` says `attested_read_only: false` with `reason: check_failed:external-file.database` and
+money is still published. Making it mandatory (`require_attestation = true`) is Diego's decision after
+phase 2. Inside `diego-os-remote.service` the folder is mounted read only
+(`BindReadOnlyPaths=-%h/.local/state/diego-os/attest`): it has to exist before the service starts.
 
-## Estado medido (2026-12-14, fase 1, contra 18881)
+## Measured state (2026-12-14, phase 1, against 18881)
 
-| capa | resultado |
+| layer | result |
 |---|---|
-| binding | ok: imagen `sha256:5eecbb7f…`, solo `127.0.0.1:18881->80/tcp`, red bridge |
-| token_scope | ok: el token 4 tiene exactamente `["mcp:read"]` |
+| binding | ok: image `sha256:5eecbb7f…`, only `127.0.0.1:18881->80/tcp`, bridge network |
+| token_scope | ok: token 4 has exactly `["mcp:read"]` |
 | database | **`not_enforced: app user has ALL PRIVILEGES`** |
 
-Detalle de token_scope: la ruta `/mcp` va a `WhisperMoneyServer` con `auth:sanctum`, y `WriteTool::respond` empieza
-con el rechazo. Hay 52 herramientas registradas: 31 `WriteTool` y 21 `#[IsReadOnly]`. Ninguna sobrescribe
-`respond()`, `handle()` ni `name()`, y las 13 de la allowlist son `#[IsReadOnly]` y no `WriteTool`.
+token_scope detail: the `/mcp` route goes to `WhisperMoneyServer` with `auth:sanctum`, and `WriteTool::respond` starts
+with the rejection. There are 52 registered tools: 31 `WriteTool` and 21 `#[IsReadOnly]`. None overrides
+`respond()`, `handle()` or `name()`, and the 13 in the allowlist are `#[IsReadOnly]` and not `WriteTool`.
 
-## Archivos
+## Files
 
-| archivo | qué |
+| file | what |
 |---|---|
-| `create-user.sql` | Plantilla de `op inject` para el usuario `wm_mcp_ro@10.89.1.%` y sus `GRANT`. Se corre como root dentro de `whisper-money-diego_mysql_1`. |
-| `compose.mcp-ro.yml` | El contenedor `diego-money-mcp-ro`. Toma la imagen por digest de `compose.private.yml`. Solo `127.0.0.1:18882`, `/app/storage` en tmpfs, `no-new-privileges`, red externa `whisper-money-diego_default` y registros en un archivo propio acotado (`k8s-file`, 1 MB), no en el journal. |
-| `mcp-ro-entrypoint.sh` | Arranque montado de solo lectura. No corre `migrate` ni `passport:keys`. No genera ni imprime `APP_KEY`, no hace `config:cache` y exige `DB_USERNAME=wm_mcp_ro`, `DB_CONNECTION=mysql` y que nada más cambie la cuenta: `DB_URL`, `DATABASE_URL`, `PROD_DB_URL`, `DB_SOCKET` y `APP_CONFIG_CACHE` vacíos, sin `bootstrap/cache/config.php` y sin `.env` ni `.env.<APP_ENV>` (lo mismo que comprueba el verificador). |
-| `mcp-ro-supervisord.conf` | Solo nginx, php-fpm y redis. Sin colas, scheduler, SSR ni memcached. |
-| `mcp-ro.env.tpl` | Entorno del contenedor. Solo referencias `op://` al ítem "Diego Money MCP RO". |
-| `mcp-ro-prestart.sh` | `ExecStartPre`. Escribe el digest y el entorno renderizado en `$XDG_RUNTIME_DIR`, los dos en 0600. |
-| `diego-money-mcp-ro.service` | Unit de usuario: `up -d` y `down` con podman-compose, encola `diego-os-attest.service` al arrancar (sin esperarla), borra los archivos al detenerse. |
-| `diego-os-attest.service` / `.timer` | `diego-os attest money` cada 6 h y 5 min después de que arranca el gestor de usuario. |
-| `mcp-ro-smoke.py` | Prueba de humo: llama una vez cada herramienta de la allowlist contra 18882. Imprime solo ok/ERROR y tamaño, nunca datos. |
+| `create-user.sql` | `op inject` template for the user `wm_mcp_ro@10.89.1.%` and its `GRANT`s. Runs as root inside `whisper-money-diego_mysql_1`. |
+| `compose.mcp-ro.yml` | The `diego-money-mcp-ro` container. Takes the image by digest from `compose.private.yml`. Only `127.0.0.1:18882`, `/app/storage` on tmpfs, `no-new-privileges`, external network `whisper-money-diego_default` and logs in their own bounded file (`k8s-file`, 1 MB), not in the journal. |
+| `mcp-ro-entrypoint.sh` | Startup mounted read only. It does not run `migrate` or `passport:keys`. It does not generate or print `APP_KEY`, does not run `config:cache` and requires `DB_USERNAME=wm_mcp_ro`, `DB_CONNECTION=mysql` and that nothing else changes the account: `DB_URL`, `DATABASE_URL`, `PROD_DB_URL`, `DB_SOCKET` and `APP_CONFIG_CACHE` empty, no `bootstrap/cache/config.php` and no `.env` or `.env.<APP_ENV>` (the same thing the verifier checks). |
+| `mcp-ro-supervisord.conf` | Only nginx, php-fpm and redis. No queues, scheduler, SSR or memcached. |
+| `mcp-ro.env.tpl` | Container environment. Only `op://` references to the "Diego Money MCP RO" item. |
+| `mcp-ro-prestart.sh` | `ExecStartPre`. Writes the digest and the rendered environment to `$XDG_RUNTIME_DIR`, both 0600. |
+| `diego-money-mcp-ro.service` | User unit: `up -d` and `down` with podman-compose, queues `diego-os-attest.service` on start (without waiting for it), deletes the files on stop. |
+| `diego-os-attest.service` / `.timer` | `diego-os attest money` every 6 h and 5 min after the user manager starts. |
+| `mcp-ro-smoke.py` | Smoke test: calls each allowlist tool once against 18882. Prints only ok/ERROR and size, never data. |
 
-Supuestos verificados el 2026-12-14 en el contenedor en marcha (imagen `479c2f85`), con `podman exec … cat`:
+Assumptions verified on 2026-12-14 in the running container (image `479c2f85`), with `podman exec … cat`:
 
-- `/entrypoint.sh` corre `migrate --force`, genera `passport:keys` y, sin `APP_KEY`, crea e imprime una.
-- `supervisord.conf` levanta nginx, php-fpm, memcached, redis, inertia-ssr, 6 workers de cola y el scheduler.
-- php-fpm tiene `clear_env = no`, así que los workers heredan el entorno del contenedor y no hace falta
-  `config:cache`.
-- No hay `/app/.env`. Sí vienen `.env.example` y `.env.production.example` en la imagen, pero Laravel no los carga.
-- La app principal crea `bootstrap/cache/config.php` al arrancar (`config:cache`; `podman diff` lo marca como
-  agregado, no viene en la imagen). El verificador mide la conexión de esa caché. La instancia de solo lectura no la
-  crea y su entrypoint se niega a arrancar si existe (verificado el 2026-12-14).
-- La red `whisper-money-diego_default` es `10.89.1.0/24`.
+- `/entrypoint.sh` runs `migrate --force`, generates `passport:keys` and, without `APP_KEY`, creates and prints one.
+- `supervisord.conf` starts nginx, php-fpm, memcached, redis, inertia-ssr, 6 queue workers and the scheduler.
+- php-fpm has `clear_env = no`, so the workers inherit the container environment and
+  `config:cache` is not needed.
+- There is no `/app/.env`. The image does ship `.env.example` and `.env.production.example`, but Laravel does not load them.
+- The main app creates `bootstrap/cache/config.php` at startup (`config:cache`; `podman diff` marks it as
+  added, it is not in the image). The verifier measures that cache's connection. The read-only instance does not
+  create it and its entrypoint refuses to start if it exists (verified on 2026-12-14).
+- The `whisper-money-diego_default` network is `10.89.1.0/24`.
 
-## Fase 1 (opcional, ya): solo la atestación
+## Phase 1 (optional, now): attestation only
 
-Funciona sin la fase 2 y no cambia nada en Diego Money: solo escribe el archivo.
+It works without phase 2 and changes nothing in Diego Money: it only writes the file.
 
 ```sh
 cp ~/proyectos/diego-os/deploy/money-ro/diego-os-attest.{service,timer} ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user start diego-os-attest.service      # una corrida ahora
+systemctl --user start diego-os-attest.service      # one run now
 python3 -c 'import json,os; print(json.load(open(os.path.expanduser("~/.local/state/diego-os/attest/money.json")))["layers"])'
 systemctl --user enable --now diego-os-attest.timer
 ```
 
-El resultado esperado es `binding` y `token_scope` ok, y `database` con `not_enforced`.
+The expected result is `binding` and `token_scope` ok, and `database` with `not_enforced`.
 
-## Aplicar la fase 2 (Diego)
+## Applying phase 2 (Diego)
 
-0. **Revisar** esta carpeta en el repo. Los scripts deben ser ejecutables:
+0. **Review** this folder in the repo. The scripts must be executable:
    `ls -l ~/proyectos/diego-os/deploy/money-ro/*.sh`.
 
-1. **1Password** (cuenta de Diego; la service account es de solo lectura). Crear el ítem **"Diego Money MCP RO"**
-   en la bóveda **Hermes Automation** con dos campos de contraseña:
-   - `db_password`: generada, de 32 caracteres, **solo letras y dígitos**, porque va dentro de una cadena SQL.
-   - `app_key`: `base64:` seguido de 32 bytes aleatorios en base64. Se genera en la terminal sin guardarla con
-     `printf 'base64:%s\n' "$(head -c 32 /dev/urandom | base64)"` y se pega en la app de 1Password. Es otra llave,
-     no la de la app principal.
+1. **1Password** (Diego's account; the service account is read only). Create the item **"Diego Money MCP RO"**
+   in the **Hermes Automation** vault with two password fields:
+   - `db_password`: generated, 32 characters, **letters and digits only**, because it goes inside an SQL string.
+   - `app_key`: `base64:` followed by 32 random bytes in base64. Generate it in the terminal without saving it with
+     `printf 'base64:%s\n' "$(head -c 32 /dev/urandom | base64)"` and paste it into the 1Password app. It is a different key,
+     not the main app's.
 
-2. **Subred.** Confirmar que sigue siendo `10.89.1.0/24`:
+2. **Subnet.** Confirm it is still `10.89.1.0/24`:
    ```sh
    podman network inspect whisper-money-diego_default --format '{{json .Subnets}}'
    ```
-   Si cambió, reemplazar `10.89.1.%` en todo `create-user.sql`.
+   If it changed, replace `10.89.1.%` throughout `create-user.sql`.
 
-3. **Usuario MySQL** (como root, por un pipe: la contraseña no toca el disco, argv ni el historial):
+3. **MySQL user** (as root, through a pipe: the password does not touch disk, argv or history):
    ```sh
    cd ~/proyectos/diego-os/deploy/money-ro
    ~/.local/bin/op-hermes inject --in-file create-user.sql \
      | podman exec -i whisper-money-diego_mysql_1 sh -c \
        'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql --no-defaults -uroot --batch --raw --skip-column-names'
    ```
-   Tiene que imprimir exactamente estas cuatro líneas (el orden puede variar):
+   It must print exactly these four lines (the order may vary):
    ```
    GRANT USAGE ON *.* TO `wm_mcp_ro`@`10.89.1.%`
    GRANT SELECT ON `whisper\_money`.* TO `wm_mcp_ro`@`10.89.1.%`
    GRANT INSERT ON `whisper_money`.`mcp_tool_calls` TO `wm_mcp_ro`@`10.89.1.%`
    GRANT UPDATE (`last_used_at`, `updated_at`) ON `whisper_money`.`personal_access_tokens` TO `wm_mcp_ro`@`10.89.1.%`
    ```
-   El `INSERT` en `mcp_tool_calls` va por omisión: sin él, cada llamada deja en los registros del contenedor un error
-   rescatado con el SQL y sus valores (usuario, herramienta y hora), un rastro en texto plano fuera de la bitácora
-   sellada. El verificador también acepta la variante sin esa línea.
+   The `INSERT` on `mcp_tool_calls` is there by default: without it, each call leaves in the container logs a
+   caught error with the SQL and its values (user, tool and time), a plaintext trail outside the sealed
+   log. The verifier also accepts the variant without that line.
 
-4. **Instalar e iniciar la instancia:**
+4. **Install and start the instance:**
    ```sh
    cp ~/proyectos/diego-os/deploy/money-ro/diego-money-mcp-ro.service ~/.config/systemd/user/
    systemctl --user daemon-reload
    systemctl --user start diego-money-mcp-ro.service
    ```
-   Se deja sin `enable` hasta pasar el paso 6. Al arrancar, el unit solo **encola** `diego-os-attest.service` (si
-   está instalada) y no la espera: hasta el paso 8 esa atestación sigue mirando la app principal (fase 1).
+   Leave it without `enable` until step 6 passes. On start, the unit only **queues** `diego-os-attest.service` (if
+   it is installed) and does not wait for it: until step 8 that attestation keeps looking at the main app (phase 1).
 
-5. **Comprobar el contenedor:**
+5. **Check the container:**
    ```sh
    podman ps --filter name=diego-money-mcp-ro --format '{{.Names}} {{.Ports}}'
-   # debe decir: diego-money-mcp-ro 127.0.0.1:18882->80/tcp (y nada más publicado)
+   # it must say: diego-money-mcp-ro 127.0.0.1:18882->80/tcp (and nothing else published)
    podman exec diego-money-mcp-ro supervisorctl -c /mcp-ro/supervisord.conf status
-   # debe listar solo nginx, php-fpm y redis, en RUNNING
+   # it must list only nginx, php-fpm and redis, in RUNNING
    ```
 
-6. **Prueba de humo.** Usa el token del gateway contra 18882 y solo lecturas de la allowlist:
+6. **Smoke test.** It uses the gateway token against 18882 and only allowlist reads:
    ```sh
    ~/proyectos/diego-os/.venv/bin/python -I ~/proyectos/diego-os/deploy/money-ro/mcp-ro-smoke.py
-   podman logs diego-money-mcp-ro 2>&1 | grep -E '1142|1143|SQLSTATE' || echo "sin errores de privilegios"
+   podman logs diego-money-mcp-ro 2>&1 | grep -E '1142|1143|SQLSTATE' || echo "no privilege errors"
    ```
-   Las 13 deben salir `ok`. Cualquier 1142 o 1143 significa que una herramienta "de lectura" escribe: **no seguir** y
-   avisar. (Solo si se quitó el `INSERT` en `mcp_tool_calls` del paso 3, un 1142 sobre esa tabla es esperado.)
+   All 13 must come out `ok`. Any 1142 or 1143 means a "read" tool writes: **do not continue** and
+   report it. (Only if the `INSERT` on `mcp_tool_calls` was removed in step 3 is a 1142 on that table expected.)
 
-7. **Mover a los consumidores a 18882.** Son cambios de código o de configuración, cada uno con su propia
-   revisión:
-   - `deploy/gateway.toml`: la `url` de money pasa a `http://127.0.0.1:18882/mcp`.
-   - `deploy/systemd-user/diego-os-remote.service`: agregar `18882` a `--connect-tcp`. Las pruebas comparan esa
-     lista con la config. Después, reiniciar `diego-os-remote.service`, lo que corta un momento el conector de
-     claude.ai, y reconectar el `diego-os-mcp` de Hermes.
-   - `src/diego_os/config.py`: el `DIEGO_MONEY_MCP_URL` por omisión, que usan los adaptadores.
-   - `~/.hermes/scripts/whisper_money_finance_context.py`: `MCP_URL`. Está fuera del repo.
+7. **Move the consumers to 18882.** These are code or configuration changes, each with its own
+   review:
+   - `deploy/gateway.toml`: money's `url` becomes `http://127.0.0.1:18882/mcp`.
+   - `deploy/systemd-user/diego-os-remote.service`: add `18882` to `--connect-tcp`. The tests compare that
+     list with the config. Then restart `diego-os-remote.service`, which briefly cuts the
+     claude.ai connector, and reconnect Hermes' `diego-os-mcp`.
+   - `src/diego_os/config.py`: the default `DIEGO_MONEY_MCP_URL`, which the adapters use.
+   - `~/.hermes/scripts/whisper_money_finance_context.py`: `MCP_URL`. It is outside the repo.
 
-8. **Atestación de fase 2.**
+8. **Phase 2 attestation.**
    ```sh
-   cp ~/proyectos/diego-os/deploy/money-ro/diego-os-attest.{service,timer} ~/.config/systemd/user/   # si no se hizo en la fase 1
+   cp ~/proyectos/diego-os/deploy/money-ro/diego-os-attest.{service,timer} ~/.config/systemd/user/   # if not done in phase 1
    systemctl --user edit diego-os-attest.service
    #   [Service]
    #   Environment="DIEGO_OS_ATTEST_MONEY_ARGS=--app-container=diego-money-mcp-ro"
@@ -175,61 +175,61 @@ El resultado esperado es `binding` y `token_scope` ok, y `database` con `not_enf
    systemctl --user start diego-os-attest.service
    python3 -c 'import json,os; print(json.load(open(os.path.expanduser("~/.local/state/diego-os/attest/money.json")))["layers"])'
    ```
-   La línea del drop-in va **tal cual**: entre comillas y con `=` entre la opción y el valor. systemd parte
-   `Environment=` y `$DIEGO_OS_ATTEST_MONEY_ARGS` en los espacios; con `--app-container diego-money-mcp-ro` el valor se
-   pierde y cada corrida sale con error sin escribir nada.
+   The drop-in line goes **as is**: in quotes and with `=` between the option and the value. systemd splits
+   `Environment=` and `$DIEGO_OS_ATTEST_MONEY_ARGS` on spaces; with `--app-container diego-money-mcp-ro` the value is
+   lost and every run exits with an error without writing anything.
 
-   Las tres capas deben salir en `true`. Si `systemctl --user start` falla, mirar primero
-   `journalctl --user -u diego-os-attest.service` (p. ej. un drop-in mal escrito). Si `binding` falla con "published
-   ports are not exactly…", el gateway todavía apunta a 18881 (paso 7).
+   All three layers must come out `true`. If `systemctl --user start` fails, look first at
+   `journalctl --user -u diego-os-attest.service` (e.g. a badly written drop-in). If `binding` fails with "published
+   ports are not exactly…", the gateway still points at 18881 (step 7).
 
-9. **Dejarlo permanente:**
+9. **Make it permanent:**
    `systemctl --user enable diego-money-mcp-ro.service diego-os-attest.timer && systemctl --user start diego-os-attest.timer`.
 
-## Reversa
+## Rollback
 
-Cada paso es independiente y la pila principal nunca se tocó.
+Each step is independent and the main stack was never touched.
 
 ```sh
-systemctl --user disable --now diego-os-attest.timer                          # si se quiere quitar la atestación
-# Volver gateway.toml (y config.py y el script de Hermes) a 18881 y reiniciar diego-os-remote.service.
-systemctl --user disable --now diego-money-mcp-ro.service                     # hace `down` y borra los .env
+systemctl --user disable --now diego-os-attest.timer                          # if you want to remove the attestation
+# Put gateway.toml (and config.py and the Hermes script) back on 18881 and restart diego-os-remote.service.
+systemctl --user disable --now diego-money-mcp-ro.service                     # runs `down` and deletes the .env files
 rm -f ~/.config/systemd/user/diego-money-mcp-ro.service && systemctl --user daemon-reload
 printf "DROP USER 'wm_mcp_ro'@'10.89.1.%%';\n" \
   | podman exec -i whisper-money-diego_mysql_1 sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql --no-defaults -uroot'
-rm -f "$XDG_RUNTIME_DIR"/diego-money-mcp-ro*.env                                # por si quedó algo
-# Opcional: borrar el ítem "Diego Money MCP RO" de 1Password.
+rm -f "$XDG_RUNTIME_DIR"/diego-money-mcp-ro*.env                                # in case anything is left
+# Optional: delete the "Diego Money MCP RO" item from 1Password.
 ```
 
-## Riesgos y notas
+## Risks and notes
 
-- **Actualización semanal.** `deployment/update.py` vuelve a fijar el digest en `compose.private.yml` y reinicia solo
-  la pila principal. La instancia de solo lectura sigue con el digest viejo hasta que se reinicie, y mientras tanto
-  `binding` falla (`container image is not the pinned digest`). Eso es fallar cerrado. Para que no pase, hace falta
-  que `update.py` reinicie también `diego-money-mcp-ro.service` y corra `diego-os attest money` al final. Es un
-  cambio aparte y necesita aprobación.
-- **Pennant.** Si una versión nueva agrega un flag que la app principal todavía no resolvió para el usuario, la
-  instancia de solo lectura no puede insertarlo en `features` (1142), y `tools/list` puede fallar hasta que la app
-  principal lo resuelva. El síntoma es un 1142 sobre `features` en `podman logs`.
-- **Entorno en el almacén de podman.** Mientras el contenedor exista, podman guarda su entorno, contraseña
-  incluida. `down` (en `ExecStop`) lo elimina. Es igual que en la pila principal.
-- **Tiempo del verificador.** `diego-os attest money` tiene un tope propio de 240 s (cada `podman` recibe lo que
-  queda, máximo 90 s). Con un podman colgado escribe un documento fallido antes del `TimeoutStartSec=300` del unit, en
-  vez de que systemd lo mate y siga valiendo el último `ok`.
-- **Registros del contenedor.** Van a un archivo propio (`k8s-file`, tope de 1 MB) que `down` borra, no al journal
-  persistente (el driver por omisión de podman aquí es journald). El paso 6 los lee igual con `podman logs`.
-- **Endurecimiento posible, no probado:** `read_only: true` en el contenedor, con tmpfs para `/var/run`, `/var/log`,
-  `/var/lib/nginx`, `/tmp` y `/app/bootstrap/cache`. Requiere arrancarlo para comprobarlo.
+- **Weekly update.** `deployment/update.py` pins the digest in `compose.private.yml` again and restarts only
+  the main stack. The read-only instance keeps the old digest until it is restarted, and meanwhile
+  `binding` fails (`container image is not the pinned digest`). That is failing closed. To avoid it,
+  `update.py` would also need to restart `diego-money-mcp-ro.service` and run `diego-os attest money` at the end. It is a
+  separate change and needs approval.
+- **Pennant.** If a new version adds a flag that the main app has not yet resolved for the user, the
+  read-only instance cannot insert it into `features` (1142), and `tools/list` may fail until the main
+  app resolves it. The symptom is a 1142 on `features` in `podman logs`.
+- **Environment in the podman store.** While the container exists, podman keeps its environment, password
+  included. `down` (in `ExecStop`) removes it. Same as in the main stack.
+- **Verifier time.** `diego-os attest money` has its own 240 s cap (each `podman` gets whatever is
+  left, at most 90 s). With a hung podman it writes a failed document before the unit's `TimeoutStartSec=300`,
+  instead of systemd killing it and the last `ok` still standing.
+- **Container logs.** They go to their own file (`k8s-file`, 1 MB cap) that `down` deletes, not to the persistent
+  journal (podman's default driver here is journald). Step 6 still reads them with `podman logs`.
+- **Possible hardening, not tested:** `read_only: true` on the container, with tmpfs for `/var/run`, `/var/log`,
+  `/var/lib/nginx`, `/tmp` and `/app/bootstrap/cache`. It needs to be started to check.
 
-## Lo que necesita aprobación de Diego
+## What needs Diego's approval
 
-- Crear el ítem "Diego Money MCP RO" (con `db_password` y `app_key`) en 1Password.
-- Crear el usuario MySQL `wm_mcp_ro` y sus `GRANT` como root (paso 3), incluido el `INSERT` en `mcp_tool_calls`
-  (por omisión; quitarlo es posible, ver paso 3).
-- Un contenedor y un unit de usuario nuevos, de larga vida, en la red de podman existente (pasos 4 y 9).
-- Instalar y habilitar `diego-os-attest.timer`. No es un cron de Hermes.
-- Mover a los consumidores a 18882 (paso 7). Incluye reiniciar `diego-os-remote.service` y editar el script de
-  Hermes, que está fuera del repo.
-- Opcionales:
-  - El cambio a `update.py`.
-  - La regla de nginx para el token 4.
+- Creating the "Diego Money MCP RO" item (with `db_password` and `app_key`) in 1Password.
+- Creating the MySQL user `wm_mcp_ro` and its `GRANT`s as root (step 3), including the `INSERT` on `mcp_tool_calls`
+  (by default; removing it is possible, see step 3).
+- A new long-lived container and user unit, on the existing podman network (steps 4 and 9).
+- Installing and enabling `diego-os-attest.timer`. It is not a Hermes cron.
+- Moving the consumers to 18882 (step 7). This includes restarting `diego-os-remote.service` and editing the
+  Hermes script, which is outside the repo.
+- Optional:
+  - The change to `update.py`.
+  - The nginx rule for token 4.

@@ -1,6 +1,6 @@
--- Diego OS: esquema inicial.
--- Supone que existen los roles dos_writer y dos_reader (los crea bootstrap, con contraseñas de 1Password).
--- El dueño de los objetos es el rol que ejecuta la migración (dos_owner en producción).
+-- Diego OS: initial schema.
+-- Assumes the roles dos_writer and dos_reader exist (bootstrap creates them, with passwords from 1Password).
+-- The objects are owned by the role that runs the migration (dos_owner in production).
 
 CREATE TABLE sources (
     source            text PRIMARY KEY,
@@ -82,7 +82,7 @@ INSERT INTO sources (source, domain, expected_every, stale_after, manual_action)
     ('diego_money', 'finanzas',    interval '12 hours', interval '8 days',   NULL),
     ('tenaz',       'aprendizaje', interval '1 hour',   interval '48 hours', NULL);
 
--- Permisos. Escritor: sin DELETE ni TRUNCATE en ninguna tabla. Lector: solo SELECT.
+-- Grants. Writer: no DELETE or TRUNCATE on any table. Reader: SELECT only.
 GRANT SELECT, INSERT, UPDATE ON events, adapter_runs TO dos_writer;
 GRANT SELECT, UPDATE ON sources TO dos_writer;
 GRANT SELECT, INSERT, UPDATE ON metrics_monthly, monthly_cards TO dos_writer;

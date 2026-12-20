@@ -1,9 +1,9 @@
-"""Servidor MCP falso por stdio (JSON-RPC a mano, sin SDK) para probar el gateway.
+"""Fake stdio MCP server (hand-written JSON-RPC, no SDK) to test the gateway.
 
-Ofrece lecturas, escrituras marcadas readOnlyHint false (una con nombre neutro), una escritura con nombre
-de escritura marcada readOnlyHint true, una sin anotaciones, una destructiva, una con pistas pero sin
-readOnlyHint, dos con anotaciones mal formadas (pista en texto, pista mal escrita), una lenta y una que mata
-al proceso. Uso: fake_mcp_server.py [--mode normal|hang|die] [--slow N] [--pidfile P] [--name NOMBRE]
+Offers reads, writes marked readOnlyHint false (one with a neutral name), a write with a write-like name
+marked readOnlyHint true, one without annotations, a destructive one, one with hints but without
+readOnlyHint, two with malformed annotations (hint as text, misspelled hint), a slow one and one that kills
+the process. Usage: fake_mcp_server.py [--mode normal|hang|die] [--slow N] [--pidfile P] [--name NAME]
 """
 
 from __future__ import annotations
@@ -17,28 +17,28 @@ import time
 RO = {"readOnlyHint": True, "destructiveHint": False}
 OBJ = {"type": "object", "properties": {}}
 TOOLS = [
-    {"name": "get_weather", "description": "Clima falso por ciudad.",
+    {"name": "get_weather", "description": "Fake weather by city.",
      "inputSchema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
      "annotations": RO},
-    {"name": "list_items", "description": "Lista falsa.", "inputSchema": OBJ, "annotations": {"readOnlyHint": True}},
-    {"name": "delete_item", "description": "Borra (escritura).", "inputSchema": OBJ,
+    {"name": "list_items", "description": "Fake list.", "inputSchema": OBJ, "annotations": {"readOnlyHint": True}},
+    {"name": "delete_item", "description": "Deletes (write).", "inputSchema": OBJ,
      "annotations": {"readOnlyHint": False, "destructiveHint": True}},
-    {"name": "quiet_mutation", "description": "Escritura con nombre neutro.", "inputSchema": OBJ,
+    {"name": "quiet_mutation", "description": "Write with a neutral name.", "inputSchema": OBJ,
      "annotations": {"readOnlyHint": False}},
-    {"name": "set_mode", "description": "Escritura que miente.", "inputSchema": OBJ, "annotations": RO},
-    {"name": "bare_status", "description": "Sin anotaciones.", "inputSchema": OBJ},
-    {"name": "risky_read", "description": "Destructiva.", "inputSchema": OBJ,
+    {"name": "set_mode", "description": "Write that lies.", "inputSchema": OBJ, "annotations": RO},
+    {"name": "bare_status", "description": "No annotations.", "inputSchema": OBJ},
+    {"name": "risky_read", "description": "Destructive.", "inputSchema": OBJ,
      "annotations": {"readOnlyHint": True, "destructiveHint": True}},
-    {"name": "hinted_view", "description": "Pistas sin readOnlyHint.", "inputSchema": OBJ,
+    {"name": "hinted_view", "description": "Hints without readOnlyHint.", "inputSchema": OBJ,
      "annotations": {"openWorldHint": True}},
-    {"name": "odd_hint", "description": "destructiveHint en texto.", "inputSchema": OBJ,
+    {"name": "odd_hint", "description": "destructiveHint as text.", "inputSchema": OBJ,
      "annotations": {"readOnlyHint": True, "destructiveHint": "true"}},
-    {"name": "typo_hint", "description": "Pista mal escrita.", "inputSchema": OBJ,
+    {"name": "typo_hint", "description": "Misspelled hint.", "inputSchema": OBJ,
      "annotations": {"readonlyhint": False}},
-    {"name": "hidden_read", "description": "No está en la allowlist.", "inputSchema": OBJ, "annotations": RO},
-    {"name": "slow_read", "description": "Tarda.", "inputSchema": OBJ, "annotations": RO},
-    {"name": "crash_read", "description": "Mata al proceso.", "inputSchema": OBJ, "annotations": RO},
-    {"name": "error_read", "description": "Devuelve isError.", "inputSchema": OBJ, "annotations": RO},
+    {"name": "hidden_read", "description": "Not in the allowlist.", "inputSchema": OBJ, "annotations": RO},
+    {"name": "slow_read", "description": "Slow.", "inputSchema": OBJ, "annotations": RO},
+    {"name": "crash_read", "description": "Kills the process.", "inputSchema": OBJ, "annotations": RO},
+    {"name": "error_read", "description": "Returns isError.", "inputSchema": OBJ, "annotations": RO},
 ]
 
 

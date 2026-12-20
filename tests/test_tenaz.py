@@ -114,7 +114,7 @@ def test_normalize_drops_every_free_text_field() -> None:
     assert set(review.data) == {"card_id", "rating", "state_before", "state_after", "duration_ms", "input_mode",
                                 "surface", "elapsed_days", "scheduled_days", "app_focus_ok"}
     intrusion = next(e for e in events if e.type == "tenaz_intrusion")
-    assert "reason" not in intrusion.data  # texto libre: fuera
+    assert "reason" not in intrusion.data  # free text: out
     exam = next(e for e in events if e.type == "tenaz_exam")
     assert exam.data["sections"] == [{"section": "reading", "score": 30, "max": 40, "band": 7.0}]
     snap = next(e for e in events if e.type == "tenaz_snapshot")

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Hermes cron (no_agent): Diego OS respaldo cifrado diario + prueba de restauración + retención. Silencioso en éxito.
+"""Hermes cron (no_agent): Diego OS daily encrypted backup + restore test + retention. Silent on success.
 
-Si falla, una línea sanitizada en stderr y código 1 (Hermes la manda como alerta).
-Fuente: ~/proyectos/diego-os/deploy/hermes/diego_os_backup.py (copiado a ~/.hermes/scripts/).
+On failure, one sanitized line on stderr and exit code 1 (Hermes sends it as an alert).
+Source: ~/proyectos/diego-os/deploy/hermes/diego_os_backup.py (copied to ~/.hermes/scripts/).
 """
 
 import subprocess

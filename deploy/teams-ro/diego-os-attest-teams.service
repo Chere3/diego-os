@@ -1,8 +1,8 @@
-# Diego OS: verificación fuera de banda de solo lectura de Microsoft Teams proxy RO (`diego-os attest teams`).
-# Escribe ~/.local/state/diego-os/attest/teams.json (carpeta 0700, archivo 0600, atómico); nunca llama una
-# herramienta MCP ni envía el bearer por HTTP.
+# Diego OS: out-of-band read-only check of the Microsoft Teams RO proxy (`diego-os attest teams`).
+# Writes ~/.local/state/diego-os/attest/teams.json (folder 0700, file 0600, atomic); never calls an
+# MCP tool or sends the bearer over HTTP.
 [Unit]
-Description=Diego OS: atestación de solo lectura de Microsoft Teams (teams-mcp-ro)
+Description=Diego OS: read-only attestation of Microsoft Teams (teams-mcp-ro)
 After=teams-mcp-ro.service
 
 [Service]

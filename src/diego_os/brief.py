@@ -1,10 +1,9 @@
-"""Contexto longitudinal para los briefs ejecutivos de Hermes (`diego-os brief-context`).
+"""Longitudinal context for the Hermes executive briefs (`diego-os brief-context`).
 
-Solo lectura (rol dos_reader). Devuelve JSON con lo que ninguna otra fuente del brief tiene:
-horarios reales de sueño (sesiones Fitbit), regularidad, entrenamientos, y patrones de gasto a 30 días
-por categoría y comercio contra los 30 días anteriores, y la tendencia de la deuda desde las fotos diarias de
-saldos. Montos en pesos (MXN, no centavos).
-Ausente ≠ cero: un día sin dato queda en null y no entra en promedios.
+Read-only (dos_reader role). Returns JSON with what no other brief source has: actual sleep times
+(Fitbit sessions), regularity, workouts, 30-day spending patterns by category and merchant against the
+previous 30 days, and the debt trend from the daily balance snapshots. Amounts in pesos (MXN, not cents).
+Absent ≠ zero: a day without data stays null and is left out of averages.
 """
 
 from __future__ import annotations
@@ -27,7 +26,7 @@ def _pesos(minor: float | None) -> float | None:
 
 
 def _clock_minutes(hhmm: str | None, *, evening_anchor: bool) -> int | None:
-    """Minutos desde medianoche; para la hora de dormir, las horas de madrugada cuentan después de las 24:00."""
+    """Minutes since midnight; for bedtime, early-morning hours count after 24:00."""
     if not hhmm:
         return None
     h, m = int(hhmm[:2]), int(hhmm[3:5])
@@ -52,7 +51,7 @@ def sleep_and_activity(conn: psycopg.Connection, day: date) -> dict[str, Any]:
     since = day - timedelta(days=27)
     series = queries.health_daily(conn, since, day)["days"]
     if day >= datetime.now(config.TZ).date():
-        # El día en curso trae actividad parcial: no entra a promedios de pasos/AZM.
+        # The current day has partial activity: it is left out of the steps/AZM averages.
         series[-1] = {**series[-1], "steps": None, "azm": None, "partial_day": True}
     last14 = series[-14:]
     prev14 = series[:-14]
@@ -114,13 +113,13 @@ def sleep_and_activity(conn: psycopg.Connection, day: date) -> dict[str, Any]:
         "naps_last_14_days": {"count": naps["n"], "minutes": naps["m"]},
         "days_since_strength": (day - last_strength).days if last_strength else None,
         "days_since_cardio_workout": (day - last_cardio).days if last_cardio else None,
-        "note": "bed/wake = sueño principal de Fitbit que termina ese día (hora local). Spread = desviación estándar.",
+        "note": "bed/wake = Fitbit main sleep that ends that day (local time). Spread = standard deviation.",
     }
 
 
 def _merchant(description: str | None) -> str:
     text = _MERCHANT_NOISE.sub(" ", (description or "").strip())
-    return text[:48] or "Sin descripción"
+    return text[:48] or "No description"
 
 
 def spending_patterns(conn: psycopg.Connection, day: date) -> dict[str, Any]:
@@ -166,7 +165,7 @@ def spending_patterns(conn: psycopg.Connection, day: date) -> dict[str, Any]:
             "category": name, "last_30d_mxn": _pesos(now_v), "previous_30d_mxn": _pesos(before),
             "change_pct": round((now_v - before) / before * 100, 1) if before else None,
         })
-    days_es = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+    weekdays = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
     return {
         "window": {"from": start.isoformat(), "to": day.isoformat(), "previous_from": prev_start.isoformat()},
         "last_transaction_date": last.isoformat() if last else None,
@@ -185,13 +184,13 @@ def spending_patterns(conn: psycopg.Connection, day: date) -> dict[str, Any]:
             for k, v in sorted(merchants.items(), key=lambda kv: (-kv[1]["count"], -kv[1]["total"]))[:8]
         ],
         "biggest_expenses_last_30d": sorted(biggest, key=lambda b: -(b["mxn"] or 0))[:10],
-        "expense_by_weekday_last_30d_mxn": {days_es[k]: _pesos(v) for k, v in sorted(weekday.items())},
-        "classification": "Gasto = categorías de tipo expense en Diego Money; transferencias, ahorro e inversión fuera.",
+        "expense_by_weekday_last_30d_mxn": {weekdays[k]: _pesos(v) for k, v in sorted(weekday.items())},
+        "classification": "Expense = categories of type expense in Diego Money; transfers, savings and investment left out.",
     }
 
 
 def learning(conn: psycopg.Connection, day: date) -> dict[str, Any]:
-    """Tenaz: estudio de 7 días contra los 7 anteriores, racha, estado actual, y cruce con el sueño."""
+    """Tenaz: 7 days of study against the previous 7, streak, current state, and cross-check with sleep."""
     with conn.cursor(row_factory=dict_row) as cur:
         connected = cur.execute("SELECT EXISTS (SELECT 1 FROM events WHERE source = 'tenaz')").fetchone()["exists"]
         if not connected:
@@ -233,9 +232,9 @@ def learning(conn: psycopg.Connection, day: date) -> dict[str, Any]:
     surfaces: dict[str, int] = {}
     for r in reviews:
         if r["local_date"] > day - timedelta(days=7):
-            surfaces[r["surface"] or "sin_dato"] = surfaces.get(r["surface"] or "sin_dato", 0) + 1
+            surfaces[r["surface"] or "no_data"] = surfaces.get(r["surface"] or "no_data", 0) + 1
 
-    # Cruce con el sueño de la noche anterior (30 días): repasos en días tras ≥7 h vs <6 h. Coincidencia, no causa.
+    # Cross-check with the previous night's sleep (30 days): reviews on days after ≥7 h vs <6 h. Correlation, not cause.
     sleep = {r["date"]: r["sleep_minutes"] for r in queries.health_daily(conn, day - timedelta(days=29), day)["days"]}
     good = [len(by_day.get(date.fromisoformat(k), [])) for k, v in sleep.items() if v and v >= 420]
     poor = [len(by_day.get(date.fromisoformat(k), [])) for k, v in sleep.items() if v and v < 360]
@@ -246,7 +245,7 @@ def learning(conn: psycopg.Connection, day: date) -> dict[str, Any]:
     intrusions: dict[str, int] = {}
     for r in others:
         if r["type"] == "tenaz_intrusion" and r["local_date"] > day - timedelta(days=7):
-            key = str(r["data"].get("outcome") or r["data"].get("decision") or "sin_dato")
+            key = str(r["data"].get("outcome") or r["data"].get("decision") or "no_data")
             intrusions[key] = intrusions.get(key, 0) + 1
     snap = snapshot["data"] if snapshot else None
     before = week_ago["data"] if week_ago else None
@@ -268,15 +267,15 @@ def learning(conn: psycopg.Connection, day: date) -> dict[str, Any]:
         "writing_last_30_days": pick("tenaz_writing"),
         "sleep_link_30d": {"avg_reviews_after_7h_plus": _mean(good), "nights_7h_plus": len(good),
                            "avg_reviews_after_under_6h": _mean(poor), "nights_under_6h": len(poor),
-                           "note": "Coincidencia observada; no es causa. Requiere ≥3 noches en cada grupo para decirlo."},
+                           "note": "Observed correlation; not a cause. Needs ≥3 nights in each group to say so."},
     }
 
 
 def debt_trend(conn: psycopg.Connection, day: date) -> dict[str, Any]:
-    """Deuda total (tarjetas por saldo + préstamos) de la foto más reciente hasta `day`, contra 7 y 30 días antes.
+    """Total debt (cards by balance + loans) from the most recent snapshot up to `day`, against 7 and 30 days before.
 
-    Sale de las fotos diarias de diego_money_balances. Sin foto ese día de comparación → null (ausente ≠ cero).
-    También cuántas tarjetas no cuadran entre los saldos y el módulo de tarjetas (se dicen tal cual).
+    Comes from the diego_money_balances daily snapshots. No snapshot on the comparison day → null (absent ≠ zero).
+    Also how many cards don't match between the balances and the cards module (reported as they are).
     """
     history = finance_history.debt_history(conn, day - timedelta(days=30), day)
     with_snapshot = [d for d in history["days"] if d["has_snapshot"]]
@@ -298,19 +297,19 @@ def debt_trend(conn: psycopg.Connection, day: date) -> dict[str, Any]:
         "loan_debt_mxn": latest["loan_debt_pesos"], "card_module_used_mxn": latest["card_module_used_pesos"],
         "change_7d_mxn": change(7), "change_30d_mxn": change(30), "days_with_snapshot_30d": len(with_snapshot),
         "cards_not_matching_card_module": len(consistency.get("mismatches") or []),
-        "note": ("total = tarjetas según saldo de cuenta + préstamos. Un cambio negativo = la deuda bajó. "
-                 "Si complete es false, falta el saldo de alguna deuda (desconocida, no cero)."),
+        "note": ("total = cards by account balance + loans. A negative change = the debt went down. "
+                 "If complete is false, some debt's balance is missing (unknown, not zero)."),
     }
 
 
 def brief_context(conn: psycopg.Connection, day: date | None = None) -> dict[str, Any]:
     day = day or datetime.now(config.TZ).date()
-    out: dict[str, Any] = {"status": "available", "report_day": day.isoformat(), "source": "Diego OS (Postgres, solo lectura)"}
+    out: dict[str, Any] = {"status": "available", "report_day": day.isoformat(), "source": "Diego OS (Postgres, read-only)"}
     for key, fn in (("sleep_and_activity", sleep_and_activity), ("spending_patterns", spending_patterns),
                     ("learning_tenaz", learning), ("debt_trend", debt_trend)):
         try:
             out[key] = fn(conn, day)
-        except Exception as exc:  # noqa: BLE001 - una sección rota no tumba el brief
+        except Exception as exc:  # noqa: BLE001 - one broken section does not take down the brief
             conn.rollback()
             out[key] = {"status": "unavailable", "reason": type(exc).__name__}
     try:

@@ -1,9 +1,9 @@
-"""Crea (o re-sincroniza) los roles y la base de producción.
+"""Creates (or re-syncs) the roles and the production database.
 
-Corre como superusuario `postgres` por el socket local del contenedor (`podman exec`, auth peer).
-Las contraseñas salen de 1Password y nunca llegan en claro a Postgres: se envía solo el verificador
-SCRAM-SHA-256 calculado aquí, por stdin (no aparece en argv ni en logs del servidor).
-Es idempotente: correrlo de nuevo solo vuelve a fijar las contraseñas.
+Runs as superuser `postgres` over the container's local socket (`podman exec`, peer auth).
+The passwords come from 1Password and never reach Postgres in plaintext: only the SCRAM-SHA-256 verifier
+computed here is sent, over stdin (it does not show up in argv or in the server logs).
+It is idempotent: running it again only sets the passwords again.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ SCRAM_ITERATIONS = 4096
 
 
 def scram_verifier(password: str, *, salt: bytes | None = None, iterations: int = SCRAM_ITERATIONS) -> str:
-    """Verificador en el formato de pg_authid (RFC 5802/7677). Contraseñas ASCII: SASLprep es la identidad."""
+    """Verifier in pg_authid format (RFC 5802/7677). ASCII passwords: SASLprep is the identity."""
     if not password.isascii():
         raise ValueError("only ASCII passwords are supported")
     salt = salt or os.urandom(16)
@@ -37,7 +37,7 @@ def scram_verifier(password: str, *, salt: bytes | None = None, iterations: int 
 
 
 def bootstrap_sql(verifiers: dict[str, str], dbname: str = config.DB_NAME) -> tuple[str, str]:
-    """(SQL en la base postgres, SQL dentro de la base nueva). Literales escapados por psycopg."""
+    """(SQL in the postgres database, SQL inside the new database). Literals escaped by psycopg."""
     lit = lambda v: sql.Literal(v).as_string(None)
     ident = lambda v: sql.Identifier(v).as_string(None)
     cluster = []

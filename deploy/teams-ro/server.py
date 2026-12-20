@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
-"""Proxy HTTP MCP de solo lectura sobre msteams-mcp (127.0.0.1:18883/mcp).
+"""Read-only HTTP MCP proxy over msteams-mcp (127.0.0.1:18883/mcp).
 
-Aislamiento y defensa en profundidad:
-- Bindea SOLO en loopback (127.0.0.1) y exige Authorization: Bearer <token> (comparado en tiempo constante;
-  leído de 1Password al arrancar y mantenido solo en memoria).
-- Expone únicamente una allowlist cerrada de herramientas de lectura de chats, canales, menciones y personas.
-- Quita `markRead` del esquema de `teams_get_thread` y lo fuerza a False antes de reenviar al hijo.
-- Marca cada herramienta publicada con readOnlyHint=true, destructiveHint=false.
-- Lanza el hijo `msteams-mcp` bajo landlock_exec.py (--bind-tcp none --scope --no-dbus --hide del token de 1Password)
-  y sin variables OP_*, con TEAMS_EVENTS=0 y TEAMS_UPLOAD_ROOTS="".
+Isolation and defense in depth:
+- Binds ONLY on loopback (127.0.0.1) and requires Authorization: Bearer <token> (compared in constant time;
+  read from 1Password at startup and kept only in memory).
+- Exposes only a closed allowlist of tools that read chats, channels, mentions and people.
+- Removes `markRead` from the `teams_get_thread` schema and forces it to False before forwarding to the child.
+- Marks every published tool with readOnlyHint=true, destructiveHint=false.
+- Launches the `msteams-mcp` child under landlock_exec.py with NO WRITES (only /dev/null) and minimal reads (/usr,
+  /etc, Node, msteams-mcp and the PUBLISHED copy of the session), TCP connect() only to 443, no listen(), no UNIX
+  sockets (no D-Bus, no systemd), isolated (--scope) and without OP_* variables, with TEAMS_EVENTS=0 and
+  TEAMS_UPLOAD_ROOTS="".
+- Its HOME is ~/.local/state/diego-os/teams-ro/home: there teams-session-refresh (session_refresh.py, 30 min timer)
+  publishes with an atomic rename a session WITHOUT the refresh token or Microsoft login cookies, and token-cache.json
+  points to /dev/null. The child never reads ~/.teams-mcp-server (canonical session + browser profile) and never
+  renews anything: if its tokens expire, it fails fast (there is no RT and it cannot launch Chrome) until the
+  refresher's next run.
+  Why: docs/diego-os/14-teams-session.md.
 """
 
 from __future__ import annotations
@@ -40,11 +48,13 @@ DEFAULT_PORT = 18883
 DEFAULT_OP_REF = "op://Hermes Automation/exampleteamsitem0000000001/credential"
 DEFAULT_NODE = "/home/user/.local/share/fnm/node-versions/v20.19.6/installation/bin/node"
 DEFAULT_ENTRY = "/home/user/proyectos/msteams-mcp/dist/index.js"
+PUBLISHED_HOME = "/home/user/.local/state/diego-os/teams-ro/home"
+CHILD_TCP_PORTS = "443"
 LANDLOCK_EXEC = Path(__file__).resolve().parents[1] / "launchers" / "landlock_exec.py"
 
-# Allowlist cerrada: solo lectura de chats, canales, actividad/menciones y directorio de personas.
-# Quedan fuera todas las escrituras (send/edit/delete/mark_read/reactions/favorites/sections/save/
-# create_group_chat/submission_action), correo (search_email/get_email), descargas (download_file) y login.
+# Closed allowlist: read-only access to chats, channels, activity/mentions and the people directory.
+# Left out: every write (send/edit/delete/mark_read/reactions/favorites/sections/save/
+# create_group_chat/submission_action), email (search_email/get_email), downloads (download_file) and login.
 ALLOWED_TOOLS: frozenset[str] = frozenset({
     "teams_status",
     "teams_get_me",
@@ -73,7 +83,7 @@ READ_ONLY_ANNOTATIONS: dict[str, bool] = {
 
 
 def sanitize_tool_definition(tool: dict[str, Any]) -> dict[str, Any]:
-    """Filtra parámetros mutantes del esquema y adjunta anotaciones explícitas de solo lectura."""
+    """Filters mutating parameters out of the schema and attaches explicit read-only annotations."""
     out = copy.deepcopy(tool)
     if out.get("name") == "teams_get_thread":
         schema = out.get("inputSchema")
@@ -89,7 +99,7 @@ def sanitize_tool_definition(tool: dict[str, Any]) -> dict[str, Any]:
 
 
 def sanitize_call_arguments(tool_name: str, arguments: Any) -> dict[str, Any]:
-    """Fuerza invariantes de solo lectura antes de reenviar arguments al hijo."""
+    """Enforces read-only invariants before forwarding arguments to the child."""
     clean = dict(arguments) if isinstance(arguments, dict) else {}
     if tool_name == "teams_get_thread":
         clean["markRead"] = False
@@ -105,15 +115,20 @@ def build_child_command(
     base = [node_bin, entry_script]
     if not use_landlock:
         return base
-    hide_args = ["--hide", "/home/user/.config/hermes/credentials/op-service-account-token"]
-    if Path("/home/user/.config/op").exists():
-        hide_args += ["--hide", "/home/user/.config/op"]
+    node_root = str(Path(node_bin).parents[1])          # .../installation (bin/node, lib/)
+    package_root = str(Path(entry_script).parents[1])   # msteams-mcp (dist/, node_modules/)
     return [
         "/usr/bin/python3", "-I", "-S", str(LANDLOCK_EXEC),
+        "--connect-tcp", CHILD_TCP_PORTS,
         "--bind-tcp", "none",
         "--scope",
         "--no-dbus",
-        *hide_args,
+        "--no-unix-socket",
+        "--read", "/usr", "--read", "/etc", "--read", "/proc/self", "--read", "/dev/urandom",
+        "--write", "/dev/null",
+        "--read", node_root,
+        "--read", package_root,
+        "--read", f"-{PUBLISHED_HOME}",
         "--",
         *base,
     ]
@@ -123,13 +138,14 @@ def build_child_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     source = os.environ if base_env is None else base_env
     allowed = ("HOME", "PATH", "LANG", "LC_ALL", "TZ", "USER", "LOGNAME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")
     env = {k: source[k] for k in allowed if k in source}
+    env["HOME"] = PUBLISHED_HOME          # its ~/.teams-mcp-server is the published copy (no RT), never the canonical one
     env["TEAMS_EVENTS"] = "0"
     env["TEAMS_UPLOAD_ROOTS"] = ""
     return env
 
 
 class ChildBridge:
-    """Gestiona un único subproceso stdio de msteams-mcp serializado bajo candado."""
+    """Manages a single msteams-mcp stdio subprocess, serialized under a lock."""
 
     def __init__(
         self,
@@ -231,7 +247,7 @@ class ChildBridge:
         while True:
             msg = self._readline_locked(self._proc)
             if "id" not in msg:
-                continue  # notificación del hijo
+                continue  # notification from the child
             if msg.get("id") != req_id:
                 continue
             return msg
@@ -305,7 +321,7 @@ class _Handler(BaseHTTPRequestHandler):
     server: TeamsRoServer  # type: ignore[assignment]
 
     def log_message(self, format: str, *args: Any) -> None:
-        return  # sin logs de peticiones/argumentos en texto plano
+        return  # no plain-text logs of requests/arguments
 
     def _send_json(self, status: int, payload: dict[str, Any], *, session: bool = False) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -468,11 +484,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--bearer-op-ref", default=DEFAULT_OP_REF)
-    parser.add_argument("--bearer-env", default=None, help="solo pruebas: leer bearer desde variable de entorno")
+    parser.add_argument("--bearer-env", default=None, help="tests only: read the bearer from an environment variable")
     parser.add_argument("--node", default=DEFAULT_NODE)
     parser.add_argument("--entry", default=DEFAULT_ENTRY)
-    parser.add_argument("--no-landlock", action="store_true", help="solo pruebas: no envolver el hijo en landlock_exec")
-    parser.add_argument("--lazy-start", action="store_true", help="solo pruebas: arrancar el hijo en la primera llamada")
+    parser.add_argument("--no-landlock", action="store_true", help="tests only: do not wrap the child in landlock_exec")
+    parser.add_argument("--lazy-start", action="store_true", help="tests only: start the child on the first call")
     args = parser.parse_args(argv)
 
     if not ipaddress.ip_address(args.host).is_loopback:

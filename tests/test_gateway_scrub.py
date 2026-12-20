@@ -1,6 +1,6 @@
-"""drop_keys del gateway (gateway/scrub.py): claves que un remoto nunca entrega a un cliente, a cualquier profundidad,
-en structuredContent y en texto JSON, sin importar mayúsculas ni separadores; y lo que no se puede quitar con certeza
-se retiene entero. El remoto es un Tivra falso por HTTP (el formato de MCPServerCore: {"aviso", "data"} en texto).
+"""The gateway's drop_keys (gateway/scrub.py): keys a remote never delivers to a client, at any depth,
+in structuredContent and in JSON text, regardless of case or separators; and what cannot be removed with certainty
+is withheld whole. The remote is a fake Tivra over HTTP (MCPServerCore's format: {"aviso", "data"} as text).
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ SECRETS = ("SECRET-TITLE", "SECRET-URL", "SECRET-PROJECT", "SECRET-CALENDAR", "S
 
 def tivra_stanza(*, tools=TIVRA_TOOLS, drop=DROP) -> str:
     lines = ["[[servers]]", 'namespace = "tivra"', "enabled = true", 'transport = "http"',
-             'url = "http://127.0.0.1:4250/mcp"', 'bearer_op_ref = "op://Vault/tivra/credential"',
+             'url = "http://127.0.0.1:4251/mcp"', 'bearer_op_ref = "op://Vault/tivra/credential"',
              "min_interval_seconds = 0", f"tools = {json.dumps(tools)}"]
     if drop is not None:
         lines.append(f"drop_keys = {json.dumps(drop)}")
@@ -36,7 +36,7 @@ def tivra_stanza(*, tools=TIVRA_TOOLS, drop=DROP) -> str:
 
 
 def envelope(data) -> dict:
-    """Resultado de MCPServerCore.runTool: texto JSON {"aviso", "data"}, sin structuredContent."""
+    """Result of MCPServerCore.runTool: JSON text {"aviso", "data"}, without structuredContent."""
     return {"content": [{"type": "text", "text": json.dumps({"aviso": NOTICE, "data": data})}], "isError": False}
 
 
@@ -48,7 +48,7 @@ def leaky_span(n: int = 1) -> dict:
 
 
 class FakeTivra:
-    """tools/list ofrece las 7 de Tivra con sus anotaciones; tools/call contesta lo que diga `results`."""
+    """tools/list offers Tivra's 7 with their annotations; tools/call answers whatever `results` says."""
 
     def __init__(self):
         self.results: dict[str, dict] = {}
@@ -88,7 +88,7 @@ def raw_call(gw: Gateway, name: str, arguments=None):
 
 
 def no_dropped_keys(value) -> bool:
-    """Ninguna clave (a cualquier profundidad) contiene, normalizada, una clave prohibida."""
+    """No key (at any depth) contains, normalized, a forbidden key."""
     flat = {scrub.normalize_key(k) for k in DROP}
     if isinstance(value, dict):
         return all(not any(f in scrub.normalize_key(k) for f in flat) and no_dropped_keys(v) for k, v in value.items())
@@ -97,7 +97,7 @@ def no_dropped_keys(value) -> bool:
     return True
 
 
-# --- configuración ----------------------------------------------------------------------------
+# --- configuration ----------------------------------------------------------------------------
 
 def test_drop_keys_are_loaded_and_reported(tmp_path, tivra):
     gw, _ = tivra
@@ -114,7 +114,7 @@ def test_drop_keys_are_loaded_and_reported(tmp_path, tivra):
     ('["captured.title"]', "simple key names"),
     ('["captured title"]', "simple key names"),
     ('["1captured"]', "simple key names"),
-    ('["id"]', "simple key names"),                       # muy corta: retendría casi todo
+    ('["id"]', "simple key names"),                       # too short: it would withhold almost everything
     ('["' + "x" * 65 + '"]', "simple key names"),
     ('["título"]', "simple key names"),
     ("[" + ", ".join(f'"key_{i:03d}"' for i in range(65)) + "]", "at most 64"),
@@ -140,7 +140,7 @@ def test_nested_keys_are_stripped_from_json_text():
     assert no_dropped_keys(out)
     assert not any(s in json.dumps(out) for s in SECRETS)
     span = out["data"]["spans"][0]
-    assert span["captured_app"] == "Safari" and span["captured_domain"] == "example.org"   # lo permitido sigue
+    assert span["captured_app"] == "Safari" and span["captured_domain"] == "example.org"   # what is allowed stays
     assert span["category"] == "trabajo" and out["data"]["spans"][1] == {"deep": [{"x": {}}]}
     assert out["aviso"] == NOTICE and out["data"]["next_cursor"] is None
 
@@ -154,13 +154,13 @@ def test_unchanged_text_is_returned_byte_for_byte():
 @pytest.mark.parametrize("key", ["captured_title", "Captured_Title", "CAPTURED_TITLE", "capturedTitle",
                                  "captured-title", "captured title", "captured.title", "Captured__Url",
                                  "\uff43\uff41\uff50\uff54\uff55\uff52\uff45\uff44_title",   # ancho completo
-                                 "captured_ti\u200btle", "CAPTUREDCALENDAR",   # espacio de ancho cero
+                                 "captured_ti\u200btle", "CAPTUREDCALENDAR",   # zero-width space
                                  "captured_titles", "raw_captured_url", "captured_title_hash", "capturedArgsJson"])
 def test_key_variants_cannot_smuggle_the_value(key):
     doc = {"spans": [{key: "SECRET-TITLE", "captured_app": "Safari"}]}
     out = json.loads(DROPPER.text(json.dumps(doc)))
     assert out == {"spans": [{"captured_app": "Safari"}]}
-    escaped = '{"spans": [{"captured\\u005ftitle": "SECRET-TITLE"}]}'          # escape JSON en la clave
+    escaped = '{"spans": [{"captured\\u005ftitle": "SECRET-TITLE"}]}'          # JSON escape in the key
     assert "SECRET" not in DROPPER.text(escaped)
 
 
@@ -175,7 +175,7 @@ def test_json_inside_a_string_is_stripped_too():
     inner = json.dumps({"captured_title": "SECRET-TITLE", "ok": 1})
     out = json.loads(DROPPER.text(json.dumps({"payload": inner, "list": [json.dumps([{"CapturedUrl": "SECRET-URL"}])]})))
     assert json.loads(out["payload"]) == {"ok": 1} and json.loads(out["list"][0]) == [{}]
-    double = json.dumps(json.dumps({"captured_project": "SECRET-PROJECT"}))      # texto = un string JSON
+    double = json.dumps(json.dumps({"captured_project": "SECRET-PROJECT"}))      # text = a JSON string
     assert "SECRET" not in DROPPER.text(double)
 
 
@@ -183,7 +183,7 @@ def test_restripped_text_is_valid_utf8_json():
     text = '{"title": "atenci\u00f3n", "odd": "\\ud800", "captured_url": "SECRET-URL"}'
     out = DROPPER.text(text)
     assert json.loads(out) == {"title": "atención", "odd": "\ud800"} and "SECRET" not in out
-    out.encode("utf-8")                                   # un surrogate suelto sale escapado, nunca crudo
+    out.encode("utf-8")                                   # a lone surrogate goes out escaped, never raw
     assert "atención" in DROPPER.text('{"t": "atención", "captured_url": 1}')
 
 
@@ -196,9 +196,9 @@ def test_non_json_text_is_untouched():
 @pytest.mark.parametrize("text", [
     '{"spans": [{"captured_title": "SECRET-TITLE"',                       # JSON truncado
     '{"a": 1}\n{"captured_url": "SECRET-URL"}\n',                         # NDJSON
-    "captured_title=SECRET-TITLE",                                        # clave=valor
+    "captured_title=SECRET-TITLE",                                        # key=value
     "Captured Title: SECRET-TITLE",
-    '"captured_title: SECRET-TITLE"',                                    # escalar JSON que lo menciona
+    '"captured_title: SECRET-TITLE"',                                    # JSON scalar that mentions it
 ])
 def test_text_that_mentions_a_key_and_is_not_json_is_withheld(text):
     with pytest.raises(scrub.Withheld):
@@ -208,17 +208,17 @@ def test_text_that_mentions_a_key_and_is_not_json_is_withheld(text):
 def test_values_naming_a_key_are_withheld_but_other_values_are_data():
     columns = {"columns": ["minute_ts", "observed_category", "captured_title"], "rows": [[1, "x", "SECRET-TITLE"]]}
     with pytest.raises(scrub.Withheld):
-        DROPPER.text(json.dumps(columns))                 # encabezado de columna: su dato no se puede separar
+        DROPPER.text(json.dumps(columns))                 # column header: its data cannot be separated
     with pytest.raises(scrub.Withheld):
         DROPPER.text(json.dumps({"pairs": [["Captured-URL", "SECRET-URL"]]}))
     with pytest.raises(scrub.Withheld):
-        DROPPER.text(json.dumps({"payload": '{"captured_title": "SECRET-TITLE"'}))   # JSON roto dentro de un string
-    # Un valor que MENCIONA una clave (como subcadena, igual que las claves y el texto suelto) también retiene: no se
-    # sabe si trae su dato (revisión adversaria DP-6).
+        DROPPER.text(json.dumps({"payload": '{"captured_title": "SECRET-TITLE"'}))   # broken JSON inside a string
+    # A value that MENTIONS a key (as a substring, same as keys and loose text) also withholds: there is no
+    # telling whether it carries its data (adversarial review DP-6).
     with pytest.raises(scrub.Withheld):
         DROPPER.text(json.dumps({"aviso": NOTICE, "note": "captured titles are never served"}))
     text = json.dumps({"aviso": NOTICE, "app": "Captured", "captured_app": "Safari", "domain": "captured.example"})
-    assert DROPPER.text(text) is text                     # los valores que no mencionan ninguna: datos, no se tocan
+    assert DROPPER.text(text) is text                     # values that mention none: data, not touched
 
 
 def test_too_deep_is_withheld():
@@ -266,7 +266,7 @@ def test_empty_dropper_is_off():
     assert not scrub.KeyDropper([]) and DROPPER
 
 
-# --- por el gateway ---------------------------------------------------------------------------
+# --- through the gateway ----------------------------------------------------------------------
 
 def test_tivra_publishes_its_six_read_tools_and_never_the_access_log(tmp_path, tivra):
     gw, _ = tivra
@@ -274,7 +274,7 @@ def test_tivra_publishes_its_six_read_tools_and_never_the_access_log(tmp_path, t
     assert "tivra.tivra_access_log" not in listed(gw)
     st = status(gw, "tivra")
     assert st["verified_tools"] == sorted(TIVRA_TOOLS) and st["excluded"] == {"tivra_access_log": "not_allowlisted"}
-    assert policy.static_reason("tivra", "tivra_access_log") == policy.WRITE_NAME   # aunque alguien la agregue
+    assert policy.static_reason("tivra", "tivra_access_log") == policy.WRITE_NAME   # even if someone adds it
     forced = make_gateway(tmp_path / "forced", FakeTivra(), tools=[*TIVRA_TOOLS, "tivra_access_log"])
     try:
         assert "tivra.tivra_access_log" not in listed(forced)
@@ -306,8 +306,8 @@ def test_clean_results_pass_through_unchanged(tivra):
     original = fake.results["tivra_adherence_day"]["content"][0]["text"]
     result = raw_call(gw, "tivra.tivra_adherence_day", {"date": DAY})
     assert result.content[0].text == original
-    fake.results["tivra_health"] = {"content": [{"type": "text", "text": "ok, sin JSON"}]}
-    assert raw_call(gw, "tivra.tivra_health").content[0].text == "ok, sin JSON"
+    fake.results["tivra_health"] = {"content": [{"type": "text", "text": "ok, no JSON"}]}
+    assert raw_call(gw, "tivra.tivra_health").content[0].text == "ok, no JSON"
 
 
 def test_locked_tivra_reaches_the_client_as_an_error(tivra):
@@ -338,7 +338,7 @@ def test_without_drop_keys_results_pass_as_before(tmp_path):
     fake = FakeTivra()
     gw = make_gateway(tmp_path, fake, drop=None)
     try:
-        text = json.dumps({"captured_title": "visible sin drop_keys"})
+        text = json.dumps({"captured_title": "visible without drop_keys"})
         fake.results["tivra_spans"] = {"content": [{"type": "text", "text": text},
                                                    {"type": "image", "data": "QUFB", "mimeType": "image/png"}]}
         result = raw_call(gw, "tivra.tivra_spans", {"from": DAY, "to": "2026-12-11"})
@@ -369,52 +369,52 @@ def test_get_day_full_strips_and_turns_locked_or_withheld_into_a_gap(tmp_path, m
                    {"content": [{"type": "text", "text": "captured_url: SECRET-URL"}]}):
         fake.results["tivra_adherence_day"] = result
         error, data = call(gw, "get_day_full", {"day": DAY})
-        assert not error and data["live"][part] == {"error": "source_unavailable"}   # hueco, nunca cero
+        assert not error and data["live"][part] == {"error": "source_unavailable"}   # gap, never zero
         assert "SECRET" not in json.dumps(data)
     assert {b["params"]["arguments"]["date"] for b in fake.sent if b["method"] == "tools/call"} == {DAY}
     gw.close()
 
 
-# --- la estrofa del deploy --------------------------------------------------------------------
+# --- the deploy stanza ------------------------------------------------------------------------
 
-def test_deploy_tivra_stanza_is_ready_but_off():
+def test_deploy_tivra_stanza_is_on_for_hermes():
     tivra = {s.namespace: s for s in load(DEPLOY).servers}["tivra"]
-    assert tivra.enabled is False                                      # Fase 2: tras el /mcp de tivra-server
-    assert tivra.transport == "http" and tivra.url == "http://127.0.0.1:4250/mcp"   # numérico: sin DNS en el remoto
-    assert tivra.bearer_op_ref.startswith("op://") and "TODO" in tivra.bearer_op_ref
+    assert tivra.enabled is True                                       # Phase 2 (2026-12-19): tivra-server 0.3.0
+    assert tivra.transport == "http" and tivra.url == "http://127.0.0.1:4251/mcp"   # numeric (no DNS in the remote); the listener separate from /mcp
+    assert tivra.bearer_op_ref == "op://Hermes Automation/exampletivraitem0000000004/credential"  # ID, not name
     assert list(tivra.tools) == TIVRA_TOOLS and "tivra_access_log" not in tivra.tools
     assert all(policy.static_reason("tivra", t) is None for t in tivra.tools)
     assert set(tivra.drop_keys) == set(DROP)
     assert tivra.min_interval_seconds >= 1.0 and tivra.timeout_seconds == 20
-    assert tivra.attest_read_only is None                              # Tivra anota readOnlyHint
-    assert "locked" in tivra.label and "instrucciones" in tivra.label
+    assert tivra.attest_read_only is None                              # Tivra annotates readOnlyHint
+    assert "locked" in tivra.label and "no_derived_data" in tivra.label and "instructions" in tivra.label
 
 
 def test_tivra_is_not_on_the_remote_yet():
-    """Fase 3 (claude.ai) va aparte, después de una revisión: ni namespace en remote.toml ni puerto 4250."""
+    """Phase 3 (claude.ai) comes separately, after a review: no namespace in remote.toml and no /mcp port (4251)."""
     deploy = Path(DEPLOY).parent
     remote = tomllib.loads((deploy / "remote.toml").read_text(encoding="utf-8"))
     assert "tivra" not in json.dumps(remote)
     unit = (deploy / "systemd-user" / "diego-os-remote.service").read_text(encoding="utf-8")
-    assert "4250" not in unit
+    assert "4251" not in unit and "4250" not in unit
 
 
-# --- revisión adversaria 2026-12-14: claves repetidas (DP-1) y valores que mencionan una clave (DP-6) -------------
+# --- adversarial review 2026-12-14: repeated keys (DP-1) and values that mention a key (DP-6) ---------------------
 
 DUPLICATES = [
-    '{"spans": {"captured_title": "Banamex - Estado de cuenta SECRET"}, "spans": []}',           # json.loads: la última
+    '{"spans": {"captured_title": "Banamex - Estado de cuenta SECRET"}, "spans": []}',           # json.loads: the last one
     '{"spans": [], "spans": {"captured_url": "https://bank/SECRET"}}',
-    json.dumps({"x": '{"a": {"captured_url": "https://bank/SECRET"}, "a": 1}'}),                  # dentro de un string
-    '{"data": {"a": 1, "a": 2}}',                                                                 # sin clave prohibida
-    '[{"ok": 1}, {"b": "x", "\\u0062": "SECRET"}]',                                               # igual tras unescape
+    json.dumps({"x": '{"a": {"captured_url": "https://bank/SECRET"}, "a": 1}'}),                  # inside a string
+    '{"data": {"a": 1, "a": 2}}',                                                                 # no forbidden key
+    '[{"ok": 1}, {"b": "x", "\\u0062": "SECRET"}]',                                               # same after unescape
 ]
 
 
 @pytest.mark.parametrize("text", DUPLICATES)
 def test_json_with_a_repeated_key_is_withheld(text):
-    """DP-1: json.loads se queda con la última clave repetida y _strip no veía la prohibida; luego salía el texto
-    ORIGINAL (con ella) byte por byte. Ahora un objeto con una clave repetida, en el texto o en un string con JSON,
-    retiene el resultado: lo que sale es siempre exactamente lo que se revisó."""
+    """DP-1: json.loads keeps the last repeated key and _strip did not see the forbidden one; then the ORIGINAL
+    text (with it) went out byte for byte. Now an object with a repeated key, in the text or in a string with JSON,
+    withholds the result: what goes out is always exactly what was checked."""
     with pytest.raises(scrub.Withheld):
         DROPPER.text(text)
     with pytest.raises(scrub.Withheld):
@@ -434,18 +434,18 @@ def test_text_that_needs_no_change_is_still_returned_byte_for_byte():
     text = '{"spans": [{"captured_app": "Safari"}],   "n": 1}'
     assert DROPPER.text(text) is text
     changed = '{"spans": [{"captured_title": "SECRET", "captured_app": "Safari"}],   "n": 1}'
-    assert DROPPER.text(changed) == '{"spans": [{"captured_app": "Safari"}], "n": 1}'    # el objeto revisado
+    assert DROPPER.text(changed) == '{"spans": [{"captured_app": "Safari"}], "n": 1}'    # the checked object
 
 
 @pytest.mark.parametrize("value", [
-    {"error": "row rejected: captured_title=SECRET WINDOW"},                 # clave=valor en un mensaje
-    {"msg": 'Error: {"captured_title": "SECRET"}'},                          # JSON con prefijo dentro de un string
-    {"columns": ["ts", "captured_titles"], "rows": [["10:00", "SECRET"]]},  # encabezado con sufijo
+    {"error": "row rejected: captured_title=SECRET WINDOW"},                 # key=value in a message
+    {"msg": 'Error: {"captured_title": "SECRET"}'},                          # prefixed JSON inside a string
+    {"columns": ["ts", "captured_titles"], "rows": [["10:00", "SECRET"]]},  # header with suffix
     {"pairs": [["x", "raw-Captured-URL"], ["y", "SECRET"]]},
     {"note": "CapturedProject: SECRET"},
 ])
 def test_values_that_mention_a_key_are_withheld(value):
-    """DP-6: los valores siguen la MISMA regla que las claves y el texto suelto (subcadena normalizada)."""
+    """DP-6: values follow the SAME rule as keys and loose text (normalized substring)."""
     with pytest.raises(scrub.Withheld):
         DROPPER.text(json.dumps(value))
     with pytest.raises(scrub.Withheld):
@@ -460,13 +460,13 @@ def test_structured_content_value_that_mentions_a_key_is_withheld_through_the_ga
     assert "SECRET" not in res.model_dump_json(by_alias=True)
 
 
-# --- alexa: drop_keys de identificadores (ALEXA-4) -----------------------------------------------------------------
+# --- alexa: drop_keys for identifiers (ALEXA-4) --------------------------------------------------------------------
 
 ALEXA_IDS = ("serialNumber", "entityId", "applianceId", "endpointId", "deviceType")
 
 
 def _alexa_device(n: int, *, redacted: bool = False) -> dict:
-    """La forma de src/mcp/tools/devices.ts (con y sin redactSensitive del lado de alexa-mcp)."""
+    """The shape from src/mcp/tools/devices.ts (with and without redactSensitive on the alexa-mcp side)."""
     ids = {"endpointId": f"amzn1.alexa.endpoint.EP-SECRET-{n}", "deviceType": f"TYPE-SECRET-{n}",
            "serialNumber": f"SERIAL-SECRET-{n}", "entityId": f"ENT-SECRET-{n}", "applianceId": f"APP-SECRET-{n}"}
     if redacted:
@@ -481,7 +481,7 @@ def _alexa_device(n: int, *, redacted: bool = False) -> dict:
 
 
 def _sampled(value, source: str) -> dict:
-    """Lo que agrega el otro arreglo de alexa (origen y hora de muestra por campo): no debe chocar con drop_keys."""
+    """What the other alexa fix adds (source and sample time per field): it must not clash with drop_keys."""
     return {"value": value, "source": source, "sampledAt": "2026-12-14T07:00:00.000Z"}
 
 
@@ -528,8 +528,8 @@ def test_deploy_alexa_drops_device_identifiers():
 
 @pytest.mark.parametrize("tool", sorted(ALEXA_OUTPUTS))
 def test_alexa_outputs_pass_stripped_never_withheld(tool):
-    """Las seis herramientas publicadas, con la forma de su código (alexa-mcp-server-secure/src/mcp/tools): salen,
-    sin identificadores y con todo lo demás igual."""
+    """The six published tools, with the shape of their code (alexa-mcp-server-secure/src/mcp/tools): they go out,
+    without identifiers and with everything else the same."""
     alexa = {s.namespace: s for s in load(DEPLOY).servers}["alexa"]
     assert tool in alexa.tools
     value = ALEXA_OUTPUTS[tool]
@@ -545,7 +545,7 @@ def test_alexa_outputs_pass_stripped_never_withheld(tool):
         assert device["capabilities"][0] == "Alexa.PowerController" and data["summary"]["totalDevices"] == 2
         assert set(device) == set(_alexa_device(1)) - set(ALEXA_IDS)
     else:
-        assert data == value and out["content"][0]["text"] is text                # nada que quitar: byte por byte
+        assert data == value and out["content"][0]["text"] is text                # nothing to remove: byte for byte
 
 
 def test_alexa_through_the_gateway_strips_identifiers(tmp_path):
@@ -565,7 +565,7 @@ def test_alexa_through_the_gateway_strips_identifiers(tmp_path):
 
     stanza = "\n".join(["[[servers]]", 'namespace = "alexa"', "enabled = true", 'transport = "http"',
                         'url = "http://127.0.0.1:18787/mcp"', "min_interval_seconds = 0",
-                        'attest_read_only = "prueba"', f"tools = {json.dumps(sorted(ALEXA_OUTPUTS))}",
+                        'attest_read_only = "test"', f"tools = {json.dumps(sorted(ALEXA_OUTPUTS))}",
                         f"drop_keys = {json.dumps(list(ALEXA_IDS))}"]) + "\n"
     gw = Gateway(load(write_config(tmp_path, stanza)), transport_factory=lambda cfg: FakeAlexa())
     try:
@@ -575,3 +575,63 @@ def test_alexa_through_the_gateway_strips_identifiers(tmp_path):
             assert "SECRET" not in json.dumps(data)
     finally:
         gw.close()
+
+
+# --- value_rules (adversarial review 2026-12-19, S2) ---------------------------------------------
+
+VALUES = scrub.KeyDropper(DROP, host_keys=["captured_domain"], forbid=["://"], max_length=300)
+
+
+def span_text(**overrides) -> str:
+    span = {"id": 1, "captured_app": "Safari", "captured_domain": "example.org", "category": "trabajo", **overrides}
+    return json.dumps({"aviso": NOTICE, "data": {"spans": [span]}})
+
+
+def test_value_rules_pass_clean_results_byte_for_byte():
+    for text in (span_text(), span_text(captured_domain=None), span_text(captured_domain="a.b-c.example.org")):
+        assert VALUES.text(text) == text
+
+
+@pytest.mark.parametrize("overrides", [
+    {"captured_domain": "https://bank.example/acct/123"},          # a URL in the host field
+    {"captured_domain": "bank.example:443"},
+    {"captured_domain": "Bank.Example"},                           # Tivra sends lowercase: anything else is suspicious
+    {"captured_domain": "bank example"},
+    {"captured_domain": 42},
+    {"capturedDomain": "https://x.example/"},                      # same key, another form
+    {"window_title": "see http://evil.example/x"},                 # renamed key with a URL inside
+    {"captured_app": "x" * 301},                                   # screen text in a short field
+    {"nested": json.dumps({"captured_domain": "https://x.example/p"})},   # JSON inside a string
+])
+def test_value_rules_withhold_the_whole_result(overrides):
+    with pytest.raises(scrub.Withheld):
+        VALUES.text(span_text(**overrides))
+
+
+def test_value_rules_check_plain_text_and_are_loaded_and_reported(tmp_path):
+    with pytest.raises(scrub.Withheld):
+        VALUES.text("error: see https://evil.example/")
+    assert VALUES.text("Unknown tool: tivra.x") == "Unknown tool: tivra.x"
+    stanza = tivra_stanza() + 'value_rules = { host_keys = ["captured_domain"], forbid = ["://"], max_length = 300 }\n'
+    cfg = load(write_config(tmp_path, stanza)).servers[0]
+    assert (cfg.value_host_keys, cfg.value_forbid, cfg.value_max_length) == (("captured_domain",), ("://",), 300)
+    assert scrub.KeyDropper((), max_length=20)                     # value rules alone also filter
+
+
+@pytest.mark.parametrize("value, needle", [
+    ('{ hosts = ["captured_domain"] }', "only"),
+    ("{}", "only"),
+    ('{ max_length = 5 }', "between 16"),
+    ('{ max_length = true }', "between 16"),
+    ('{ forbid = [""] }', "forbid"),
+    ('{ host_keys = ["a.b"] }', "simple key names"),
+])
+def test_bad_value_rules_are_refused(tmp_path, value, needle):
+    with pytest.raises(ConfigError, match=needle):
+        load(write_config(tmp_path, tivra_stanza() + f"value_rules = {value}\n"))
+
+
+def test_deploy_tivra_has_value_rules():
+    tivra = {s.namespace: s for s in load(DEPLOY).servers}["tivra"]
+    assert tivra.value_host_keys == ("captured_domain",) and "://" in tivra.value_forbid
+    assert tivra.value_max_length == 300

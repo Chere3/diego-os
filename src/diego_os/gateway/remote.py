@@ -1,16 +1,16 @@
-"""Un servidor MCP remoto detrás del gateway: descubrimiento, verificación y llamadas.
+"""A remote MCP server behind the gateway: discovery, verification and calls.
 
-Todo lo de aquí es síncrono y corre en hilos (el gateway lo envuelve con timeouts). Un candado por servidor
-serializa el cliente (sesión, ids, el pipe del hijo stdio). El token se lee de 1Password al primer uso y
-vive solo en memoria, dentro del cliente.
+Everything here is synchronous and runs in threads (the gateway wraps it with timeouts). One lock per server
+serializes the client (session, ids, the stdio child's pipe). The token is read from 1Password on first use and
+lives only in memory, inside the client.
 
-Atestación del backend (gateway/attest.py): cada hijo stdio con `attestation = ["launcher"]` se atestigua al
-lanzarse, antes de mandarle nada; con "imap-proxy" además recibe un canal nuevo del proxy IMAP de solo lectura (que
-vive en ESTE proceso). Un remoto HTTP con "external-file" se ata al id numérico de su bearer (nunca al secreto) en
-cuanto el bearer se lee. Con require_attestation, una atestación fallida o vencida (y que no se pudo renovar) deja al
-namespace sin herramientas publicadas, mata al hijo y cada llamada devuelve source_unavailable con reason
-"attestation_failed". `attest_read_only` de la config sigue siendo solo la excepción de policy.py para herramientas
-sin anotaciones (annotation_override): nada de esto la cambia.
+Backend attestation (gateway/attest.py): every stdio child with `attestation = ["launcher"]` is attested when
+launched, before anything is sent to it; with "imap-proxy" it also gets a new channel to the read-only IMAP proxy (which
+lives in THIS process). An HTTP remote with "external-file" is bound to its bearer's numeric id (never the secret) as
+soon as the bearer is read. With require_attestation, a failed or expired attestation (that could not be renewed) leaves
+the namespace with no published tools, kills the child and every call returns source_unavailable with reason
+"attestation_failed". The config's `attest_read_only` is still only policy.py's exception for tools
+without annotations (annotation_override): none of this changes it.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from .store import SchemaCache
 
 RETRY_DISCOVERY_SECONDS = 30.0
 ATTESTATION_FAILED = "attestation_failed"
-# tools/list y gateway_status no esperan a una llamada en curso para renovar una atestación vieja.
+# tools/list and gateway_status do not wait for a running call to renew a stale attestation.
 REFRESH_LOCK_SECONDS = 0.5
 
 TransportFactory = Callable[[ServerConfig], Transport]
@@ -45,7 +45,7 @@ class SourceUnavailable(RuntimeError):
 
 
 class ToolUnavailable(RuntimeError):
-    """La herramienta ya no pasa la regla de publicación (verificación en vivo)."""
+    """The tool no longer passes the publication rule (live verification)."""
 
 
 class RemoteRpcError(RuntimeError):
@@ -55,9 +55,9 @@ class RemoteRpcError(RuntimeError):
 
 
 def client_read_only(tool: Mapping[str, Any], attested: bool) -> bool:
-    """Candado del cliente, escrito aparte de policy.read_only_verdict (si una de las dos se equivoca, la
-    otra no): readOnlyHint exactamente true y destructiveHint ausente o exactamente false; con atestación,
-    solo una herramienta sin anotaciones (o con nada más que título)."""
+    """Client-side lock, written separately from policy.read_only_verdict (if one of the two is wrong, the
+    other is not): readOnlyHint exactly true and destructiveHint absent or exactly false; with attestation,
+    only a tool without annotations (or with nothing but a title)."""
     annotations = tool.get("annotations")
     if annotations is None or (isinstance(annotations, Mapping) and set(annotations) <= {"title"}):
         return attested
@@ -94,15 +94,16 @@ class RemoteServer:
         self.last_discovery_at: str | None = None
         self.static_excluded = {t: r for t in cfg.tools if (r := policy.static_reason(cfg.namespace, t))}
         self.allowed = frozenset(t for t in cfg.tools if t not in self.static_excluded)
-        # El canario de la atestación vive junto al caché de esquemas (carpeta del gateway que ningún hijo lee).
-        # audit: relevo no bloqueante hacia la bitácora sellada (negativas del proxy IMAP; nunca argumentos).
-        # known_ports: lo que este proceso alcanza por TCP (de ahí salen los puertos de prueba de cada hijo).
+        # The attestation canary lives next to the schema cache (a gateway folder no child reads).
+        # audit: non-blocking relay to the sealed log (IMAP proxy refusals; never arguments).
+        # known_ports: what this process reaches over TCP (each child's probe ports come from there).
         self.attestation = attest.Attestation(cfg, canary_dir=cache.path.parent / "attest", clock=clock, audit=audit,
                                               known_ports=known_ports)
         self._transport: StdioTransport | None = None
-        # Claves que ningún resultado de este remoto entrega (scrub.py); vacío = el resultado pasa como siempre.
-        self.drop = KeyDropper(cfg.drop_keys)
-        # Límites de argumentos por herramienta (argrules.py), revisados en el gateway ANTES de reenviar.
+        # Keys that no result from this remote delivers (scrub.py); empty = the result passes as always.
+        self.drop = KeyDropper(cfg.drop_keys, host_keys=cfg.value_host_keys, forbid=cfg.value_forbid,
+                               max_length=cfg.value_max_length)
+        # Per-tool argument limits (argrules.py), checked in the gateway BEFORE forwarding.
         self.argument_rules: dict[str, dict[str, str]] = {tool: dict(rules) for tool, rules in cfg.argument_rules}
 
     @property
@@ -110,18 +111,18 @@ class RemoteServer:
         return self.cfg.namespace
 
     def bad_argument(self, tool: str, arguments: Mapping[str, Any]) -> tuple[str, str] | None:
-        """(argumento, qué se espera) si un argumento no cumple su argument_rule; None si se puede reenviar. Nunca
-        devuelve el valor recibido."""
+        """(argument, what is expected) if an argument fails its argument_rule; None if it can be forwarded. Never
+        returns the received value."""
         rules = self.argument_rules.get(tool)
         return argrules.check(rules, arguments) if rules else None
 
     @property
     def annotation_override(self) -> bool:
-        """attest_read_only de la config: SOLO deja pasar herramientas sin anotaciones (policy.py). No atestigua
-        nada del backend: eso es self.attestation."""
+        """The config's attest_read_only: ONLY lets through tools without annotations (policy.py). It attests
+        nothing about the backend: that is self.attestation."""
         return self.cfg.attest_read_only is not None
 
-    # --- estado ---
+    # --- state ---
 
     def needs_discovery(self) -> bool:
         if self.live is not None or self.discovering:
@@ -129,8 +130,8 @@ class RemoteServer:
         return self._last_attempt is None or self._clock() - self._last_attempt >= RETRY_DISCOVERY_SECONDS
 
     def listed(self) -> tuple[list[dict[str, Any]], str]:
-        """Herramientas a listar: las verificadas en vivo o, si el remoto no respondió, las del caché. Con
-        require_attestation y la atestación fallida o vencida: ninguna."""
+        """Tools to list: the ones verified live or, if the remote did not answer, the cached ones. With
+        require_attestation and a failed or expired attestation: none."""
         if self.attestation.blocked:
             return [], "none"
         if self.live is not None:
@@ -150,17 +151,20 @@ class RemoteServer:
             "verified_tools": sorted(self.live) if self.live is not None else [],
             "listed_tools": sorted(t["name"] for t in tools),
             "excluded": dict(sorted(excluded.items())),
-            # true SOLO si cada mecanismo de atestación del backend pasó y está fresco (sin mecanismo: false).
+            # true ONLY if every backend attestation mechanism passed and is fresh (no mechanism: false).
             "attested_read_only": attestation["ok"],
-            # El motivo escrito en la config para publicar herramientas sin anotaciones (o null): no atestigua nada.
+            # The reason written in the config for publishing tools without annotations (or null): attests nothing.
             "annotation_override": self.cfg.attest_read_only,
             "drop_keys": list(self.cfg.drop_keys),
+            "value_rules": ({"host_keys": list(self.cfg.value_host_keys), "forbid": list(self.cfg.value_forbid),
+                             "max_length": self.cfg.value_max_length}
+                            if self.cfg.value_host_keys or self.cfg.value_forbid or self.cfg.value_max_length else None),
             "argument_rules": {tool: dict(rules) for tool, rules in sorted(self.argument_rules.items())},
             "attestation": attestation,
             "last_error": self.last_error, "last_discovery_at": self.last_discovery_at,
         }
 
-    # --- cliente ---
+    # --- client ---
 
     def _make_client(self) -> ReadOnlyMcpClient:
         cfg = self.cfg
@@ -169,13 +173,13 @@ class RemoteServer:
         token = ""
         if cfg.transport == "stdio" and transport is None:
             env = {k: self._environ[k] for k in cfg.env if k in self._environ}
-            # El spawn hook agrega SOLO las variables internas de la atestación (nunca vienen de la config).
+            # The spawn hook adds ONLY the attestation's internal variables (they never come from the config).
             self._transport = StdioTransport(cfg.command, cwd=cfg.cwd, env=env, timeout=cfg.timeout_seconds,
                                              spawn_hook=self.attestation.spawn_hook())
             transport = self._transport
         if cfg.transport == "http" and cfg.bearer_op_ref:
             token = self._secret_reader(cfg.bearer_op_ref)
-            # "external-file" se ata al id numérico Sanctum ("<id>|…") o al sha256 del bearer: nunca sale el secreto.
+            # "external-file" is bound to the Sanctum numeric id ("<id>|…") or the bearer's sha256: the secret never leaves.
             self.attestation.bearer_read(
                 attest.bearer_token_id(token),
                 token_sha256=attest.bearer_token_sha256(token),
@@ -185,7 +189,7 @@ class RemoteServer:
             min_interval=cfg.min_interval_seconds, max_retries=1, max_wait=min(10.0, cfg.timeout_seconds / 2),
             strict=False, read_only=lambda tool: client_read_only(tool, attested),
             timeout=cfg.timeout_seconds,
-            # HTTP: el límite del servicio cuenta cada solicitud. stdio: solo se espacian las llamadas.
+            # HTTP: the service's limit counts every request. stdio: calls are only spaced out.
             throttle_methods=frozenset({"tools/call"}) if cfg.transport == "stdio" else None)
 
     def _invalidate(self) -> None:
@@ -201,7 +205,7 @@ class RemoteServer:
         return SourceUnavailable(reason)
 
     def _attestation_failed(self) -> SourceUnavailable:
-        """require_attestation y la atestación no pasó: el hijo (quizá sin capa) se mata y nada se publica."""
+        """require_attestation and the attestation did not pass: the child (maybe without its layer) is killed and nothing is published."""
         self.reachable = False
         self.last_error = ATTESTATION_FAILED
         self._invalidate()
@@ -212,12 +216,12 @@ class RemoteServer:
         return self._transport is not None and self._transport.alive
 
     def _child_gone(self) -> bool:
-        """Un hijo stdio que ya salió (para relanzarlo y atestiguarlo). Un remoto HTTP no tiene hijo: nunca."""
+        """A stdio child that already exited (to relaunch and attest it). An HTTP remote has no child: never."""
         return self.cfg.transport == "stdio" and not self._child_alive()
 
     def _attestation_gate_locked(self) -> None:
-        """Antes de una llamada: renueva lo viejo (comprobaciones baratas) y, si es obligatoria y no pasa, corta.
-        Un hijo que ya salió no se corta aquí: la llamada lo nota, lo relanza y el nuevo se atestigua desde cero."""
+        """Before a call: renews what is stale (cheap checks) and, if required and it does not pass, cuts off.
+        A child that already exited is not cut off here: the call notices, relaunches it and the new one is attested from scratch."""
         if not self.attestation.mechanisms:
             return
         self.attestation.ensure_fresh()
@@ -243,9 +247,9 @@ class RemoteServer:
         except (SecretUnavailable, OSError, ValueError, TypeError, KeyError) as exc:
             raise self._fail(exc) from None
         if self.attestation.required and not self.attestation.ok:
-            raise self._attestation_failed()             # sin un hijo atestiguado no se publica nada
+            raise self._attestation_failed()             # without an attested child nothing is published
         published, excluded = policy.evaluate(self.namespace, self.cfg.tools, offered, self.annotation_override)
-        # Doble candado: lo publicado debe coincidir con lo que el cliente verificó por su cuenta.
+        # Double lock: what is published must match what the client verified on its own.
         published = {name: tool for name, tool in published.items() if name in self._client.verified}
         self.live, self.live_excluded = published, excluded
         self.reachable, self.last_error = True, None
@@ -270,8 +274,8 @@ class RemoteServer:
             self.discovering = False
 
     def refresh_attestation(self, *, respawn: bool = False) -> None:
-        """Para tools/list y gateway_status: renueva una atestación vieja (si nadie tiene el candado) y, con
-        respawn, relanza (y atestigua) un hijo que ya salió. Con require_attestation, si no pasa, corta."""
+        """For tools/list and gateway_status: renews a stale attestation (if nobody holds the lock) and, with
+        respawn, relaunches (and attests) a child that already exited. With require_attestation, if it does not pass, cuts off."""
         if not self.attestation.mechanisms:
             return
         if not self._lock.acquire(timeout=REFRESH_LOCK_SECONDS):
@@ -298,9 +302,9 @@ class RemoteServer:
                 and self._child_gone())
 
     def call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Resultado MCP crudo. Verifica en vivo antes de la primera llamada; reinicia una vez si el hijo murió
-        o la sesión expiró. Nunca reintenta un timeout. Con atestación: renueva lo viejo antes de llamar y, si es
-        obligatoria y no pasa, source_unavailable (attestation_failed)."""
+        """Raw MCP result. Verifies live before the first call; restarts once if the child died
+        or the session expired. Never retries a timeout. With attestation: renews what is stale before calling and, if
+        required and it does not pass, source_unavailable (attestation_failed)."""
         self._acquire()
         try:
             for attempt in (0, 1):
@@ -334,4 +338,4 @@ class RemoteServer:
         client, self._client = self._client, None
         if client is not None:
             client.reset()
-        self.attestation.close()                          # p. ej. detiene el hilo del proxy IMAP
+        self.attestation.close()                          # e.g. stops the IMAP proxy thread

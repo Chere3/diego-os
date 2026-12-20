@@ -1,31 +1,31 @@
-"""Adaptador de saldos y deudas de Diego Money (Whisper Money) → `finanzas`, una foto por día local.
+"""Diego Money (Whisper Money) balances and debts adapter → `finanzas`, one snapshot per local day.
 
-Lee por el MCP existente con el token de solo lectura (`mcp:read`). No escribe nada en Diego Money.
-Tres llamadas por corrida (más initialize y tools/list), espaciadas 3 s por el límite compartido:
+Reads through the existing MCP with the read-only token (`mcp:read`). Writes nothing to Diego Money.
+Three calls per run (plus initialize and tools/list), spaced 3 s apart because of the shared limit:
 
-- `list_accounts`: nombre, tipo, banco y moneda de cada cuenta, más el módulo de tarjetas
-  (`credit_card_usage`, `credit_card_statement`, `credit_card_detail`). No trae saldos.
-- `get_net_worth` (diario, últimos 7 días): saldo de cada cuenta por id. Se toma la fila más reciente ≤ hoy
-  y su fecha queda en `as_of`. Una cuenta con saldo null (antes de su primer saldo o archivada) no se emite.
-- `list_budgets`: periodo actual de cada presupuesto.
+- `list_accounts`: name, type, bank and currency of each account, plus the cards module
+  (`credit_card_usage`, `credit_card_statement`, `credit_card_detail`). It has no balances.
+- `get_net_worth` (daily, last 7 days): balance of each account by id. The most recent row ≤ today is taken
+  and its date goes in `as_of`. An account with a null balance (before its first balance, or archived) is not emitted.
+- `list_budgets`: current period of each budget.
 
-Eventos (ts = medianoche local del día de la corrida; `source_id` = `<día>:<id>`):
-`balance_snapshot` (por cuenta con saldo), `card_statement` (por tarjeta), `loan_balance` (por préstamo),
-`budget_status` (por presupuesto) y `balance_coverage` (uno por día: cuántas cuentas se listaron, cuántas
-traían saldo y cuáles no; así una deuda sin saldo se ve como desconocida y no desaparece en silencio).
+Events (ts = local midnight of the run's day; `source_id` = `<day>:<id>`):
+`balance_snapshot` (per account with a balance), `card_statement` (per card), `loan_balance` (per loan),
+`budget_status` (per budget) and `balance_coverage` (one per day: how many accounts were listed, how many
+had a balance and which did not; so a debt with no balance shows as unknown and does not vanish silently).
 
-Varias corridas el mismo día: cada una sobrescribe los objetos que vuelve a emitir (mismo `source_id`). Lo
-que una corrida anterior de ese día emitió y la última ya no (p. ej. una cuenta cuyo saldo pasó a null) se
-queda: la foto de un día es la unión de sus corridas; `balance_coverage` refleja solo la última. Nunca se
-marca nada con `deleted_at`: los días pasados son la historia.
+Several runs on the same day: each overwrites the objects it emits again (same `source_id`). What an earlier
+run that day emitted and the last one no longer does (e.g. an account whose balance went null) stays: a
+day's snapshot is the union of its runs; `balance_coverage` reflects only the last one. Nothing is ever
+marked with `deleted_at`: past days are the history.
 
-Las dos vistas de una tarjeta (saldo de la cuenta y `used` del módulo de tarjetas) a veces no cuadran.
-Se guardan las dos tal cual, cada número con su origen; nunca se "corrigen".
-Ausente ≠ cero: lo que no viene (o viene null, NaN o inf) se omite; sin valores no hay evento.
-Nunca entran notas ni texto libre: solo montos, fechas, enums y nombres cortos limpios (cuenta, banco,
-presupuesto). Diego Money no da tasa ni plazo de préstamos (verificado 2026-12-13), así que no se guardan.
+The two views of a card (account balance and `used` from the cards module) sometimes disagree.
+Both are stored as is, each number with its origin; they are never "corrected".
+Absent ≠ zero: whatever is missing (or comes as null, NaN or inf) is omitted; no values, no event.
+Notes and free text never get in: only amounts, dates, enums and short clean names (account, bank,
+budget). Diego Money gives no loan rate or term (verified 2026-12-13), so they are not stored.
 
-`days` existe por el contrato del CLI, pero se ignora: cada corrida fotografía solo "hoy".
+`days` exists for the CLI contract, but is ignored: each run snapshots only "today".
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ ACCOUNTS_TOOL = "list_accounts"
 NET_WORTH_TOOL = "get_net_worth"
 BUDGETS_TOOL = "list_budgets"
 TOOLS = frozenset({ACCOUNTS_TOOL, NET_WORTH_TOOL, BUDGETS_TOOL})
-NET_WORTH_LOOKBACK_DAYS = 6  # si el día de hoy aún no tiene fila, se usa la más reciente (queda en as_of)
+NET_WORTH_LOOKBACK_DAYS = 6  # if today has no row yet, the most recent one is used (recorded in as_of)
 BALANCE_ORIGIN = "get_net_worth.evolution.data"
 COVERAGE_ORIGIN = f"{ACCOUNTS_TOOL}.accounts + {NET_WORTH_TOOL}.evolution (accounts, data)"
 
@@ -59,7 +59,7 @@ _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _minor(value: Any) -> int | None:
-    """Monto en unidades menores (centavos) o None. Un decimal no entero es un cambio de contrato."""
+    """Amount in minor units (cents) or None. A non-integer decimal is a contract change."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -98,16 +98,16 @@ def _ident(value: Any) -> str | None:
 
 
 def _name(value: Any, limit: int = 60) -> str | None:
-    """Nombre corto (cuenta, banco, presupuesto): dato no confiable. Quita los caracteres de control y de
-    formato (categorías Unicode C*), colapsa espacios y acota; la puntuación y los símbolos se quedan."""
+    """Short name (account, bank, budget): untrusted data. Removes control and format characters
+    (Unicode categories C*), collapses spaces and caps the length; punctuation and symbols stay."""
     if not isinstance(value, str):
         return None
     chars = []
     for ch in value:
         category = unicodedata.category(ch)
-        if category == "Cc":                 # tab, saltos, escape…: separan palabras
+        if category == "Cc":                 # tab, line breaks, escape…: they separate words
             chars.append(" ")
-        elif not category.startswith("C"):   # Cf, Co, Cs, Cn (formato, privados, inválidos) se quitan
+        elif not category.startswith("C"):   # Cf, Co, Cs, Cn (format, private, invalid) are removed
             chars.append(ch)
     return " ".join("".join(chars).split())[:limit].rstrip() or None
 
@@ -121,7 +121,7 @@ def _compact(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _first(*candidates: tuple[Any, str]) -> tuple[Any, str | None]:
-    """Primer valor presente y su origen (p. ej. límite del uso de tarjeta, si no, el del detalle)."""
+    """First present value and its origin (e.g. the limit from card usage, otherwise the one from the detail)."""
     for value, origin in candidates:
         if value is not None:
             return value, origin
@@ -141,7 +141,7 @@ def _accounts(payload: Any) -> dict[str, dict[str, Any]]:
 
 
 def _latest_balances(payload: Any, day: date) -> tuple[str | None, dict[str, Any], dict[str, dict[str, Any]]]:
-    """(fecha de la fila usada, saldos por cuenta, metadatos por cuenta) de get_net_worth diario."""
+    """(date of the row used, balances by account, metadata by account) from daily get_net_worth."""
     evolution = _dict(payload).get("evolution")
     if not isinstance(evolution, dict) or not isinstance(evolution.get("data"), list):
         raise TypeError("get_net_worth: missing evolution data")
@@ -178,8 +178,8 @@ def _card_statement(account_id: str, account: dict[str, Any]) -> dict[str, Any] 
         "available_minor": (_minor(usage.get("available")), f"{u}.available"),
         "usage_period_from": (_day(usage.get("period_from")), f"{u}.period_from"),
         "usage_period_to": (_day(usage.get("period_to")), f"{u}.period_to"),
-        # Corte y vencimiento solo del estado de cuenta: las fechas de credit_card_detail son anclas viejas
-        # (1 a 3 meses atrás, verificado 2026-12-13), no el estado vigente; usarlas daría un pago "vencido".
+        # Closing and due dates only from the statement: the credit_card_detail dates are old anchors
+        # (1 to 3 months back, verified 2026-12-13), not the current statement; using them would show an "overdue" payment.
         "statement_closing_date": (_day(nxt.get("closing_date")), f"{n}.closing_date"),
         "payment_due_date": (_day(nxt.get("due_date")), f"{n}.due_date"),
         "statement_amount_minor": (_minor(nxt.get("amount")), f"{n}.amount"),
@@ -191,7 +191,7 @@ def _card_statement(account_id: str, account: dict[str, Any]) -> dict[str, Any] 
         "statement_frequency": (_enum(detail.get("statement_frequency")), f"{d}.statement_frequency"),
     }
     amount, paid = values["statement_amount_minor"][0], values["statement_paid_minor"][0]
-    if amount is not None and paid is not None:  # pagado desconocido ≠ pagado 0: sin él no hay pendiente
+    if amount is not None and paid is not None:  # unknown paid ≠ paid 0: without it there is no pending amount
         values["pending_to_pay_minor"] = (amount - paid, f"computed: {n}.amount - {n}.paid")
     present = {k: v for k, v in values.items() if v[0] is not None}
     if not present:
@@ -211,7 +211,7 @@ def _budget(row: dict[str, Any], currency: str | None) -> tuple[str, dict[str, A
         "spent_minor": _minor(period.get("spent_amount")),
         "remaining_minor": _minor(period.get("remaining_amount")),
     })
-    if not amounts:  # sin asignado, gastado ni restante no hay estado que guardar
+    if not amounts:  # with no allocated, spent or remaining there is no status to store
         return None
     amounts["carried_over_minor"] = _minor(period.get("carried_over_amount"))
     flags = {k: row.get(k) if k in row else period.get(k) for k in ("is_catch_all", "processing_historical")}
@@ -232,7 +232,7 @@ def _budget(row: dict[str, Any], currency: str | None) -> tuple[str, dict[str, A
 
 
 def normalize(day: date, accounts_payload: Any, net_worth_payload: Any, budgets_payload: Any) -> list[Event]:
-    """Las tres respuestas del MCP → eventos del día. Determinista: mismas respuestas, mismos eventos."""
+    """The three MCP responses → the events of the day. Deterministic: same responses, same events."""
     ts = day_start(day)
     space_id = _ident(_dict(accounts_payload).get("space_id"))
     provenance = {"origin": "whisper-money", "tools": sorted(TOOLS), "space_id": space_id}
@@ -249,7 +249,7 @@ def normalize(day: date, accounts_payload: Any, net_worth_payload: Any, budgets_
         account = _dict(accounts.get(account_id))
         fields = _account_fields(account_id, account, _dict(meta.get(account_id)))
         balance = _minor(balances.get(account_id))
-        if balance is None:  # saldo desconocido: no hay balance_snapshot, pero queda en balance_coverage
+        if balance is None:  # unknown balance: no balance_snapshot, but it is recorded in balance_coverage
             without_balance.append({k: fields[k] for k in ("account_id", "account", "type") if k in fields})
         else:
             extra = _compact({"is_connected": account.get("is_connected")
@@ -288,7 +288,7 @@ class DiegoMoneyBalancesAdapter(Adapter):
 
     def __init__(self, days: int | None = 1, today: date | None = None,
                  client: ReadOnlyMcpClient | None = None):
-        self.days = days  # contrato del CLI; se ignora: la foto siempre es de hoy
+        self.days = days  # CLI contract; ignored: the snapshot is always of today
         self.today = today or datetime.now(config.TZ).date()
         self._client = client
 

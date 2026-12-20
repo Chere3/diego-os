@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Hermes cron (no_agent): corre los adaptadores de Diego OS.
+"""Hermes cron (no_agent): runs the Diego OS adapters.
 
-En éxito no imprime nada (Hermes no manda mensaje). Si un adaptador falla, los demás corren igual
-y al final sale con código 1 y una línea sanitizada por fuente en stderr (Hermes la manda por WhatsApp).
-Fuente: ~/proyectos/diego-os/deploy/hermes/diego_os_sync.py (copiado a ~/.hermes/scripts/).
+On success it prints nothing (Hermes sends no message). If one adapter fails, the others still run,
+and at the end it exits with code 1 and one sanitized line per source on stderr (Hermes sends it over WhatsApp).
+Source: ~/proyectos/diego-os/deploy/hermes/diego_os_sync.py (copied to ~/.hermes/scripts/).
 """
 
 import subprocess
@@ -14,11 +14,11 @@ LANDLOCK_CMD = (
     "/usr/bin/python3", "-I", "-S",
     "/home/user/proyectos/diego-os/deploy/launchers/landlock_exec.py",
 )
-# Todas dentro del mismo job (05:50 y 20:50); una que falla no detiene a las demás.
-# cuadra todavía NO está en SOURCES: espera su libro en zephyr. Cuando Diego active cuadra, va ANTES que diego_money.
-# uag_canvas corre con doble capa Landlock: landlock_exec.py restringe red (solo TCP 443 y 15432, sin bind, --scope,
-# --no-dbus) desde execve, y --confine-fs precarga los secretos de 1Password, apaga op daemon y encierra el FS en
-# solo lectura (sin acceso al token de 1Password) antes de hablar con Canvas.
+# All inside the same job (05:50 and 20:50); one that fails does not stop the others.
+# cuadra is NOT in SOURCES yet: it waits for its ledger on zephyr. When Diego enables cuadra, it goes BEFORE diego_money.
+# uag_canvas runs with two Landlock layers: landlock_exec.py restricts the network (TCP 443 and 15432 only, no bind,
+# --scope, --no-dbus) from execve, and --confine-fs preloads the 1Password secrets, stops the op daemon and locks the
+# FS read-only (no access to the 1Password token) before talking to Canvas.
 SOURCES = ("fitbit", "diego_money", "diego_money_balances", "oralb", "kasa_energy", "smart_wake",
            "bedroom_ops", "hidro", "career_ops", "linkedin", "whatsapp_bot", "uag_canvas")
 PENDING_SOURCES = ("cuadra",)

@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Diego OS on the Mac: the full dashboard (Places too) with the CODE on the Mac and only the DATA on zephyr.
+
+Why (docs/diego-os/16-mac-app.md): whoever controls zephyr can change the page zephyr serves, and
+that JavaScript would see the Places key the next time Diego unlocks. Here the code is built ON the Mac
+from a snapshot Diego approved (an agent reviews the diff on the Mac; Diego says yes), and a local server
+only serves those files, checked against the manifest written at build time.
+
+Commands:
+  diego-os-mac install           first time: clones, builds the current snapshot, installs the launchd agent
+  diego-os-mac fetch             downloads the new snapshot from zephyr and leaves the diff to review (changes nothing)
+  diego-os-mac approve <sha>     builds THAT snapshot (the one fetch left), pins it and restarts the server
+  diego-os-mac status            what is pinned, what is pending, whether the server answers
+  diego-os-mac serve             the server (launchd runs it): 127.0.0.1:4317, only files from the pinned build
+
+Standard library only (runs with macOS's python3). No dependencies to download in order to serve.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import ClassVar
+
+ZEPHYR_GIT = os.environ.get("DIEGO_OS_MAC_GIT", "diego@zephyr-vps.tailnet-example.ts.net:proyectos/diego-os")  # override: tests only
+# The build pins the same one (web/vite.config.ts, MAC_API_ORIGIN). DIEGO_OS_MAC_ORIGIN is for tests only (tests/test_mac_app.py, e2e).
+ZEPHYR_ORIGIN = os.environ.get("DIEGO_OS_MAC_ORIGIN", "https://zephyr-vps.tailnet-example.ts.net")
+SNAPSHOT_REF = "mac-app"
+HOST, PORT = "127.0.0.1", 4317
+LABEL = "com.diego-os.app"
+
+BASE = Path.home() / "Library" / "Application Support" / "DiegoOS"
+SRC = BASE / "src"
+RELEASES = BASE / "releases"
+REVIEW = BASE / "review"
+STATE = BASE / "state.json"
+SELF = BASE / "diego-os-mac"
+PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+LOGS = Path.home() / "Library" / "Logs" / "DiegoOS"
+# The only things that go into the app: the dashboard and this program. The diff to review covers these.
+REVIEW_PATHS = ["web", "deploy/mac", ":(exclude)web/dist-mac", ":(exclude)web/mac-public/*.png"]
+
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
+       f"connect-src 'self' {ZEPHYR_ORIGIN}; font-src 'self'; object-src 'none'; base-uri 'none'; "
+       "form-action 'none'; frame-ancestors 'none'")
+TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+         ".woff2": "font/woff2", ".svg": "image/svg+xml", ".png": "image/png",
+         ".webmanifest": "application/manifest+json", ".json": "application/json"}
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"diego-os-mac: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def run(*args: str, cwd: Path | None = None, capture: bool = False) -> str:
+    res = subprocess.run(list(args), cwd=cwd, check=False, text=True,
+                         stdout=subprocess.PIPE if capture else None)
+    if res.returncode != 0:
+        die(f"failed: {' '.join(args[:3])}… (exit {res.returncode})")
+    return res.stdout or ""
+
+
+def git(*args: str, capture: bool = True) -> str:
+    return run("git", "-C", str(SRC), "-c", "core.hooksPath=/dev/null", *args, capture=capture).strip()
+
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def save_state(state: dict) -> None:
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
+    os.chmod(tmp, 0o600)
+    tmp.replace(STATE)
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def manifest_of(folder: Path) -> dict[str, str]:
+    out = {}
+    for p in sorted(folder.rglob("*")):
+        if p.is_symlink():
+            die(f"symlink in build: {p}")
+        if p.is_file() and p.name != "MANIFEST.json":
+            out[p.relative_to(folder).as_posix()] = sha256(p)
+    return out
+
+
+# ---------------------------------------------------------------- update
+
+
+def fetch() -> str:
+    """Downloads the snapshot and writes the diff against what is pinned. Does not build or change what is served."""
+    if not (SRC / ".git").is_dir():
+        die("not installed: run `diego-os-mac install`")
+    git("fetch", "--quiet", "origin", f"+refs/heads/{SNAPSHOT_REF}:refs/remotes/origin/{SNAPSHOT_REF}", capture=False)
+    new = git("rev-parse", f"refs/remotes/origin/{SNAPSHOT_REF}^{{commit}}")
+    state = load_state()
+    pinned = state.get("pinned")
+    REVIEW.mkdir(parents=True, exist_ok=True)
+    out = REVIEW / f"{new[:12]}.diff"
+    if pinned == new:
+        print(f"up to date: {new[:12]}")
+        return new
+    if pinned:
+        diff = git("diff", "--no-color", pinned, new, "--", *REVIEW_PATHS)
+        stat = git("diff", "--stat", pinned, new, "--", *REVIEW_PATHS)
+    else:
+        diff, stat = "(first install: nothing pinned yet; the whole web/ tree is new)\n", git("show", "--stat", "--oneline", new)
+    out.write_text(f"pinned: {pinned}\nfetched: {new}\n\n{stat}\n\n{diff}")
+    os.chmod(out, 0o600)
+    state["fetched"] = new
+    save_state(state)
+    print(stat)
+    print(f"\nreview: {out}\nthen, if it is fine: diego-os-mac approve {new}")
+    return new
+
+
+def approve(sha: str) -> None:
+    state = load_state()
+    if not sha or state.get("fetched") != git("rev-parse", f"{sha}^{{commit}}"):
+        die("approve only the exact sha that `diego-os-mac fetch` just reviewed")
+    sha = state["fetched"]
+    work = BASE / "build"
+    if work.exists():
+        shutil.rmtree(work)
+    git("worktree", "prune")
+    git("worktree", "add", "--force", "--detach", str(work), sha, capture=False)
+    try:
+        web = work / "web"
+        # --ignore-scripts: no package runs code on install; npm ci checks each one against its hash in the lock.
+        run("npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund", cwd=web)
+        run("npm", "run", "build:mac", cwd=web)
+        dist = web / "dist-mac"
+        release = RELEASES / sha
+        if release.exists():
+            shutil.rmtree(release)
+        shutil.copytree(dist, release)
+        shutil.copy2(work / "deploy" / "mac" / "diego-os-mac", release / "diego-os-mac")
+        manifest = manifest_of(release)
+        (release / "MANIFEST.json").write_text(json.dumps(manifest, indent=1, sort_keys=True))
+    finally:
+        git("worktree", "remove", "--force", str(work), capture=False)
+    # The serving program also comes from the approved snapshot.
+    tmp = SELF.with_suffix(".tmp")
+    shutil.copy2(release / "diego-os-mac", tmp)
+    os.chmod(tmp, 0o700)
+    tmp.replace(SELF)
+    state.update({"previous": state.get("pinned"), "pinned": sha,
+                  "manifest_sha256": sha256(release / "MANIFEST.json"), "approved_at": time.time()})
+    state.pop("fetched", None)
+    save_state(state)
+    for old in RELEASES.iterdir():          # the current and previous ones are kept (to roll back by hand)
+        if old.name not in (sha, state.get("previous")):
+            shutil.rmtree(old, ignore_errors=True)
+    restart()
+    print(f"pinned {sha[:12]}; open http://localhost:{PORT}/os/")
+
+
+def install() -> None:
+    BASE.mkdir(parents=True, exist_ok=True)
+    os.chmod(BASE, 0o700)
+    RELEASES.mkdir(exist_ok=True)
+    if not (SRC / ".git").is_dir():
+        run("git", "clone", "--quiet", "--no-checkout", ZEPHYR_GIT, str(SRC))
+    if shutil.which("npm") is None:
+        die("npm not found: install Node.js 20+ (e.g. `brew install node`) and run install again")
+    sha = fetch()
+    approve(sha)
+    write_plist()
+    restart()
+
+
+def write_plist() -> None:
+    LOGS.mkdir(parents=True, exist_ok=True)
+    PLIST.parent.mkdir(parents=True, exist_ok=True)
+    PLIST.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>ProgramArguments</key><array><string>/usr/bin/python3</string><string>-I</string><string>{SELF}</string><string>serve</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardErrorPath</key><string>{LOGS}/server.log</string>
+  <key>StandardOutPath</key><string>{LOGS}/server.log</string>
+</dict></plist>
+""")
+
+
+def restart() -> None:
+    if not PLIST.exists():
+        return
+    uid = os.getuid()
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LABEL}"], check=False, capture_output=True)
+    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(PLIST)], check=False, capture_output=True)
+
+
+def status() -> None:
+    state = load_state()
+    print(json.dumps({k: state.get(k) for k in ("pinned", "fetched", "approved_at")}, indent=1))
+    try:
+        with urllib.request.urlopen(f"http://{HOST}:{PORT}/os/", timeout=3) as r:
+            print(f"server: {r.status}")
+    except OSError as exc:
+        print(f"server: down ({type(exc).__name__})")
+
+
+# ---------------------------------------------------------------- serve
+
+
+def load_release() -> dict[str, tuple[bytes, str]]:
+    """The whole build in memory, verified: the manifest is the one pinned at approval and every file matches."""
+    state = load_state()
+    sha, want = state.get("pinned"), state.get("manifest_sha256")
+    if not sha or not want:
+        die("nothing pinned", 78)
+    release = RELEASES / sha
+    if sha256(release / "MANIFEST.json") != want:
+        die("MANIFEST.json does not match the approved one", 78)
+    manifest = json.loads((release / "MANIFEST.json").read_text())
+    if manifest_of(release).keys() - {"diego-os-mac"} != manifest.keys() - {"diego-os-mac"}:
+        die("release has files the manifest does not list (or misses some)", 78)
+    files = {}
+    for rel, digest in manifest.items():
+        data = (release / rel).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            die(f"{rel} changed since it was approved", 78)
+        if rel == "diego-os-mac":
+            continue
+        files["/os/" + rel] = (data, TYPES.get(Path(rel).suffix, "application/octet-stream"))
+    if "/os/index.html" not in files:
+        die("build without index.html", 78)
+    files["/os/"] = files["/os/index.html"]
+    return files
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    files: ClassVar[dict[str, tuple[bytes, str]]] = {}
+    server_version = "diego-os-mac"
+    sys_version = ""
+
+    def log_message(self, fmt: str, *args) -> None:   # no path log (there is no data here, but nothing extra)
+        pass
+
+    def _send(self, status: int, body: bytes = b"", ctype: str = "text/plain; charset=utf-8", extra: dict | None = None,
+              head: bool = False) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("X-Frame-Options", "DENY")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if not head:
+            self.wfile.write(body)
+
+    def _serve(self, head: bool) -> None:
+        # DNS rebinding: an internet page that resolves to 127.0.0.1 arrives with ITS name in Host.
+        if self.headers.get("Host") not in (f"localhost:{PORT}", f"127.0.0.1:{PORT}"):
+            self._send(421, b"misdirected", head=head)
+            return
+        path = self.path.split("?", 1)[0].split("#", 1)[0]
+        if path in ("/", "/os"):
+            self._send(302, extra={"Location": "/os/", "Cache-Control": "no-store"}, head=head)
+            return
+        hit = self.files.get(path)
+        if hit is None:
+            self._send(404, b"not found", extra={"Cache-Control": "no-store"}, head=head)
+            return
+        data, ctype = hit
+        cache = "public, max-age=31536000, immutable" if path.startswith("/os/assets/") else "no-store"
+        self._send(200, data, ctype, {"Cache-Control": cache}, head=head)
+
+    def do_GET(self) -> None:
+        self._serve(False)
+
+    def do_HEAD(self) -> None:
+        self._serve(True)
+
+    def _refuse(self) -> None:
+        self._send(405, b"read-only")
+
+    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _refuse
+
+
+def serve() -> None:
+    Handler.files = load_release()
+    srv = http.server.ThreadingHTTPServer((HOST, PORT), Handler)
+    srv.daemon_threads = True
+    srv.serve_forever()
+
+
+def main(argv: list[str]) -> None:
+    os.umask(0o077)
+    if not argv:
+        die(__doc__ or "usage")
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "serve":
+        serve()
+    elif cmd == "install":
+        install()
+    elif cmd == "fetch":
+        fetch()
+    elif cmd == "approve" and len(rest) == 1:
+        approve(rest[0])
+    elif cmd == "status":
+        status()
+    else:
+        die("usage: diego-os-mac install | fetch | approve <sha> | status | serve")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,73 +1,75 @@
-"""Lanzador stdio de SOLO LECTURA para los hijos Python del gateway (proton-mcp, hermes-mcp), con su propio Landlock.
+"""READ-ONLY stdio launcher for the gateway's Python children (proton-mcp, hermes-mcp), with its own Landlock.
 
-Uso (deploy/gateway.toml):
+Usage (deploy/gateway.toml):
 
     /usr/bin/python3.14 -I -S -B -W ignore /home/user/proyectos/diego-os/deploy/launchers/readonly_stdio.py \
-        --connect-tcp P|none --bind-tcp none --scope [--no-udp] [--no-dbus] [--no-unix-socket] --read RUTA... \
-        --write /dev/null [--venv VENV] [--prefetch-secret-tool ATRIBUTO=VALOR,…] [--http-get URL]... \
-        [--restart-on-replace SEGUNDOS] [--attest] -- <módulo>
+        --connect-tcp P|none --bind-tcp none --scope [--no-udp] [--no-dbus] [--no-unix-socket] --read PATH... \
+        --write /dev/null [--venv VENV] [--prefetch-secret-tool ATTRIBUTE=VALUE,…] [--http-get URL]... \
+        [--restart-on-replace SECONDS] [--attest] -- <module>
 
-con cwd = la carpeta del proyecto. Corre con el Python BASE de root (el mismo del venv del hijo) con -I -S: nada del
-venv (ni sus .pth, ni sitecustomize, ni el pyvenv.cfg del proyecto) corre antes que este lanzador, así que el primer
-código no-root del proceso es este archivo. No importa nada de diego_os. Las opciones son las de landlock_exec.py
-(mismo módulo, misma semántica; ver ahí) y aquí son OBLIGATORIAS: --connect-tcp, --bind-tcp, --scope y al menos un
---read (sin --write, el hijo no escribe en ningún archivo). La forma vieja (`<python del venv> -B -W ignore
-readonly_stdio.py …`, sin --venv) sigue funcionando igual, pero el gateway ya no la atestigua (ver gateway/attest.py).
+with cwd = the project folder. Runs with root's BASE Python (the same one as the child's venv) with -I -S: nothing from
+the venv (not its .pth, not sitecustomize, not the project's pyvenv.cfg) runs before this launcher, so the first
+non-root code in the process is this file. It imports nothing from diego_os. The options are those of landlock_exec.py
+(same module, same semantics; see there) and here they are REQUIRED: --connect-tcp, --bind-tcp, --scope and at least
+one --read (without --write, the child writes to no file). The old form (`<venv python> -B -W ignore
+readonly_stdio.py …`, without --venv) still works the same, but the gateway no longer attests it (see gateway/attest.py).
 
-0. --venv VENV (ruta absoluta del venv del proyecto; va en la política que compara el gateway): su
-   lib/pythonX.Y/site-packages se agrega con site.addsitedir() DESPUÉS de restringirse, de entregar el reporte de
-   --attest (descriptor cerrado, variables quitadas) y de la prueba del canal IMAP, justo antes de importar el
-   proyecto: sus .pth y su sitecustomize corren YA bajo Landlock. Si esa carpeta no existe (otro Python), 78.
-1. sys.path como `python -c`, también justo antes de importar el proyecto (nunca antes de restringirse: un módulo
-   del proyecto con nombre de la biblioteca estándar no puede correr sin capa): quita la carpeta de este archivo y
-   pone el cwd primero (los proyectos no están instalados en su venv; se importan desde su carpeta).
-2. sqlite3.connect: a un URI `file:…?mode=ro` cuyo `-wal` NO existe le agrega `immutable=1`. Sin poder escribir
-   (ProtectHome del servicio, Landlock), SQLite no puede crear el `-shm` de una base en modo WAL y falla con
-   "unable to open database file" (p. ej. ~/.hermes/cron/executions.db de estado_hermes). Sin `-wal` no hay
-   nada pendiente de leer fuera de la base, e immutable la abre sin `-shm` ni candados. Con `-wal` presente se
-   abre normal: SQLite usa el `-shm` existente en solo lectura.
-3. --no-dbus: quita DBUS_SESSION_BUS_ADDRESS, DBUS_SYSTEM_BUS_ADDRESS y XDG_RUNTIME_DIR (hermes nunca usa D-Bus).
-   --prefetch-secret-tool ATRIBUTO=VALOR,… (proton; exige --no-dbus y --no-unix-socket): ANTES de restringirse y de
-   quitar esas variables, el lanzador corre `/usr/bin/secret-tool lookup ATRIBUTO VALOR …` (ruta fija, atributos
-   literales: [a-z][a-z0-9_.-]{0,31} = [A-Za-z0-9_.@+-]{1,64}, 1-4 pares sin repetir) con stdin y stderr a /dev/null
-   y 15 s; la contraseña queda SOLO en memoria (nunca en el entorno, en argv ni en un archivo). Si falla: 78 (con
-   --attest, reporte de error SecretPrefetchError). Después, subprocess.run([secret-tool|/usr/bin/secret-tool,
-   "lookup", <los mismos atributos en el mismo orden>], …) del proyecto la devuelve sin ejecutar nada (es lo que
-   hace proton_mcp/imap_ro.BridgeConnection._open, que no se modifica); cualquier otro secret-tool → código 1. Así
-   el hijo no necesita D-Bus: sin bus de sesión (ni StartTransientUnit) y con --no-unix-socket.
-4. Landlock + seccomp (landlock_exec.restrict, que además COMPRUEBA que quedó puesto) ANTES de importar el
-   proyecto: desde aquí el hijo solo lee su lista, solo conecta por TCP a sus puertos (tampoco por TCP Fast Open,
-   MPTCP, SCTP, AF_SMC ni io_uring), no abre listeners (ni bind() ni listen()), con --no-udp no manda datagramas,
-   no habla con sockets abstractos ni manda señales fuera.
-   --restart-on-replace S: una regla de ARCHIVO se pega a su inodo; si cada S segundos alguno de esos archivos
-   ya es otro (reemplazado por rename, p. ej. whisper-money-finance-freshness.json de hermes, cada día) o
-   apareció/desapareció, el hijo sale (0) y el gateway lo relanza en la siguiente llamada con reglas nuevas, en vez
-   de fallar con EACCES hasta que alguien lo reinicie. Nunca amplía nada: solo recicla.
-   --http-get URL (repetible; SOLO http://127.0.0.1:<puerto>/<ruta>, y exige --connect-tcp none): el hijo no tiene
-   TCP. ANTES de restringirse, el lanzador crea un socketpair y un AYUDANTE (fork, sin exec) que se restringe solo:
-   connect() TCP únicamente a los puertos de esas URLs, ningún archivo (solo /dev/null), ni bind/listen, ni UDP, ni
-   sockets UNIX, --scope; stdin/stdout/stderr a /dev/null y ningún otro descriptor heredado. Protocolo: 1 byte (el
-   índice de la URL) → una línea JSON {"status": int} o {"error": "<Clase>"}; solo GET, sin cuerpo, 5 s, lee como
-   mucho 1 KiB y solo interpreta la línea de estado. Sale cuando se cierra el socketpair (muere con el hijo). En el
-   hijo, urllib.request.urlopen se reemplaza: EXACTAMENTE esas URLs con GET van al ayudante (respuesta con .status,
-   usable con `with`; >= 400 → HTTPError, como urllib); cualquier otra cosa → URLError("blocked"). Así hermes-mcp
-   (sin modificar) sigue haciendo GET /health y no puede abrir ningún TCP propio (ni hacia otro host).
-   --attest: reporte de atestación para el gateway (ver landlock_exec.py, "Atestación"), con el del ayudante dentro.
-5. Canal IMAP (proton, mecanismo "imap-proxy" del gateway): si el entorno trae DIEGO_OS_IMAP_CHANNEL_FD (lo pone SOLO
-   el gateway, con el fd por pass_fds; argv no cambia), exige --connect-tcp none (si no, 2), carga imap_channel.py de
-   esta carpeta por ruta (como landlock_exec.py), valida el fd (un socket AF_UNIX SOCK_STREAM; si no, 2), lo deja sin
-   heredar y quita la variable. DESPUÉS de restringirse y de entregar el reporte de --attest, y ANTES de importar el
-   proyecto: el connect() a 127.0.0.1:1143/1025 tiene que dar EACCES (si no, 78), la sesión de prueba que juzga el
-   proxy tiene que pasar (si no, 78) y luego imaplib.IMAP4 va por el canal (imap_channel.install): el único camino del
-   hijo al Bridge es el proxy de solo lectura del gateway.
-6. Apaga la bitácora en TEXTO PLANO y el almacén OAuth del hijo (`audit`, `Store`) ANTES de build(): esas
-   llamadas quedan en la bitácora sellada del gateway.
+0. --venv VENV (absolute path of the project's venv; it goes into the policy the gateway compares): its
+   lib/pythonX.Y/site-packages is added with site.addsitedir() AFTER restricting itself, after delivering the
+   --attest report (descriptor closed, variables removed) and after the IMAP channel test, just before importing the
+   project: its .pth files and its sitecustomize already run UNDER Landlock. If that folder does not exist (another
+   Python), 78.
+1. sys.path like `python -c`, also just before importing the project (never before restricting itself: a project
+   module named like a standard library module must not run without the layer): removes this file's folder and
+   puts the cwd first (the projects are not installed in their venv; they are imported from their folder).
+2. sqlite3.connect: to a `file:…?mode=ro` URI whose `-wal` does NOT exist it adds `immutable=1`. Without write access
+   (the service's ProtectHome, Landlock), SQLite cannot create the `-shm` of a WAL-mode database and fails with
+   "unable to open database file" (e.g. ~/.hermes/cron/executions.db from estado_hermes). Without `-wal` there is
+   nothing pending to read outside the database, and immutable opens it without `-shm` or locks. With `-wal` present
+   it opens normally: SQLite uses the existing `-shm` read-only.
+3. --no-dbus: removes DBUS_SESSION_BUS_ADDRESS, DBUS_SYSTEM_BUS_ADDRESS and XDG_RUNTIME_DIR (hermes never uses D-Bus).
+   --prefetch-secret-tool ATTRIBUTE=VALUE,… (proton; requires --no-dbus and --no-unix-socket): BEFORE restricting
+   itself and before removing those variables, the launcher runs `/usr/bin/secret-tool lookup ATTRIBUTE VALUE …`
+   (fixed path, literal attributes: [a-z][a-z0-9_.-]{0,31} = [A-Za-z0-9_.@+-]{1,64}, 1-4 pairs without repeats)
+   with stdin and stderr to /dev/null and 15 s; the password stays ONLY in memory (never in the environment, argv or
+   a file). If it fails: 78 (with --attest, a SecretPrefetchError error report). Afterwards, the project's
+   subprocess.run([secret-tool|/usr/bin/secret-tool, "lookup", <the same attributes in the same order>], …) returns
+   it without running anything (that is what proton_mcp/imap_ro.BridgeConnection._open does, unmodified); any other
+   secret-tool → exit code 1. So the child does not need D-Bus: no session bus (and no StartTransientUnit) and with
+   --no-unix-socket.
+4. Landlock + seccomp (landlock_exec.restrict, which also CHECKS that it took effect) BEFORE importing the
+   project: from here on the child only reads its list, only connects over TCP to its ports (not via TCP Fast Open,
+   MPTCP, SCTP, AF_SMC or io_uring either), opens no listeners (no bind() or listen()), with --no-udp sends no
+   datagrams, does not talk to abstract sockets and sends no signals outside.
+   --restart-on-replace S: a FILE rule sticks to its inode; if every S seconds one of those files
+   is now a different one (replaced by rename, e.g. hermes' whisper-money-finance-freshness.json, every day) or
+   appeared/disappeared, the child exits (0) and the gateway relaunches it on the next call with new rules, instead
+   of failing with EACCES until someone restarts it. It never widens anything: it only recycles.
+   --http-get URL (repeatable; ONLY http://127.0.0.1:<port>/<path>, and requires --connect-tcp none): the child has no
+   TCP. BEFORE restricting itself, the launcher creates a socketpair and a HELPER (fork, no exec) that restricts
+   itself: TCP connect() only to the ports of those URLs, no files (only /dev/null), no bind/listen, no UDP, no
+   UNIX sockets, --scope; stdin/stdout/stderr to /dev/null and no other inherited descriptor. Protocol: 1 byte (the
+   URL index) → one JSON line {"status": int} or {"error": "<Class>"}; GET only, no body, 5 s, reads at most
+   1 KiB and only interprets the status line. It exits when the socketpair closes (it dies with the child). In the
+   child, urllib.request.urlopen is replaced: EXACTLY those URLs with GET go to the helper (response with .status,
+   usable with `with`; >= 400 → HTTPError, like urllib); anything else → URLError("blocked"). So hermes-mcp
+   (unmodified) keeps doing GET /health and cannot open any TCP of its own (not to another host either).
+   --attest: attestation report for the gateway (see landlock_exec.py, "Attestation"), with the helper's inside.
+5. IMAP channel (proton, the gateway's "imap-proxy" mechanism): if the environment carries DIEGO_OS_IMAP_CHANNEL_FD
+   (set ONLY by the gateway, with the fd via pass_fds; argv does not change), requires --connect-tcp none (otherwise 2),
+   loads imap_channel.py from this folder by path (like landlock_exec.py), validates the fd (an AF_UNIX SOCK_STREAM
+   socket; otherwise 2), makes it non-inheritable and removes the variable. AFTER restricting itself and delivering
+   the --attest report, and BEFORE importing the project: connect() to 127.0.0.1:1143/1025 must give EACCES
+   (otherwise 78), the test session the proxy judges must pass (otherwise 78) and then imaplib.IMAP4 goes through the
+   channel (imap_channel.install): the child's only path to the Bridge is the gateway's read-only proxy.
+6. Turns off the child's PLAIN TEXT log and OAuth store (`audit`, `Store`) BEFORE build(): those
+   calls are recorded in the gateway's sealed log.
 7. build()[0].run("stdio").
 
-Salidas: 2 = uso inválido (también: canal IMAP sin --connect-tcp none o con un fd que no sirve); 78 = Landlock/seccomp
-no se pudo aplicar completo, algo quedó abierto, el ayudante no quedó restringido, --attest sin el canal del gateway,
-el secreto de --prefetch-secret-tool no se pudo leer, el site-packages de --venv no existe, o el canal IMAP: TCP al
-Bridge no negado o la prueba del proxy no pasó (falla cerrado, no se importa nada).
+Exits: 2 = invalid usage (also: IMAP channel without --connect-tcp none or with an unusable fd); 78 = Landlock/seccomp
+could not be fully applied, something stayed open, the helper was not restricted, --attest without the gateway's
+channel, the --prefetch-secret-tool secret could not be read, the --venv site-packages does not exist, or the IMAP
+channel: TCP to the Bridge not denied or the proxy test did not pass (fails closed, nothing is imported).
 """
 
 from __future__ import annotations
@@ -95,37 +97,37 @@ USAGE = ("usage: readonly_stdio.py --connect-tcp P|none --bind-tcp none --scope 
 EX_USAGE = 2
 EX_CONFIG = 78
 RESTART_FLAG = "--restart-on-replace"
-IMAP_CHANNEL_ENV = "DIEGO_OS_IMAP_CHANNEL_FD"   # = imap_channel.ENV_CHANNEL_FD = attest.IMAP_CHANNEL_ENV del gateway
-IMAP_BRIDGE_PORTS = (1143, 1025)              # IMAP y SMTP del Bridge: el hijo con canal no debe alcanzar ninguno
-HELPER_TIMEOUT = 5.0                  # cada GET del ayudante
-HELPER_MAX_RESPONSE = 1024            # lo más que el ayudante lee de una respuesta HTTP
-HELPER_REPLY_MAX = 512                # una línea del ayudante (respuesta a un índice)
-HELPER_HELLO_MAX = 16 * 1024          # su reporte de arranque
+IMAP_CHANNEL_ENV = "DIEGO_OS_IMAP_CHANNEL_FD"   # = imap_channel.ENV_CHANNEL_FD = the gateway's attest.IMAP_CHANNEL_ENV
+IMAP_BRIDGE_PORTS = (1143, 1025)              # the Bridge's IMAP and SMTP: a child with a channel must reach neither
+HELPER_TIMEOUT = 5.0                  # each helper GET
+HELPER_MAX_RESPONSE = 1024            # the most the helper reads of an HTTP response
+HELPER_REPLY_MAX = 512                # one helper line (reply to an index)
+HELPER_HELLO_MAX = 16 * 1024          # its startup report
 HELPER_HELLO_TIMEOUT = 15.0
 _STATUS_LINE = re.compile(rb"HTTP/1\.[01] ([1-5][0-9][0-9])(?: [\x20-\x7e]*)?")
 _ERROR_CLASS = re.compile(r"[A-Za-z][A-Za-z0-9]{0,39}")
 VENV_FLAG = "--venv"
 PREFETCH_FLAG = "--prefetch-secret-tool"
-# Ruta FIJA (nunca de la config ni del entorno). Solo una prueba la cambia, cargando este módulo y asignándola.
+# FIXED path (never from config or the environment). Only a test changes it, by loading this module and assigning it.
 SECRET_TOOL = "/usr/bin/secret-tool"
 SECRET_TOOL_TIMEOUT = 15.0
 SECRET_MAX_BYTES = 4096
 MAX_SECRET_ATTRS = 4
-# Nombre y valor nunca empiezan con "-": secret-tool los pasaría a su parser de opciones (p. ej. "--help" imprime el uso
-# en stdout con código 0 y eso se tomaría como la contraseña).
+# Name and value never start with "-": secret-tool would pass them to its option parser (e.g. "--help" prints usage
+# to stdout with exit code 0 and that would be taken as the password).
 _SECRET_ATTR = re.compile(r"[a-z][a-z0-9_.-]{0,31}")
 _SECRET_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@+-]{0,63}")
 
 
 def readonly_uri(database: object) -> object:
-    """`file:<ruta>?mode=ro…` sin `<ruta>-wal` → el mismo URI con `&immutable=1`. Todo lo demás, tal cual."""
+    """`file:<path>?mode=ro…` without `<path>-wal` → the same URI with `&immutable=1`. Everything else, as is."""
     if not isinstance(database, str) or not database.startswith("file:"):
         return database
     path, _, query = database[len("file:"):].partition("?")
     params = dict(parse_qsl(query, keep_blank_values=True))
     if params.get("mode") != "ro" or "immutable" in params:
         return database
-    if path.startswith("//"):  # file://<autoridad>/ruta: solo la autoridad vacía o localhost
+    if path.startswith("//"):  # file://<authority>/path: only an empty authority or localhost
         authority, _, rest = path[2:].partition("/")
         if authority not in ("", "localhost"):
             return database
@@ -151,18 +153,18 @@ def install_sqlite_readonly() -> None:
 
 
 def landlock_module(here: str) -> ModuleType:
-    """landlock_exec.py de esta misma carpeta, cargado por ruta (sin tocar sys.path ni escribir __pycache__)."""
+    """landlock_exec.py from this same folder, loaded by path (without touching sys.path or writing __pycache__)."""
     spec = importlib.util.spec_from_file_location("_dos_landlock_exec", os.path.join(here, "landlock_exec.py"))
     if spec is None or spec.loader is None:
         raise ImportError("landlock_exec.py")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module  # dataclasses lo busca ahí al crear Policy
+    sys.modules[spec.name] = module  # dataclasses looks it up there when creating Policy
     spec.loader.exec_module(module)
     return module
 
 
 def imap_channel_module(here: str) -> ModuleType:
-    """imap_channel.py de esta misma carpeta, cargado por ruta (sin tocar sys.path ni escribir __pycache__)."""
+    """imap_channel.py from this same folder, loaded by path (without touching sys.path or writing __pycache__)."""
     spec = importlib.util.spec_from_file_location("_dos_imap_channel", os.path.join(here, "imap_channel.py"))
     if spec is None or spec.loader is None:
         raise ImportError("imap_channel.py")
@@ -180,14 +182,14 @@ def _identity(path: str) -> tuple[int, int] | None:
 
 
 def file_rules(read: tuple[str, ...]) -> dict[str, tuple[int, int] | None]:
-    """Las reglas --read que NO son carpetas (o que no existen todavía): su inodo de ahora."""
+    """The --read rules that are NOT folders (or do not exist yet): their current inode."""
     paths = (value.removeprefix("-") for value in read)
     return {path: _identity(path) for path in paths if not os.path.isdir(path)}
 
 
 def restart_on_replace(watched: dict[str, tuple[int, int] | None], every: float) -> threading.Thread:
-    """Hilo (creado DESPUÉS de Landlock: hereda la capa) que termina el proceso si un archivo vigilado cambió de
-    inodo. os._exit: el gateway ve el hijo muerto y lo relanza una vez en la siguiente llamada."""
+    """Thread (created AFTER Landlock: it inherits the layer) that ends the process if a watched file changed
+    inode. os._exit: the gateway sees the child dead and relaunches it once on the next call."""
     def watch() -> None:
         while True:
             time.sleep(every)
@@ -199,18 +201,18 @@ def restart_on_replace(watched: dict[str, tuple[int, int] | None], every: float)
     return thread
 
 
-class LaunchArgs(NamedTuple):         # NamedTuple: se puede cargar por ruta sin registrarse en sys.modules
+class LaunchArgs(NamedTuple):         # NamedTuple: can be loaded by path without registering in sys.modules
     policy: Any                   # landlock_exec.Policy
     module: str
     every: float | None           # --restart-on-replace
-    http_get: tuple[str, ...]     # --http-get, en orden (el índice es el byte del protocolo del ayudante)
+    http_get: tuple[str, ...]     # --http-get, in order (the index is the helper protocol byte)
     attest: bool
     venv: str | None = None       # --venv
-    secret: tuple[tuple[str, str], ...] = ()   # --prefetch-secret-tool, en orden
+    secret: tuple[tuple[str, str], ...] = ()   # --prefetch-secret-tool, in order
 
 
 def parse_secret_attrs(values: list[str]) -> tuple[tuple[str, str], ...]:
-    """--prefetch-secret-tool A=V,B=W (una sola vez): pares literales estrictos, 1-4, sin repetir atributo."""
+    """--prefetch-secret-tool A=V,B=W (only once): strict literal pairs, 1-4, no repeated attribute."""
     if not values:
         return ()
     if len(values) != 1 or len(values[0]) > 512:
@@ -227,7 +229,7 @@ def parse_secret_attrs(values: list[str]) -> tuple[tuple[str, str], ...]:
 
 
 def parse_venv(values: list[str]) -> str | None:
-    """--venv RUTA (una sola vez): absoluta y normalizada, nunca "/"."""
+    """--venv PATH (only once): absolute and normalized, never "/"."""
     if not values:
         return None
     venv = values[0]
@@ -237,8 +239,8 @@ def parse_venv(values: list[str]) -> str | None:
 
 
 def parse_args(ll: ModuleType, argv: list[str]) -> LaunchArgs:
-    """Las opciones de este lanzador (lo de después del script). PolicyError/ValueError = uso inválido. El gateway
-    usa este MISMO parser para saber qué política esperar (gateway/attest.py)."""
+    """This launcher's options (what comes after the script). PolicyError/ValueError = invalid usage. The gateway
+    uses this SAME parser to know which policy to expect (gateway/attest.py)."""
     opts, rest = ll.split(argv)
     opts, every_values = ll.take_values(opts, RESTART_FLAG)
     opts, urls = ll.take_values(opts, ll.HTTP_GET_FLAG)
@@ -257,16 +259,16 @@ def parse_args(ll: ModuleType, argv: list[str]) -> LaunchArgs:
     if len(rest) != 1 or not _MODULE.fullmatch(rest[0]) or not complete:
         raise ValueError("usage")
     if http_get and policy.connect != frozenset():
-        raise ValueError("--http-get needs --connect-tcp none")      # el hijo no tiene TCP propio
+        raise ValueError("--http-get needs --connect-tcp none")      # the child has no TCP of its own
     secret = parse_secret_attrs(secret_values)
     if secret and not (policy.no_dbus and policy.no_unix):
-        raise ValueError(f"{PREFETCH_FLAG} needs --no-dbus and --no-unix-socket")   # si no, no tiene sentido
+        raise ValueError(f"{PREFETCH_FLAG} needs --no-dbus and --no-unix-socket")   # otherwise it makes no sense
     return LaunchArgs(policy, rest[0], every, http_get, attest, parse_venv(venv_values), secret)
 
 
 def launcher_json(args: LaunchArgs) -> dict[str, object]:
-    """Lo de este lanzador que el gateway compara junto con la política (va dentro de "policy" del reporte). Solo
-    lo que está: sin --venv ni --prefetch-secret-tool, la política de siempre."""
+    """What the gateway compares from this launcher along with the policy (it goes inside the report's "policy"). Only
+    what is present: without --venv or --prefetch-secret-tool, the usual policy."""
     out: dict[str, object] = {}
     if args.venv is not None:
         out["venv"] = args.venv
@@ -276,18 +278,18 @@ def launcher_json(args: LaunchArgs) -> dict[str, object]:
 
 
 def venv_site_packages(venv: str) -> str:
-    """El site-packages del venv para ESTE Python (lib/pythonX.Y/site-packages)."""
+    """The venv's site-packages for THIS Python (lib/pythonX.Y/site-packages)."""
     return os.path.join(venv, "lib", f"python{sys.version_info[0]}.{sys.version_info[1]}", "site-packages")
 
 
 # ------------------------------------------------------------------------------------------------ secreto
 
 class SecretPrefetchError(RuntimeError):
-    """secret-tool no devolvió el secreto (sin mensaje útil: nunca se muestra nada de su salida)."""
+    """secret-tool did not return the secret (no useful message: nothing from its output is ever shown)."""
 
 
 class VenvError(RuntimeError):
-    """El site-packages de --venv no existe para este Python."""
+    """The --venv site-packages does not exist for this Python."""
 
 
 def _secret_argv(attrs: tuple[tuple[str, str], ...]) -> list[str]:
@@ -295,8 +297,8 @@ def _secret_argv(attrs: tuple[tuple[str, str], ...]) -> list[str]:
 
 
 def prefetch_secret(attrs: tuple[tuple[str, str], ...], environ: dict[str, str]) -> str:
-    """`SECRET_TOOL lookup A V …` ANTES de la capa (con el D-Bus del entorno). Solo la contraseña, en memoria: sin
-    el salto de línea final, nunca vacía ni de más de 4 KiB. SecretPrefetchError si no."""
+    """`SECRET_TOOL lookup A V …` BEFORE the layer (with the environment's D-Bus). Only the password, in memory: without
+    the final newline, never empty and never over 4 KiB. SecretPrefetchError otherwise."""
     try:
         result = subprocess.run([SECRET_TOOL, *_secret_argv(attrs)], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=environ, close_fds=True,
@@ -316,9 +318,9 @@ def prefetch_secret(attrs: tuple[tuple[str, str], ...], environ: dict[str, str])
 
 
 def install_secret_shim(attrs: tuple[tuple[str, str], ...], secret: str) -> None:
-    """subprocess.run([secret-tool|/usr/bin/secret-tool, "lookup", <attrs en orden>], …) → el secreto ya leído, sin
-    ejecutar nada (stdout como texto si se pidió texto). Otro secret-tool → código 1 sin ejecutar nada (sin D-Bus
-    fallaría igual). Cualquier otro comando, tal cual."""
+    """subprocess.run([secret-tool|/usr/bin/secret-tool, "lookup", <attrs in order>], …) → the secret already read,
+    without running anything (stdout as text if text was asked for). Any other secret-tool → exit code 1 without
+    running anything (without D-Bus it would fail anyway). Any other command, as is."""
     original = subprocess.run
     expected = _secret_argv(attrs)
 
@@ -338,7 +340,7 @@ def install_secret_shim(attrs: tuple[tuple[str, str], ...], secret: str) -> None
 # ------------------------------------------------------------------------------------------------ ayudante HTTP
 
 class HelperError(RuntimeError):
-    """El ayudante de --http-get no quedó restringido o no contestó como debe."""
+    """The --http-get helper was not restricted or did not answer as it should."""
 
 
 def _send_line(sock: socket.socket, payload: dict[str, Any]) -> None:
@@ -346,13 +348,13 @@ def _send_line(sock: socket.socket, payload: dict[str, Any]) -> None:
 
 
 def _http_status(port: int, path: str) -> dict[str, Any]:
-    """GET http://127.0.0.1:<port><path>, sin cuerpo; solo la línea de estado, de lo que llegue en 1 KiB y 5 s."""
+    """GET http://127.0.0.1:<port><path>, no body; only the status line, from whatever arrives within 1 KiB and 5 s."""
     deadline = time.monotonic() + HELPER_TIMEOUT
     data = b""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
             conn.settimeout(HELPER_TIMEOUT)
-            conn.connect(("127.0.0.1", port))                # IPv4 numérica: sin getaddrinfo ni archivos
+            conn.connect(("127.0.0.1", port))                # numeric IPv4: no getaddrinfo, no files
             conn.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                           "User-Agent: diego-os-readonly-stdio\r\nAccept: */*\r\nConnection: close\r\n\r\n"
                           ).encode("ascii"))
@@ -376,8 +378,8 @@ def _http_status(port: int, path: str) -> dict[str, Any]:
 
 def _helper_main(ll: ModuleType, sock: socket.socket, targets: list[tuple[int, str]], canary: str | None,
                  probe_ports: tuple[int, ...] | None = None) -> None:
-    """El ayudante (proceso hijo del lanzador, sin exec): se restringe, informa y atiende índices hasta EOF.
-    probe_ports: los del gateway menos los del ayudante (None: reporte v1, gateway anterior)."""
+    """The helper (child process of the launcher, no exec): restricts itself, reports and serves indexes until EOF.
+    probe_ports: the gateway's minus the helper's (None: v1 report, older gateway)."""
     policy = ll.http_helper_policy(port for port, _ in targets)
     ports = ll.helper_probe_ports(probe_ports, policy)
     try:
@@ -399,8 +401,8 @@ def _helper_main(ll: ModuleType, sock: socket.socket, targets: list[tuple[int, s
 
 
 class HttpHelper:
-    """Lado del hijo: el socketpair con el ayudante. Un GET a la vez; si el protocolo se rompe, queda roto (falla
-    cerrado: URLError hasta que el hijo se relance)."""
+    """Child side: the socketpair with the helper. One GET at a time; if the protocol breaks, it stays broken (fails
+    closed: URLError until the child is relaunched)."""
 
     def __init__(self, pid: int, sock: socket.socket):
         self.pid, self._sock = pid, sock
@@ -427,7 +429,7 @@ class HttpHelper:
         return reply
 
     def hello(self) -> dict[str, Any]:
-        """El reporte de arranque del ayudante (para la atestación). HelperError si no quedó restringido."""
+        """The helper's startup report (for the attestation). HelperError if it was not restricted."""
         try:
             reply = self._read_line(HELPER_HELLO_MAX, HELPER_HELLO_TIMEOUT)
         except (OSError, ValueError) as exc:
@@ -458,18 +460,18 @@ class HttpHelper:
 
 def start_http_helper(ll: ModuleType, urls: tuple[str, ...], canary: str | None,
                       probe_ports: tuple[int, ...] | None = None) -> HttpHelper:
-    """fork() ANTES de restringir al hijo (el ayudante se pone su propia capa: los puertos que el hijo no tendrá)."""
+    """fork() BEFORE restricting the child (the helper puts on its own layer: the ports the child will not have)."""
     targets = [ll.parse_http_get(url) for url in urls]
     mine, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     devnull = os.open(os.devnull, os.O_RDWR)
     pid = os.fork()
-    if pid == 0:                                             # el ayudante
+    if pid == 0:                                             # the helper
         try:
             mine.close()
-            for target in (0, 1, 2):                         # nunca toca el canal MCP del gateway
+            for target in (0, 1, 2):                         # never touches the gateway's MCP channel
                 os.dup2(devnull, target)
             keep = theirs.fileno()
-            os.closerange(3, keep)                           # ni el descriptor de la atestación ni nada heredado
+            os.closerange(3, keep)                           # nor the attestation descriptor nor anything inherited
             os.closerange(keep + 1, os.sysconf("SC_OPEN_MAX"))
             _helper_main(ll, theirs, targets, canary, probe_ports)
         finally:
@@ -480,7 +482,7 @@ def start_http_helper(ll: ModuleType, urls: tuple[str, ...], canary: str | None,
 
 
 class HelperResponse:
-    """Lo que urlopen devuelve para una URL permitida: solo el estado (hermes-mcp solo lee .status)."""
+    """What urlopen returns for an allowed URL: only the status (hermes-mcp only reads .status)."""
 
     def __init__(self, url: str, status: int, headers: Any):
         self.url, self.status, self.code, self.reason, self.headers = url, status, status, "", headers
@@ -508,8 +510,8 @@ class HelperResponse:
 
 
 def install_urlopen_shim(helper: HttpHelper, urls: tuple[str, ...]) -> None:
-    """urllib.request.urlopen: EXACTAMENTE las URLs de --http-get con GET (sin cuerpo ni opciones) van al ayudante;
-    cualquier otra cosa → URLError("blocked"). El hijo no tiene TCP: un camino que no pase por aquí falla igual."""
+    """urllib.request.urlopen: EXACTLY the --http-get URLs with GET (no body, no options) go to the helper;
+    anything else → URLError("blocked"). The child has no TCP: a path that does not go through here fails anyway."""
     import email.message
     import urllib.error
     import urllib.request
@@ -539,7 +541,7 @@ def install_urlopen_shim(helper: HttpHelper, urls: tuple[str, ...]) -> None:
 # ------------------------------------------------------------------------------------------------ main
 
 def _fail(channel: Any, helper: HttpHelper | None, exc: BaseException, message: str) -> int:
-    """Antes de importar el proyecto: el error (solo su clase) al gateway, el ayudante detenido y 78."""
+    """Before importing the project: the error (only its class) to the gateway, the helper stopped and 78."""
     if channel is not None:
         channel.fail(exc)
     if helper is not None:
@@ -557,7 +559,7 @@ def main(argv: list[str]) -> int:
         print(USAGE, file=sys.stderr)
         return EX_USAGE
     policy = args.policy
-    # Canal IMAP (antes que nada más: ni el ayudante de --http-get ni el proyecto ven la variable).
+    # IMAP channel (before anything else: neither the --http-get helper nor the project sees the variable).
     imap_value = os.environ.pop(IMAP_CHANNEL_ENV, None)
     imap = imap_fd = None
     if imap_value is not None:
@@ -577,7 +579,7 @@ def main(argv: list[str]) -> int:
         except ll.PolicyError as exc:
             print(f"readonly_stdio: {exc}", file=sys.stderr)
             return EX_CONFIG
-    for name in ll.ATTEST_ENV:                               # nunca llegan al proyecto
+    for name in ll.ATTEST_ENV:                               # never reach the project
         os.environ.pop(name, None)
     probe_ports = channel.probe_ports if channel is not None else None
     install_sqlite_readonly()
@@ -586,12 +588,12 @@ def main(argv: list[str]) -> int:
         return _fail(channel, None, VenvError("venv"), "--venv: no site-packages for this Python")
     helper = None
     if args.http_get:
-        # El shim: se carga aquí, antes de la capa y con sys.path todavía sin el cwd (solo la biblioteca estándar).
+        # The shim: loaded here, before the layer and with sys.path still without the cwd (standard library only).
         for name in ("email.message", "urllib.error", "urllib.request"):
             importlib.import_module(name)
         helper = start_http_helper(ll, args.http_get, channel.canary if channel is not None else None, probe_ports)
     secret = None
-    if args.secret:                   # con el D-Bus del entorno, antes de quitarlo y de la capa; después del fork
+    if args.secret:                   # with the environment's D-Bus, before removing it and before the layer; after the fork
         try:
             secret = prefetch_secret(args.secret, dict(os.environ))
         except SecretPrefetchError as exc:
@@ -613,15 +615,15 @@ def main(argv: list[str]) -> int:
             print("readonly_stdio: --attest: the report could not be delivered", file=sys.stderr)
             return EX_CONFIG
     if imap is not None and imap_fd is not None:
-        # Ya restringido y con el reporte entregado; todavía sin importar nada del proyecto.
+        # Already restricted and with the report delivered; nothing from the project imported yet.
         if not imap.tcp_blocked(IMAP_BRIDGE_PORTS):
             print("readonly_stdio: imap channel: tcp to the bridge is not denied", file=sys.stderr)
             return EX_CONFIG
         if not imap.run_probe(imap_fd):
             print("readonly_stdio: imap channel: the proxy probe did not pass", file=sys.stderr)
             return EX_CONFIG
-        # Con contraseña precargada: si el Bridge niega el LOGIN (p. ej. tras rotarla), el hijo sale para que el
-        # gateway lo relance y vuelva a leer el keyring (sin devolver D-Bus al hijo).
+        # With a prefetched password: if the Bridge denies LOGIN (e.g. after rotating it), the child exits so the
+        # gateway relaunches it and reads the keyring again (without giving D-Bus back to the child).
         imap.install(imap_fd, on_auth_failed=(lambda: os._exit(1)) if secret is not None else None)
     if helper is not None:
         install_urlopen_shim(helper, args.http_get)
@@ -629,17 +631,17 @@ def main(argv: list[str]) -> int:
         install_secret_shim(args.secret, secret)
     if watched and args.every is not None:
         restart_on_replace(watched, args.every)
-    # Recién aquí, ya bajo la capa y con el reporte entregado: el venv (sus .pth y sitecustomize corren ahora) y el
-    # cwd primero en sys.path. Nada del proyecto ni de su venv corrió antes.
-    if site_packages is not None and site_packages not in sys.path:     # con -S nunca está (sin -S, ya corrió)
+    # Only here, already under the layer and with the report delivered: the venv (its .pth and sitecustomize run now)
+    # and the cwd first in sys.path. Nothing from the project or its venv ran before.
+    if site_packages is not None and site_packages not in sys.path:     # with -S it is never there (without -S, it already ran)
         import site
 
         site.addsitedir(site_packages)
     sys.path[:] = [p for p in sys.path if os.path.realpath(p or os.curdir) != here]
     sys.path.insert(0, os.getcwd())
     server = importlib.import_module(args.module)
-    server.audit = lambda *a, **k: None      # bitácora en texto plano del hijo: apagada
-    server.Store = lambda *a, **k: None      # su almacén OAuth (solo sirve para su HTTP): apagado
+    server.audit = lambda *a, **k: None      # the child's plain text log: off
+    server.Store = lambda *a, **k: None      # its OAuth store (only used by its HTTP): off
     server.build()[0].run("stdio")
     return 0
 

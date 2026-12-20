@@ -1,32 +1,34 @@
-"""Adaptador `linkedin` (dominio social): KPIs diarios que calcula el Director de LinkedIn. Solo lectura.
+"""`linkedin` adapter (social domain): daily KPIs computed by the LinkedIn Director. Read only.
 
-Lee `~/linkedin/metrics/days/<AAAA-MM-DD>/kpi.json`, que escribe `scripts/kpi_daily.py`. El Director lo regenera
-tres veces por día D: al abrir D (07:30, parcial), al cerrar D (23:15, parcial) y al abrir D+1 (día completo).
-Cada regeneración actualiza el mismo evento por `data_hash`; el `ts` no se mueve.
+Reads `~/linkedin/metrics/days/<YYYY-MM-DD>/kpi.json`, written by `scripts/kpi_daily.py`. The Director
+regenerates it three times per day D: when opening D (07:30, partial), when closing D (23:15, partial) and when
+opening D+1 (full day). Each regeneration updates the same event by `data_hash`; the `ts` does not move.
 
-Evento `linkedin_day` (`source_id` = la fecha, `ts` = medianoche local):
-- `interactions` e `impressions`: crecimiento atribuido al día interpolando entre snapshots de cada artefacto
-  (anclado en 0 al publicar; plano después del último snapshot: no se inventa crecimiento). Por eso un 0 solo es
-  dato si el día ya cerró y algún artefacto de <7 días tuvo snapshot en las 24 h hasta el corte; si no, se omite.
-- `messages_inbound` (DMs entrantes atendidos) y `messages_inbound_people` (cuántas personas, nunca quiénes).
-- Perfil, solo si la última lectura se tomó ese mismo día (`profile_measured_today`): `followers`,
-  `search_appearances_card_level` y `profile_viewers_card_level`, con `profile_measured_at`. Los visitantes son el
-  NIVEL de una tarjeta móvil de LinkedIn, no un conteo diario; `profile_viewers_card_change_1d/_7d` es su cambio
-  (lo que kpi_daily.py llama `profile_viewers` del día y de 7 días). Una lectura de otro día no se arrastra.
-- `output`: lo que se hizo ese día (comentarios, respuestas en hilo, posts, DMs, invitaciones, catch-up).
-- `targets` del plan del día (solo números) y `target_ratios` cuando existen y su KPI entró.
-- `coverage`: artefactos de <7 días, `unmeasured` (sin ningún snapshot) y `stale_24h` (sin snapshot en 24 h: su
-  crecimiento quedó plano). Ambos son punto ciego que subcuenta, nunca cero.
-- `generated_at` y `partial_day` (el archivo se generó antes de que terminara el día).
+Event `linkedin_day` (`source_id` = the date, `ts` = local midnight):
+- `interactions` and `impressions`: growth attributed to the day by interpolating between each artifact's
+  snapshots (anchored at 0 on publish; flat after the last snapshot: no growth is invented). So a 0 is only data
+  if the day is closed and some artifact under 7 days old had a snapshot in the 24 h up to the cutoff; otherwise
+  it is omitted.
+- `messages_inbound` (inbound DMs handled) and `messages_inbound_people` (how many people, never who).
+- Profile, only if the last reading was taken that same day (`profile_measured_today`): `followers`,
+  `search_appearances_card_level` and `profile_viewers_card_level`, with `profile_measured_at`. Viewers are the
+  LEVEL of a LinkedIn rolling card, not a daily count; `profile_viewers_card_change_1d/_7d` is its change
+  (what kpi_daily.py calls `profile_viewers` for the day and for 7 days). A reading from another day is not
+  carried forward.
+- `output`: what was done that day (comments, thread replies, posts, DMs, invites, catch-up).
+- `targets` from the day's plan (numbers only) and `target_ratios` when they exist and their KPI got in.
+- `coverage`: artifacts under 7 days old, `unmeasured` (no snapshot at all) and `stale_24h` (no snapshot in 24 h:
+  their growth went flat). Both are blind spots that undercount, never zero.
+- `generated_at` and `partial_day` (the file was generated before the day ended).
 
-Nunca entran `unmeasured_slugs` (nombran personas y posts), `alerts`, `method` ni la etiqueta de ventana de la
-tarjeta (salvo que tenga forma de ventana, p. ej. `90d`). No se leen `plan.*`, `notes.md`, `ticks.jsonl`,
-`operator_reports.jsonl` ni los logs del Director: son texto libre. `metrics/daily/HISTORY.jsonl` se ignora: solo
-trae ventanas móviles.
+Never included: `unmeasured_slugs` (they name people and posts), `alerts`, `method`, or the card's window label
+(unless it is shaped like a window, e.g. `90d`). `plan.*`, `notes.md`, `ticks.jsonl`, `operator_reports.jsonl`
+and the Director's logs are not read: they are free text. `metrics/daily/HISTORY.jsonl` is ignored: it only has
+rolling windows.
 
-Ausente ≠ cero: `None`, NaN, ±inf o tipos raros se omiten; un archivo sin ningún valor no produce evento. Un
-`kpi.json` faltante o ilegible se salta y se cuenta; si ninguno de la ventana se puede leer, falla. Sin borrados:
-que desaparezca una carpeta no es un borrado en origen.
+Absent ≠ zero: `None`, NaN, ±inf or odd types are omitted; a file with no value produces no event. A missing or
+unreadable `kpi.json` is skipped and counted; if none in the window can be read, it fails. No deletions: a
+folder disappearing is not a deletion at the source.
 """
 
 from __future__ import annotations
@@ -47,32 +49,32 @@ EVENT_TYPE = "linkedin_day"
 DEFAULT_DAYS = 14
 DAYS_DIR = config.HOME / "linkedin" / "metrics" / "days"
 KPI_FILE = "kpi.json"
-MAX_FILE_BYTES = 1024 * 1024  # un kpi.json real pesa ~3 KB
+MAX_FILE_BYTES = 1024 * 1024  # a real kpi.json is ~3 KB
 
 _DAY_DIR = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-# La etiqueta de ventana la escriben agentes: solo entra con forma de ventana (`90d`), nunca un slug cualquiera.
+# The window label is written by agents: it only gets in when shaped like a window (`90d`), never any slug.
 _WINDOW = re.compile(r"^\d{1,3}d$")
-# Un archivo que parsea pero trae valores imposibles se salta (cuenta como ilegible), no tumba la corrida.
+# A file that parses but has impossible values is skipped (counts as unreadable), it does not bring down the run.
 _BAD_DOC = (ValueError, TypeError, OverflowError, RecursionError)
 
-# KPI de kpi_daily.py → nombre en Diego OS (para `targets`). `profile_viewers` es el cambio de la tarjeta.
+# kpi_daily.py KPI → name in Diego OS (for `targets`). `profile_viewers` is the card's change.
 TARGET_NAMES = {"interactions": "interactions", "impressions": "impressions", "messages": "messages_inbound",
                 "profile_viewers": "profile_viewers_card_change_1d"}
 OUTPUT_KEYS = ("comments_sent", "thread_replies", "posts_published", "dms_sent", "invites_sent", "catchup_actions")
 COVERAGE_KEYS = ("artifacts_7d", "unmeasured", "stale_24h")
-# Llaves que describen la lectura del perfil pero no son una medición: solas no justifican un evento.
+# Keys that describe the profile reading but are not a measurement: on their own they do not justify an event.
 _NOT_VALUES = frozenset({"profile_measured_at", "profile_measured_today", "profile_viewers_card_window"})
 
 
 class LinkedinUnreadable(RuntimeError):
-    """Ningún kpi.json de la ventana se pudo leer: el hueco no se calla."""
+    """No kpi.json in the window could be read: the gap is not hidden."""
 
 
-# --------------------------------------------------------------------------- valores seguros
+# --------------------------------------------------------------------------- safe values
 
 
 def _num(value: Any) -> int | float | None:
-    """Número finito; NaN, ±inf, bool y enteros que no caben en un float cuentan como ausentes."""
+    """Finite number; NaN, ±inf, bool and integers that do not fit in a float count as absent."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
@@ -82,7 +84,7 @@ def _num(value: Any) -> int | float | None:
 
 
 def _int(value: Any) -> int | None:
-    """Entero con signo (3.0 → 3); con decimales no es un conteo y cuenta como ausente."""
+    """Signed integer (3.0 → 3); with decimals it is not a count and counts as absent."""
     number = _num(value)
     if number is None or (isinstance(number, float) and not number.is_integer()):
         return None
@@ -99,7 +101,7 @@ def _window(value: Any) -> str | None:
 
 
 def _instant(value: Any) -> datetime | None:
-    """ISO con desfase, en hora local; sin desfase, inválido o fuera de rango cuenta como ausente."""
+    """ISO with offset, in local time; no offset, invalid or out of range counts as absent."""
     if not isinstance(value, str):
         return None
     try:
@@ -121,11 +123,11 @@ def day_start(day: date) -> datetime:
     return datetime.combine(day, time.min, tzinfo=config.TZ)
 
 
-# --------------------------------------------------------------------------- normalizador
+# --------------------------------------------------------------------------- normalizer
 
 
 def _targets(vs_target: dict[str, Any]) -> tuple[dict[str, int | float], dict[str, int | float]]:
-    """Meta numérica por KPI conocido (una meta 0 es una meta) y su razón solo si es un número."""
+    """Numeric target per known KPI (a 0 target is a target) and its ratio only if it is a number."""
     targets: dict[str, int | float] = {}
     ratios: dict[str, int | float] = {}
     for kpi, name in TARGET_NAMES.items():
@@ -141,11 +143,12 @@ def _targets(vs_target: dict[str, Any]) -> tuple[dict[str, int | float], dict[st
 
 
 def _zero_growth_is_data(partial: bool | None, coverage: dict[str, int]) -> bool:
-    """¿Un 0 de `interactions`/`impressions` es una medición?
+    """Is a 0 in `interactions`/`impressions` a measurement?
 
-    kpi_daily.py deja plana cada serie después de su último snapshot: si ese día nadie midió, sale 0 y ese 0 es
-    «sin medir». Solo es dato si el día ya cerró y algún artefacto de <7 días tuvo snapshot en las 24 h hasta el
-    corte (no está en `unmeasured` ni en `stale_24h`). El Director no regenera D después de la mañana de D+1.
+    kpi_daily.py keeps each series flat after its last snapshot: if nobody measured that day, it shows 0 and that
+    0 means "not measured". It is only data if the day is closed and some artifact under 7 days old had a snapshot
+    in the 24 h up to the cutoff (it is not in `unmeasured` or `stale_24h`). The Director does not regenerate D
+    after the morning of D+1.
     """
     if partial is not False or any(key not in coverage for key in COVERAGE_KEYS):
         return False
@@ -158,14 +161,14 @@ def _growth(value: Any, zero_is_data: bool) -> int | None:
 
 
 def _profile(day: date, profile: dict[str, Any], kpis: dict[str, Any]) -> dict[str, Any]:
-    """Valores de la lectura de perfil, solo si se tomó ese mismo día (hora local).
+    """Values from the profile reading, only if it was taken that same day (local time).
 
-    kpi_daily.py arrastra la última lectura disponible; un nivel leído otro día no es el de D (y ya está en el
-    evento de su propio día), así que no se arrastra.
+    kpi_daily.py carries the last available reading forward; a level read on another day is not D's (and it is
+    already in its own day's event), so it is not carried forward.
     """
     measured_at = _instant(profile.get("measured_at"))
     if measured_at is None:
-        # Sin hora de lectura legible: solo se afirma «no se midió» si kpi_daily.py lo dice.
+        # No readable reading time: "not measured" is only stated if kpi_daily.py says so.
         return {"profile_measured_today": False if profile.get("measured_today") is False else None}
     if measured_at.date() != day:
         return {"profile_measured_today": False}
@@ -175,7 +178,7 @@ def _profile(day: date, profile: dict[str, Any], kpis: dict[str, Any]) -> dict[s
         "search_appearances_card_level": _count(profile.get("search_appearances")),
         "profile_viewers_card_level": _count(profile.get("level")),
         "profile_viewers_card_window": _window(profile.get("window")),
-        # kpi_daily.py copia change_1d en day.profile_viewers: es el mismo dato.
+        # kpi_daily.py copies change_1d into day.profile_viewers: it is the same value.
         "profile_viewers_card_change_1d": change_1d if change_1d is not None else _int(kpis.get("profile_viewers")),
         "profile_viewers_card_change_7d": _int(profile.get("change_7d")),
         "profile_measured_at": measured_at.isoformat(),
@@ -200,7 +203,7 @@ def normalize_day(day: date, doc: dict[str, Any]) -> Event | None:
         "targets": targets,
         "coverage": coverage,
     })
-    # Una razón solo acompaña a un KPI que entró: la de un 0 sin medir sería otro 0 falso.
+    # A ratio only goes with a KPI that got in: the ratio of an unmeasured 0 would be another false 0.
     ratios = {name: ratio for name, ratio in ratios.items() if name in data}
     if ratios:
         data["target_ratios"] = ratios
@@ -216,11 +219,11 @@ def normalize_day(day: date, doc: dict[str, Any]) -> Event | None:
     })
 
 
-# --------------------------------------------------------------------------- adaptador
+# --------------------------------------------------------------------------- adapter
 
 
 class LinkedinAdapter(Adapter):
-    """Una carpeta de día → a lo más un evento. Sin reconcile: que falte una carpeta no es un borrado."""
+    """One day folder → at most one event. No reconcile: a missing folder is not a deletion."""
 
     source = SOURCE
     version = "1.0.0"
@@ -260,25 +263,25 @@ class LinkedinAdapter(Adapter):
 
     @staticmethod
     def _load(path: Path) -> dict[str, Any] | None:
-        """Documento o None si es ilegible. Solo lectura: no se escribe, bloquea ni renombra nada."""
+        """Document, or None if unreadable. Read only: nothing is written, locked or renamed."""
         try:
             if path.stat().st_size > MAX_FILE_BYTES:
                 return None
             doc = json.loads(path.read_bytes())
-        except (OSError, ValueError, RecursionError):  # JSONDecodeError y UnicodeDecodeError son ValueError
+        except (OSError, ValueError, RecursionError):  # JSONDecodeError and UnicodeDecodeError are ValueError
             return None
         return doc if isinstance(doc, dict) else None
 
     def _event(self, day: date, path: Path) -> tuple[bool, Event | None]:
-        """(legible, evento). El hash se calcula aquí para que un valor imposible salte el día, no la corrida."""
+        """(readable, event). The hash is computed here so an impossible value skips the day, not the run."""
         doc = self._load(path)
-        # La carpeta manda: un kpi.json que dice ser de otro día no se atribuye a esta fecha.
+        # The folder wins: a kpi.json that claims to be from another day is not attributed to this date.
         if doc is None or doc.get("date", day.isoformat()) != day.isoformat():
             return False, None
         try:
             event = normalize_day(day, doc)
             if event is not None:
-                event.data_hash  # noqa: B018 - valida que el dato sea JSON canónico
+                event.data_hash  # noqa: B018 - checks the data is canonical JSON
         except _BAD_DOC:
             return False, None
         return True, event

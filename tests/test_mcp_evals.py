@@ -302,7 +302,8 @@ def test_model_eval_harness_catalog_and_grader():
     assert len(cases) == 20
     catalog = run_model_eval.build_full_catalog()
     assert catalog["tool_count"] >= 50
-    assert catalog["schema_chars"] < 27_000
+    # 27 000 → 30 000 on 2026-12-19: tivra.* (6 tools, ~3.2k; their descriptions are already short, ~135 each)
+    assert catalog["schema_chars"] < 30_000
     assert "teams.teams_get_unread" in catalog["tools_by_name"]
     assert "money.list_accounts" in catalog["tools_by_name"]
     assert "kasa.realtime" in catalog["tools_by_name"]

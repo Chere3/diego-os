@@ -1,13 +1,13 @@
-"""Ventanas de límite y coalescencia de la bitácora del MCP remoto (sin dependencias de las apps).
+"""Rate-limit windows and audit-log coalescing for the remote MCP (no dependencies on the apps).
 
-- SlidingWindow: ventana deslizante de 60 s por llave (límites del puerto público, de las llamadas por cliente y
-  del puerto de aprobaciones).
-- AuditCoalescer: lo que hace que el tráfico sin autenticar no multiplique los registros sellados (cada uno es un
-  `age` y una línea más). Por llave (evento, motivo[, cliente autenticado]) y ventana de 60 s: el primero se sella,
-  los demás solo se cuentan y salen como UN registro con la cuenta cuando la ventana cierra (al repetirse la llave
-  después, en el barrido periódico del servicio o al detenerse).
+- SlidingWindow: 60 s sliding window per key (limits for the public port, per-client calls and the approval
+  port).
+- AuditCoalescer: keeps unauthenticated traffic from multiplying sealed records (each one is one more `age` run and
+  one more line). Per key (event, reason[, authenticated client]) and 60 s window: the first is sealed, the rest are
+  only counted and come out as ONE record with the count when the window closes (when the key repeats later, in the
+  service's periodic sweep, or on shutdown).
 
-Ambas son seguras entre hilos: el remoto sella en hilos de trabajo, nunca en el loop.
+Both are thread-safe: the remote seals in worker threads, never on the loop.
 """
 
 from __future__ import annotations
@@ -17,14 +17,14 @@ import time
 from collections import deque
 from collections.abc import Callable
 
-# (evento, motivo, cliente) — motivo y cliente "" si no aplican.
+# (event, reason, client): reason and client are "" when they do not apply.
 CoalesceKey = tuple[str, str, str]
 OVERFLOW_KEY: CoalesceKey = ("audit.overflow", "", "")
 
 
 class SlidingWindow:
-    """Ventana deslizante de 60 s por llave. hit() → (permitido, primer_rechazo): el primer rechazo de una racha
-    se reporta una vez (auditar cada rechazo dejaría a quien abusa multiplicar el trabajo de age)."""
+    """60 s sliding window per key. hit() -> (allowed, first_rejection): the first rejection of a streak is
+    reported once (auditing every rejection would let an abuser multiply the age work)."""
 
     def __init__(self, per_minute: int, clock: Callable[[], float] = time.monotonic, *, window: float = 60.0,
                  max_keys: int = 1024):
@@ -56,17 +56,17 @@ class SlidingWindow:
 
 
 class AuditCoalescer:
-    """Decide qué eventos repetitivos se sellan. note(llave) → (sellar_este, ventanas_cerradas): sellar_este es
-    True solo para el primero de la llave en su ventana; ventanas_cerradas son (llave, cuenta) de ventanas que
-    terminaron con eventos contados (hay que sellar su resumen). due() da las cerradas de todas las llaves (el
-    barrido periódico) o, con everything=True, todas (al detenerse).
+    """Decides which repetitive events get sealed. note(key) -> (seal_this, closed_windows): seal_this is True only
+    for the first of the key in its window; closed_windows are (key, count) of windows that ended with counted
+    events (their summary must be sealed). due() returns the closed ones for every key (the periodic sweep) or,
+    with everything=True, all of them (on shutdown).
 
-    Las llaves están acotadas por diseño (pocos eventos × pocos motivos × clientes autenticados); max_keys es solo
-    una red: pasado el tope, lo nuevo se cuenta bajo OVERFLOW_KEY."""
+    Keys are bounded by design (few events x few reasons x authenticated clients); max_keys is only a safety net:
+    past the cap, new ones are counted under OVERFLOW_KEY."""
 
     def __init__(self, window: float = 60.0, clock: Callable[[], float] = time.monotonic, *, max_keys: int = 256):
         self.window, self.clock, self.max_keys = float(window), clock, int(max_keys)
-        self._open: dict[CoalesceKey, list[float]] = {}   # llave → [inicio de la ventana, contados]
+        self._open: dict[CoalesceKey, list[float]] = {}   # key -> [window start, counted]
         self._lock = threading.Lock()
 
     def note(self, key: CoalesceKey) -> tuple[bool, list[tuple[CoalesceKey, int]]]:

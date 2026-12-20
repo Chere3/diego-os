@@ -1,14 +1,14 @@
-"""Adaptador `tenaz` (dominio aprendizaje): lee el último `tenaz-export/1` del buzón cifrado.
+"""`tenaz` adapter (aprendizaje domain): reads the latest `tenaz-export/1` from the encrypted inbox.
 
-Privacidad por construcción, aunque la Mac se equivoque:
-- Solo entran campos de una allowlist por tipo de registro.
-- Un texto solo entra si parece un enum o id (`^[A-Za-z0-9_.:-]{1,64}$`); cualquier otra cosa se descarta.
-  Así nunca pasa `answerText`, texto de escritura, notas ni contenido de tarjetas.
-- Números finitos y booleanos; ausente ≠ cero (lo que no viene no se rellena).
+Privacy by construction, even if the Mac gets it wrong:
+- Only fields from a per-record-type allowlist get in.
+- Text only gets in if it looks like an enum or id (`^[A-Za-z0-9_.:-]{1,64}$`); anything else is dropped.
+  So `answerText`, writing text, notes and card content never pass.
+- Finite numbers and booleans; absent ≠ zero (what is missing is not filled in).
 
-Eventos: tenaz_review, tenaz_intrusion, tenaz_exam, tenaz_band, tenaz_writing, tenaz_contract (uno por fila,
-`source_id` = id de Tenaz) y tenaz_snapshot (uno por día local de exportación). Las filas que desaparecen del
-export se marcan con `deleted_at`, solo dentro de la ventana exportada y con el freno de borrado sospechoso.
+Events: tenaz_review, tenaz_intrusion, tenaz_exam, tenaz_band, tenaz_writing, tenaz_contract (one per row,
+`source_id` = Tenaz id) and tenaz_snapshot (one per local export day). Rows that disappear from the export are
+marked with `deleted_at`, only inside the exported window and with the suspicious-deletion brake.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ _ENUM = re.compile(r"^[A-Za-z0-9_.:\-]{1,64}$")
 MAX_DELETE_ABSOLUTE = 10
 MAX_DELETE_FRACTION = 0.2
 
-# tipo de evento: (llave en el export, campo de timestamp, campos permitidos)
+# event type: (key in the export, timestamp field, allowed fields)
 RECORDS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "tenaz_review": ("reviews", "ts_ms", ("card_id", "rating", "state_before", "state_after", "duration_ms",
                                          "input_mode", "surface", "elapsed_days", "scheduled_days", "app_focus_ok")),
@@ -46,7 +46,7 @@ CARD_STATES = ("new", "learning", "review", "relearning")
 
 
 def _value(value: Any) -> Any:
-    """Escalar seguro o None (descartado)."""
+    """Safe scalar or None (dropped)."""
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):

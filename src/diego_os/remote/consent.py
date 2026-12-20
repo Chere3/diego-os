@@ -1,54 +1,55 @@
-"""Página de aprobación de solicitudes OAuth del MCP remoto de Diego OS (puerto propio, SOLO tailnet).
+"""Approval page for the Diego OS remote MCP's OAuth requests (its own port, tailnet ONLY).
 
-Origen: ~/proyectos/mcp-common/mcp_common/consent.py (2026-12-13). Copiado, NO importado, y endurecido.
+Origin: ~/proyectos/mcp-common/mcp_common/consent.py (2026-12-13). Copied, NOT imported, and hardened.
 
-Se publica solo con `tailscale serve` (nunca funnel) y el puerto escucha en 127.0.0.1. Quien marca la conexión es
-el tailscaled del SISTEMA (root), que conecta él mismo a 127.0.0.1:<puerto>. Cada petición debe, en este orden:
-- venir de un socket de ROOT, uid 0 exacto en el espacio de usuarios inicial: el dueño del socket del otro extremo
-  (su entrada en /proc/net/tcp{,6}) tiene que ser 0. Las tablas se leen por descriptores que abrió el gestor de
-  servicios FUERA del user namespace del unit (OpenFile=/proc/net/tcp y tcp6: el kernel traduce los uid según
-  quien ABRIÓ el archivo): dentro del unit (uid_map "1000 1000 1") un /proc/net/tcp abierto ahí muestra a root y a
-  CUALQUIER otro uid (otras cuentas, y los 65536 subuid de diego: newuidmap + /etc/subuid) como 65534, así que no
-  distingue a root de un proceso de diego dentro de un user namespace propio. Sin esa vista (en un user namespace
-  sin root mapeado) no se arma la app. Si no se encuentra el socket, se rechaza. Así ningún proceso de diego
-  (agentes, un hijo comprometido, el tailscaled en espacio de usuario del nodo de Funnel, ni uno con un subuid)
-  puede hablarle a este puerto y falsificar las cabeceras de abajo;
-- solo ENTONCES se lee X-Forwarded-For (el valor de más a la derecha: el que puso tailscale serve, que descarta los
-  X-Forwarded-* que traía la petición). uvicorn no lo interpreta (proxy_headers=False);
-- pasar los límites: SlidingWindow por par del tailnet (30/min); y, ya revisada la petición (abajo, sin E/S), la
-  global de lo aceptado (60/min) o una aparte, compartida, para lo rechazado. Lo que no pasa el dueño del socket
-  no cuenta, y lo que el tailnet manda de otros nodos (o con otro login) no agota la ventana de los dispositivos de
-  Diego;
-- NO traer la cabecera Tailscale-Funnel-Request (el tráfico de Funnel se rechaza siempre);
-- traer un Host de la lista (el de approval_url, con y sin puerto): un rebinding de DNS (attacker.example
-  apuntando a una IP del tailnet) trae su propio Host y se rechaza;
-- venir de una IP del tailnet (100.64.0.0/10, fd7a:115c:a1e0::/48; IPv4 mapeada en IPv6 incluida);
-- traer Tailscale-User-Login igual al login configurado, sin distinguir mayúsculas (lo pone tailscale serve);
-- venir de una de las IPs de allowed_peers (los dispositivos de Diego). `tailscale serve` pone el login del dueño
-  a TODO nodo sin tags de Diego, incluidos los nodos de Funnel de este mismo servidor (sus llaves viven en
-  ~/.local/state): sin esta lista, quien copie el estado de uno de esos nodos podría aprobar su propia solicitud.
+Published only with `tailscale serve` (never funnel) and the port listens on 127.0.0.1. The connection is made by
+the SYSTEM tailscaled (root), which itself connects to 127.0.0.1:<port>. Each request must, in this order:
+- come from a ROOT socket, exactly uid 0 in the initial user namespace: the owner of the socket at the other end
+  (its entry in /proc/net/tcp{,6}) must be 0. The tables are read through descriptors that the service manager
+  opened OUTSIDE the unit's user namespace (OpenFile=/proc/net/tcp and tcp6: the kernel translates uids according
+  to whoever OPENED the file): inside the unit (uid_map "1000 1000 1") a /proc/net/tcp opened there shows root and
+  ANY other uid (other accounts, and diego's 65536 subuids: newuidmap + /etc/subuid) as 65534, so it cannot tell
+  root from a diego process inside its own user namespace. Without that view (in a user namespace without root
+  mapped) the app is not built. If the socket is not found, the request is refused. This way no diego process
+  (agents, a compromised child, the Funnel node's userspace tailscaled, or one with a subuid) can talk to this
+  port and forge the headers below;
+- only THEN is X-Forwarded-For read (the rightmost value: the one tailscale serve set, which drops any
+  X-Forwarded-* the request carried). uvicorn does not interpret it (proxy_headers=False);
+- pass the limits: SlidingWindow per tailnet peer (30/min); and, once the request is checked (below, no I/O), the
+  global one for accepted requests (60/min) or a separate shared one for refused requests. What fails the socket
+  owner check does not count, and what the tailnet sends from other nodes (or with another login) does not exhaust
+  the window of Diego's devices;
+- NOT carry the Tailscale-Funnel-Request header (Funnel traffic is always refused);
+- carry a Host from the list (approval_url's, with and without port): a DNS rebinding (attacker.example pointing at
+  a tailnet IP) brings its own Host and is refused;
+- come from a tailnet IP (100.64.0.0/10, fd7a:115c:a1e0::/48; IPv4-mapped IPv6 included);
+- carry a Tailscale-User-Login equal to the configured login, case-insensitive (tailscale serve sets it);
+- come from one of the allowed_peers IPs (Diego's devices). `tailscale serve` puts the owner's login on EVERY
+  untagged node of Diego's, including this same server's Funnel nodes (their keys live in ~/.local/state): without
+  this list, whoever copies the state of one of those nodes could approve their own request.
 
-Además, frente a mcp-common:
-- la única acción es POST /decide: formulario urlencoded de máximo 1 KiB, sin campos repetidos, CSRF por
-  transacción, y se rechaza si el navegador dice que viene de otro sitio (Sec-Fetch-Site u Origin de otro host;
-  `Origin: null` se acepta porque Referrer-Policy no-referrer hace que el propio formulario lo mande así);
-- la página NO muestra el código de cada solicitud: muestra cliente, edad, host de regreso, permiso y expiración,
-  y aprobar exige ESCRIBIR el código que muestra la ventana de claude.ai de Diego (la página /pending de SU
-  navegador). Un código que no es el de esa fila se rechaza y la solicitud sigue pendiente;
-- cabeceras estrictas en TODAS las respuestas (también 403/404/405/413/429), incluido CSP default-src 'none' con
-  estilos en línea como única excepción;
-- todo lo que se muestra se escapa; cada rechazo se audita con su motivo (sin ruta, cabeceras, cuerpo ni IPs), y
-  el hook del servicio los coalesce (el primero por motivo y ventana, más una cuenta): nunca un registro sellado
-  por petición;
-- nada que bloquee corre en el loop: la búsqueda en /proc, el proveedor (memoria, almacén) y los sellos van en
-  hilos de trabajo.
+On top of that, compared with mcp-common:
+- the only action is POST /decide: urlencoded form of at most 1 KiB, no repeated fields, per-transaction CSRF, and
+  it is refused if the browser says it comes from another site (Sec-Fetch-Site or Origin of another host;
+  `Origin: null` is accepted because Referrer-Policy no-referrer makes the form itself send it that way);
+- the page does NOT show each request's code: it shows client, age, return host, scope and expiry, and approving
+  requires TYPING the code that Diego's claude.ai window shows (the /pending page in HIS browser). A code that is
+  not that row's is refused and the request stays pending;
+- strict headers on ALL responses (also 403/404/405/413/429), including CSP default-src 'none' with inline styles
+  as the only exception;
+- everything shown is escaped; every refusal is audited with its reason (no path, headers, body or IPs), and the
+  service hook coalesces them (the first per reason and window, plus a count): never one sealed record per
+  request;
+- nothing blocking runs on the loop: the /proc lookup, the provider (memory, store) and the seals run in worker
+  threads.
 
-pending_page() es para el puerto PÚBLICO: el navegador que inició /authorize espera ahí sin formulario; cuando Diego
-decide, se le redirige (302) al redirect_uri con el código o el error; 410 si ya no existe. El token de espera NO
-viaja en la URL: WaitCookie lo saca de la redirección de /authorize y lo deja en una cookie HttpOnly
-`__Host-dos_wait_<ref>` de ESE navegador. Un enlace /pending reenviado a otro navegador no trae la cookie: 410, sin
-mostrar ningún código (así nadie puede hacer que Diego vea en su dominio un código que coincida con la solicitud de
-otro). pending_page() bloquea (memoria del proveedor y, al podar, un sello): el servicio la llama en un hilo.
+pending_page() is for the PUBLIC port: the browser that started /authorize waits there with no form; when Diego
+decides, it is redirected (302) to the redirect_uri with the code or the error; 410 if it no longer exists. The wait
+token does NOT travel in the URL: WaitCookie takes it out of the /authorize redirect and puts it in an HttpOnly
+cookie `__Host-dos_wait_<ref>` in THAT browser. A /pending link forwarded to another browser does not carry the
+cookie: 410, without showing any code (so nobody can make Diego see, on his domain, a code that matches someone
+else's request). pending_page() blocks (provider memory and, when pruning, a seal): the service calls it in a
+thread.
 """
 
 from __future__ import annotations
@@ -95,23 +96,23 @@ PENDING_HEADERS = {**_BASE_HEADERS, "Content-Security-Policy": (
     "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'")}
 MAX_FORM_BYTES = 1024
 WAIT_COOKIE_PREFIX = "__Host-dos_wait_"
-# Límites del puerto de aprobaciones (ventanas de 60 s): por par del tailnet, lo aceptado en total y, aparte, lo
-# rechazado en total (otros nodos del tailnet, login equivocado…): nunca comparten ventana con lo aceptado.
+# Approval port limits (60 s windows): per tailnet peer, total accepted and, separately, total refused (other
+# tailnet nodes, wrong login…): they never share a window with the accepted ones.
 CONSENT_PER_PEER_PER_MINUTE = 30
 CONSENT_PER_MINUTE = 60
 CONSENT_REFUSED_PER_MINUTE = 60
-# Nombres de los descriptores de OpenFile= (deploy/systemd-user/diego-os-remote.service): /proc/net/tcp y tcp6
-# abiertos por el gestor de servicios, fuera del user namespace del unit.
+# OpenFile= descriptor names (deploy/systemd-user/diego-os-remote.service): /proc/net/tcp and tcp6 opened by the
+# service manager, outside the unit's user namespace.
 HOST_TABLE_FDNAMES = {"tcp4": "tcp", "tcp6": "tcp6"}
 SD_LISTEN_FDS_START = 3
 PROC = Path("/proc")
 _TAILNET = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 _STYLE = "font-family:system-ui,sans-serif;max-width:42rem;margin:3rem auto;padding:0 1rem;line-height:1.45"
-# Estados de /proc/net/tcp que no son un socket vivo con dueño: TIME_WAIT (uid 0, sin inodo) y LISTEN.
+# /proc/net/tcp states that are not a live owned socket: TIME_WAIT (uid 0, no inode) and LISTEN.
 _NOT_LIVE = frozenset({"06", "0A"})
 CLOSE = {"Connection": "close"}
 
-# (cliente, servidor) del scope ASGI → uid del dueño del socket del cliente (visto desde aquí) o None.
+# (client, server) from the ASGI scope -> uid of the client socket's owner (as seen from here) or None.
 PeerUid = Callable[[Any, Any], int | None]
 
 
@@ -120,8 +121,8 @@ def _e(value: object) -> str:
 
 
 def tailnet_ip(host: str | None) -> str | None:
-    """La IP normalizada si es del tailnet (100.64.0.0/10 o fd7a:115c:a1e0::/48; una IPv4 mapeada en IPv6 se
-    evalúa como IPv4); None si no lo es o no es una IP. Loopback no es tailnet."""
+    """The normalized IP if it is in the tailnet (100.64.0.0/10 or fd7a:115c:a1e0::/48; an IPv4-mapped IPv6 is
+    evaluated as IPv4); None if it is not, or is not an IP. Loopback is not tailnet."""
     try:
         ip = ipaddress.ip_address(host or "")
     except ValueError:
@@ -132,21 +133,21 @@ def tailnet_ip(host: str | None) -> str | None:
 
 
 def peer_allowed(host: str | None) -> bool:
-    """¿Par del tailnet? (loopback no: una petición que no pasó por tailscale serve no trae su X-Forwarded-For)."""
+    """Tailnet peer? (not loopback: a request that did not go through tailscale serve lacks its X-Forwarded-For)."""
     return tailnet_ip(host) is not None
 
 
 def forwarded_peer(headers: Headers) -> str | None:
-    """La IP del tailnet que tailscale serve pone en X-Forwarded-For: el valor de más a la derecha (lo agregó el
-    último salto, el único en el que se confía; serve además descarta los que traía la petición). None si no hay o
-    no es del tailnet. Solo tiene sentido DESPUÉS de comprobar que el socket es del tailscaled de root."""
+    """The tailnet IP that tailscale serve puts in X-Forwarded-For: the rightmost value (added by the last hop,
+    the only one trusted; serve also drops whatever the request carried). None if missing or not in the tailnet.
+    Only meaningful AFTER checking that the socket belongs to root's tailscaled."""
     values = headers.getlist("x-forwarded-for")
     if not values:
         return None
     return tailnet_ip(values[-1].rsplit(",", 1)[-1].strip())
 
 
-# ------------------------------------------------------------------------------------------------ dueño del socket
+# ------------------------------------------------------------------------------------------------ socket owner
 
 def _endpoint(addr: Any) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, int] | None:
     try:
@@ -160,8 +161,8 @@ def _endpoint(addr: Any) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address,
 
 
 def _proc_forms(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, port: int) -> frozenset[str]:
-    """Cómo escribe el kernel esa dirección en /proc/net/tcp (IPv4: el u32 en orden del host) y en tcp6 (los cuatro
-    u32 de la IPv6; una IPv4 aparece ahí como ::ffff:a.b.c.d)."""
+    """How the kernel writes that address in /proc/net/tcp (IPv4: the u32 in host order) and in tcp6 (the four
+    u32 of the IPv6; an IPv4 appears there as ::ffff:a.b.c.d)."""
     forms = set()
     if ip.version == 4:
         forms.add(f"{struct.unpack('=I', ip.packed)[0]:08X}:{port:04X}")
@@ -171,10 +172,10 @@ def _proc_forms(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, port: int) ->
 
 
 class HostTables:
-    """/proc/net/tcp y tcp6 por descriptores ya abiertos FUERA de nuestro user namespace (OpenFile= del unit). El
-    kernel traduce el uid de cada socket al espacio de usuarios de quien abrió el archivo: por aquí se ven los uid
-    reales del sistema (root = 0; un subuid de diego, el suyo), aunque este proceso viva en un user namespace donde
-    todos ellos son 65534. Cada lectura empieza en 0 (pread) bajo un candado: varios hilos la comparten."""
+    """/proc/net/tcp and tcp6 through descriptors already opened OUTSIDE our user namespace (the unit's OpenFile=).
+    The kernel translates each socket's uid into the user namespace of whoever opened the file: through these the
+    real system uids are visible (root = 0; a diego subuid, its own), even though this process lives in a user
+    namespace where all of them are 65534. Each read starts at 0 (pread) under a lock: several threads share it."""
 
     def __init__(self, fds: dict[str, int]):
         if set(fds) != {"tcp", "tcp6"}:
@@ -196,9 +197,9 @@ class HostTables:
         return b"".join(chunks).decode("ascii", errors="replace")
 
     def sees_root(self) -> bool:
-        """¿Aparece algún socket con uid 0 (p. ej. el sshd o el tailscaled de root escuchando)? En la vista del
-        sistema siempre hay; si no aparece ninguno, los descriptores se abrieron dentro del user namespace (root se
-        vería como 65534) y el puerto de aprobaciones rechazaría todo (falla cerrado). Solo para avisar."""
+        """Does any socket with uid 0 show up (e.g. root's sshd or tailscaled listening)? In the system view there
+        always is one; if none shows up, the descriptors were opened inside the user namespace (root would look like
+        65534) and the approval port would refuse everything (fails closed). Only used for a warning."""
         for name in ("tcp", "tcp6"):
             try:
                 lines = self.read(name).splitlines()[1:]
@@ -216,9 +217,9 @@ class HostTables:
 
 def host_tables_from_env(environ: MutableMapping[str, str] | None = None, *, first_fd: int = SD_LISTEN_FDS_START,
                          pid: int | None = None) -> HostTables | None:
-    """Los descriptores tcp4/tcp6 que systemd pasa con OpenFile= (protocolo sd_listen_fds: LISTEN_PID, LISTEN_FDS,
-    LISTEN_FDNAMES, desde el 3). None si no vienen (fuera del unit). Se marcan CLOEXEC (ningún hijo los hereda) y
-    las variables LISTEN_* se quitan del entorno (tampoco las heredan)."""
+    """The tcp4/tcp6 descriptors that systemd passes with OpenFile= (sd_listen_fds protocol: LISTEN_PID, LISTEN_FDS,
+    LISTEN_FDNAMES, starting at 3). None if absent (outside the unit). They are marked CLOEXEC (no child inherits
+    them) and the LISTEN_* variables are removed from the environment (not inherited either)."""
     env = os.environ if environ is None else environ
     try:
         if int(env.get("LISTEN_PID", "-1")) != (os.getpid() if pid is None else pid):
@@ -242,11 +243,11 @@ def host_tables_from_env(environ: MutableMapping[str, str] | None = None, *, fir
 
 
 def socket_peer_uid(client: Any, server: Any, *, proc: Path = PROC, tables: HostTables | None = None) -> int | None:
-    """uid del dueño del socket del OTRO extremo de esta conexión: la entrada de /proc/net/tcp{,6} cuya dirección
-    local es la del cliente (`client` del scope, el par TCP real) y cuya remota es la nuestra (`server`). Ambos
-    extremos viven en esta máquina (el puerto escucha en loopback). Con `tables` (HostTables) se lee la vista del
-    sistema (uid reales); si no, `proc` (uid vistos desde nuestro espacio de usuarios). None si no aparece o es
-    ambigua: se rechaza (falla cerrado)."""
+    """uid of the owner of the socket at the OTHER end of this connection: the /proc/net/tcp{,6} entry whose local
+    address is the client's (the scope's `client`, the real TCP peer) and whose remote address is ours (`server`).
+    Both ends live on this machine (the port listens on loopback). With `tables` (HostTables) the system view is
+    read (real uids); otherwise `proc` (uids as seen from our user namespace). None if it does not show up or is
+    ambiguous: refused (fails closed)."""
     local, remote = _endpoint(client), _endpoint(server)
     if local is None or remote is None:
         return None
@@ -273,10 +274,10 @@ def socket_peer_uid(client: Any, server: Any, *, proc: Path = PROC, tables: Host
 
 
 def trusted_proxy_uid(proc: Path = PROC) -> int | None:
-    """uid con el que aparecen en /proc/net/tcp (abierto desde este espacio de usuarios) los sockets de root, es
-    decir, del tailscaled del sistema: 0 sin user namespace; el uid de adentro si root está mapeado; None si root
-    NO está mapeado (dentro del unit, uid_map "1000 1000 1"): ahí root y cualquier otro uid (otra cuenta, un subuid
-    de diego) se ven igual (overflowuid) y la tabla no sirve para distinguirlos. ValueError si no se puede saber."""
+    """uid under which root's sockets, i.e. the system tailscaled's, show up in /proc/net/tcp (opened from this user
+    namespace): 0 without a user namespace; the inside uid if root is mapped; None if root is NOT mapped (inside the
+    unit, uid_map "1000 1000 1"): there root and any other uid (another account, a diego subuid) look the same
+    (overflowuid) and the table cannot tell them apart. ValueError if it cannot be determined."""
     try:
         for line in (proc / "self" / "uid_map").read_text().splitlines():
             inside, outside, count = (int(x) for x in line.split())
@@ -287,13 +288,13 @@ def trusted_proxy_uid(proc: Path = PROC) -> int | None:
     return None
 
 
-# ------------------------------------------------------------------------------------------------ revisión
+# ------------------------------------------------------------------------------------------------ checks
 
 def check_request(request: Request, tailnet_login: str, allowed_peers: frozenset[str] | set[str] | None = None,
                   allowed_hosts: frozenset[str] | set[str] | None = None) -> str | None:
-    """Motivo de rechazo, o None si la petición puede ver o decidir solicitudes pendientes. El par sale de
-    X-Forwarded-For: llamar SOLO después de comprobar el dueño del socket (build_consent_app lo hace). allowed_peers
-    y allowed_hosts: None = sin esa revisión (solo pruebas); build_consent_app siempre pasa las dos."""
+    """Refusal reason, or None if the request may view or decide pending requests. The peer comes from
+    X-Forwarded-For: call ONLY after checking the socket owner (build_consent_app does). allowed_peers and
+    allowed_hosts: None = skip that check (tests only); build_consent_app always passes both."""
     if "tailscale-funnel-request" in request.headers:
         return "funnel"
     if allowed_hosts is not None and request.headers.get("host", "").strip().lower() not in allowed_hosts:
@@ -312,7 +313,7 @@ def check_request(request: Request, tailnet_login: str, allowed_peers: frozenset
 
 
 def cross_site_reason(request: Request) -> str | None:
-    """Para el POST: rechaza lo que el navegador marca como de otro sitio (CSRF, además del token)."""
+    """For the POST: refuses what the browser marks as coming from another site (CSRF, on top of the token)."""
     site = request.headers.get("sec-fetch-site")
     if site is not None and site.strip().lower() not in ("same-origin", "none"):
         return "cross_site"
@@ -323,7 +324,7 @@ def cross_site_reason(request: Request) -> str | None:
 
 
 async def _read_body(request: Request, limit: int) -> bytes | None:
-    """Cuerpo completo, o None si pasa de `limit` bytes (se corta sin leer el resto)."""
+    """Full body, or None if it exceeds `limit` bytes (cut off without reading the rest)."""
     declared = request.headers.get("content-length")
     if declared is not None:
         try:
@@ -347,7 +348,7 @@ def _parse_form(body: bytes) -> dict[str, str] | None:
         return None
     form: dict[str, str] = {}
     for key, value in pairs:
-        if key in form:  # campos repetidos: ambiguo, se rechaza
+        if key in form:  # repeated fields: ambiguous, refused
             return None
         form[key] = value
     return form
@@ -355,11 +356,11 @@ def _parse_form(body: bytes) -> dict[str, str] | None:
 
 def _ago(seconds: float) -> str:
     minutes = int(max(0, seconds) // 60)
-    return "hace menos de 1 min" if minutes < 1 else f"hace {minutes} min"
+    return "less than 1 min ago" if minutes < 1 else f"{minutes} min ago"
 
 
 class SecurityHeaders:
-    """Middleware ASGI: pone las cabeceras de seguridad en toda respuesta HTTP, incluidas las de error del router."""
+    """ASGI middleware: sets the security headers on every HTTP response, including the router's error responses."""
 
     def __init__(self, app: ASGIApp, headers: dict[str, str]):
         self.app, self.headers = app, headers
@@ -381,23 +382,23 @@ class SecurityHeaders:
 
 def build_consent_app(provider: OAuthProvider, tailnet_login: str, *, allowed_peers: tuple[str, ...] | list[str],
                       allowed_hosts: tuple[str, ...] | list[str] | None = None,
-                      title: str = "Diego OS MCP: aprobaciones",
-                      description: str = "Acceso de solo lectura a Diego OS (eventos, fuentes y herramientas "
-                                         "publicadas por el gateway).",
+                      title: str = "Diego OS MCP: approvals",
+                      description: str = "Read-only access to Diego OS (events, sources and tools published by the "
+                                         "gateway).",
                       peer_uid: PeerUid | None = None, host_tables: HostTables | None = None,
                       per_minute: int = CONSENT_PER_MINUTE, per_peer_per_minute: int = CONSENT_PER_PEER_PER_MINUTE,
                       refused_per_minute: int = CONSENT_REFUSED_PER_MINUTE,
                       clock: Callable[[], float] = time.monotonic) -> Starlette:
-    """App del puerto de aprobación (tailnet). Audita con provider.audit_event (en un hilo). allowed_peers
-    (obligatoria): IPs del tailnet de los dispositivos de Diego. allowed_hosts: Host aceptados (el de approval_url);
-    None = cualquiera (solo pruebas). Dueño del socket: host_tables (OpenFile= del unit: uid reales, se acepta 0);
-    sin ellas, /proc de este proceso, que solo sirve si root está mapeado aquí (si no, ValueError). peer_uid: solo
-    pruebas (la búsqueda inyectada; se acepta 0)."""
+    """App for the approval port (tailnet). Audits with provider.audit_event (in a thread). allowed_peers
+    (required): tailnet IPs of Diego's devices. allowed_hosts: accepted Hosts (approval_url's); None = any (tests
+    only). Socket owner: host_tables (the unit's OpenFile=: real uids, 0 is accepted); without them, this process's
+    /proc, which only works if root is mapped here (otherwise ValueError). peer_uid: tests only (the injected
+    lookup; 0 is accepted)."""
     if not (tailnet_login or "").strip():
-        raise ValueError("tailnet_login es obligatorio (p. ej. Chere3@github)")
+        raise ValueError("tailnet_login is required (e.g. Chere3@github)")
     peers = frozenset(ip for ip in (tailnet_ip(p) for p in allowed_peers or ()) if ip)
     if not peers or len(peers) != len(set(allowed_peers)):
-        raise ValueError("allowed_peers: una o más IPs del tailnet de los dispositivos que aprueban")
+        raise ValueError("allowed_peers: one or more tailnet IPs of the approving devices")
     hosts = frozenset(h.lower() for h in allowed_hosts) if allowed_hosts is not None else None
     trusted = 0
     if peer_uid is None and host_tables is not None:
@@ -427,28 +428,29 @@ def build_consent_app(provider: OAuthProvider, tailnet_login: str, *, allowed_pe
         scope = request.scope
         uid = await anyio.to_thread.run_sync(peer_uid, scope.get("client"), scope.get("server"))
         if uid is None or uid != trusted:
-            # Un proceso local (de diego o de cualquier otro que no sea root) hablándole directo al puerto: las
-            # cabeceras de Tailscale que trae no valen nada.
+            # A local process (diego's or anyone else's that is not root) talking straight to the port: the
+            # Tailscale headers it carries are worthless.
             return await refuse("not_tailscale_serve", headers=CLOSE)
         peer = forwarded_peer(request.headers)
         if not by_peer.hit(peer or "-")[0]:
             return await limited()
-        # Revisión pura (sin E/S) ANTES de la ventana global: lo rechazado (otro nodo del tailnet, otro login, otro
-        # Host…) va a su propia ventana compartida y nunca agota la de los dispositivos de Diego.
+        # Pure check (no I/O) BEFORE the global window: what is refused (another tailnet node, another login,
+        # another Host…) goes to its own shared window and never exhausts the one for Diego's devices.
         reason = check_request(request, tailnet_login, peers, hosts)
         if reason is not None:
             if not refused.hit("all")[0]:
                 return await limited()
             if reason == "peer_not_allowed":
-                # Solo llega aquí quien ya trae el login de Diego: se le dice qué IP agregar (la suya; no va al log).
-                return await refuse(reason, text=f"este dispositivo ({peer}) no está en consent.allowed_peers")
+                # Only someone already carrying Diego's login gets here: they are told which IP to add (their own;
+                # it does not go to the log).
+                return await refuse(reason, text=f"this device ({peer}) is not in consent.allowed_peers")
             return await refuse(reason)
         if not overall.hit("all")[0]:
             return await limited()
         return None
 
     def page(heading: str, body: str, status: int = 200) -> HTMLResponse:
-        doc = (f"<!doctype html><html lang=es><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+        doc = (f"<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width'>"
                f"<title>{_e(title)}</title><body style='{_STYLE}'><h1>{_e(heading)}</h1>{body}</body></html>")
         return HTMLResponse(doc, status_code=status)
 
@@ -465,25 +467,25 @@ def build_consent_app(provider: OAuthProvider, tailnet_login: str, *, allowed_pe
             name = p["client_name"] or p["client_id"][:8]
             scope = " ".join(params.scopes or [provider.scope])
             hidden = f"<input type=hidden name=txn value='{_e(txn)}'><input type=hidden name=csrf value='{_e(p['csrf'])}'>"
-            # Sin el código: Diego escribe el que ve en SU ventana. Si la página lo mostrara, bastaría copiarlo de
-            # aquí y aprobar una solicitud ajena.
+            # No code: Diego types the one he sees in HIS window. If the page showed it, copying it from here would be
+            # enough to approve someone else's request.
             rows.append(
                 f"<li style='margin-bottom:1.2rem'><b style='font-size:1.15rem'>{_e(name)}</b><br>"
-                f"pedida {_ago(now - p.get('created_at', now))} · regresa a "
-                f"<code>{_e(redirect.scheme)}://{_e(redirect.netloc)}</code> · permiso <code>{_e(scope)}</code> · "
-                f"expira en {mins} min"
+                f"requested {_ago(now - p.get('created_at', now))} · returns to "
+                f"<code>{_e(redirect.scheme)}://{_e(redirect.netloc)}</code> · scope <code>{_e(scope)}</code> · "
+                f"expires in {mins} min"
                 f"<form method=post action=decide style='margin:.4rem 0'>{hidden}"
-                "<label>Código que muestra tu ventana de claude.ai: <input name=code required autocomplete=off "
+                "<label>Code shown in your claude.ai window: <input name=code required autocomplete=off "
                 "maxlength=6 size=7 pattern='[0-9A-Fa-f]{6}' style='font-family:monospace;text-transform:uppercase'>"
-                "</label> <button name=decision value=approve>Aprobar</button></form>"
+                "</label> <button name=decision value=approve>Approve</button></form>"
                 f"<form method=post action=decide style='margin:.2rem 0'>{hidden}"
-                "<button name=decision value=deny>Rechazar</button></form></li>")
-        body = (f"<p>{_e(description)}</p><p>Aprueba solo una conexión que acabas de iniciar tú desde claude.ai: "
-                "escribe el código de 6 caracteres que muestra <b>tu</b> ventana. Esta página no muestra códigos; "
-                "si alguien te dicta uno, no lo escribas. Si no ves tu ventana, rechaza.</p>"
+                "<button name=decision value=deny>Deny</button></form></li>")
+        body = (f"<p>{_e(description)}</p><p>Approve only a connection you just started yourself from claude.ai: "
+                "type the 6-character code that <b>your</b> window shows. This page does not show codes; if someone "
+                "dictates one to you, do not type it. If you do not see your window, deny.</p>"
                 + (f"<ul style='padding-left:1rem'>{''.join(rows)}</ul>" if rows
-                   else "<p>No hay solicitudes pendientes.</p>"))
-        return page("Solicitudes pendientes", body)
+                   else "<p>No pending requests.</p>"))
+        return page("Pending requests", body)
 
     async def decide(request: Request) -> Response:
         if (r := await guard(request)) is not None:
@@ -502,34 +504,34 @@ def build_consent_app(provider: OAuthProvider, tailnet_login: str, *, allowed_pe
         txn, csrf, approve = form.get("txn", ""), form.get("csrf", ""), form["decision"] == "approve"
         p = await anyio.to_thread.run_sync(provider.get_pending, txn)
         if p is None or not csrf or not secrets.compare_digest(p["csrf"].encode(), csrf.encode()):
-            return await refuse("csrf_or_expired", 400, "solicitud inválida o expirada",
+            return await refuse("csrf_or_expired", 400, "invalid or expired request",
                                 client_id=p["client_id"] if p else None, ref=p["ref"] if p else None)
         if approve:
             typed = form.get("code", "").strip().upper()
             if not secrets.compare_digest(typed.encode(), p["ref"].encode()):
-                # Sigue pendiente: Diego puede corregir el código (o buscar la fila que sí es suya) o rechazarla.
-                return await refuse("code_mismatch", 400, "el código no coincide con el de esta solicitud; no se "
-                                    "aprobó", client_id=p["client_id"], ref=p["ref"])
+                # Still pending: Diego can fix the code (or find the row that is really his) or deny it.
+                return await refuse("code_mismatch", 400, "the code does not match this request's code; not "
+                                    "approved", client_id=p["client_id"], ref=p["ref"])
         login = request.headers.get("tailscale-user-login", "").strip()
         try:
             await anyio.to_thread.run_sync(partial(provider.complete_consent, txn, csrf, approve,
                                                    approved_by=login))
         except PermissionError as exc:
-            if str(exc) == "client_gone":  # complete_consent ya lo auditó
-                return PlainTextResponse("el cliente ya no está registrado", status_code=400)
-            return await refuse("csrf_or_expired", 400, "solicitud inválida o expirada",
+            if str(exc) == "client_gone":  # complete_consent already audited it
+                return PlainTextResponse("the client is no longer registered", status_code=400)
+            return await refuse("csrf_or_expired", 400, "invalid or expired request",
                                 client_id=p["client_id"], ref=p["ref"])
-        # El código NO se manda a este navegador: lo recoge la página /pending de la ventana que lo pidió.
-        verb = "aprobada" if approve else "rechazada"
-        return page(f"Solicitud {verb}",
-                    "<p>La ventana que la pidió continuará sola en unos segundos. Puedes cerrar esta pestaña.</p>"
-                    "<p><a href='./'>Ver pendientes</a></p>")
+        # The code is NOT sent to this browser: the /pending page of the window that asked for it picks it up.
+        verb = "approved" if approve else "denied"
+        return page(f"Request {verb}",
+                    "<p>The window that asked for it will continue on its own in a few seconds. You can close this "
+                    "tab.</p><p><a href='./'>View pending</a></p>")
 
     return Starlette(routes=[Route("/", index, methods=["GET"]), Route("/decide", decide, methods=["POST"])],
                      middleware=[Middleware(SecurityHeaders, headers=CONSENT_HEADERS)])
 
 
-# ------------------------------------------------------------------------------------------------ espera pública
+# ------------------------------------------------------------------------------------------------ public wait
 
 def wait_cookie_name(ref: str) -> str:
     return WAIT_COOKIE_PREFIX + ref
@@ -541,8 +543,8 @@ def _cookie_header(ref: str, value: str, max_age: int) -> str:
 
 
 def wait_from_headers(headers: Headers, query_string: bytes | str) -> tuple[str, str]:
-    """(ref, token de espera) de una petición a /pending: ref de la query (?ref=XXXXXX), token SOLO de la cookie de
-    ese ref. Un `w` en la query se ignora (así un enlace reenviado no sirve en otro navegador)."""
+    """(ref, wait token) of a /pending request: ref from the query (?ref=XXXXXX), token ONLY from that ref's
+    cookie. A `w` in the query is ignored (so a forwarded link does not work in another browser)."""
     qs = query_string.decode("latin-1") if isinstance(query_string, bytes) else query_string
     ref = (parse_qs(qs).get("ref") or [""])[0].strip().upper()
     if not valid_ref(ref):
@@ -550,16 +552,16 @@ def wait_from_headers(headers: Headers, query_string: bytes | str) -> tuple[str,
     cookie = SimpleCookie()
     try:
         cookie.load(headers.get("cookie", ""))
-    except Exception:  # noqa: BLE001 - cookie malformada: como si no hubiera
+    except Exception:  # noqa: BLE001 - malformed cookie: treated as absent
         return ref, ""
     morsel = cookie.get(wait_cookie_name(ref))
     return ref, (morsel.value if morsel is not None else "")
 
 
 class WaitCookie:
-    """Puerto público: en la redirección 302 de /authorize a /pending?ref=…&w=…, saca `w` de la URL y lo pone en la
-    cookie `__Host-dos_wait_<ref>` (Secure, HttpOnly, SameSite=Lax, Path=/) de ESE navegador. Es una navegación de
-    primer nivel desde claude.ai: la cookie se guarda y viaja en las recargas de /pending (mismo origen)."""
+    """Public port: on the 302 redirect from /authorize to /pending?ref=…&w=…, takes `w` out of the URL and puts it
+    in THAT browser's `__Host-dos_wait_<ref>` cookie (Secure, HttpOnly, SameSite=Lax, Path=/). It is a top-level
+    navigation from claude.ai: the cookie is stored and travels with the /pending reloads (same origin)."""
 
     def __init__(self, app: ASGIApp, public_url: str, max_age: int):
         self.app, self.max_age = app, int(max_age)
@@ -582,7 +584,7 @@ class WaitCookie:
                     if valid_ref(ref) and wait and all(c.isalnum() or c in "-_" for c in wait):
                         headers["location"] = f"{self.public}/pending?ref={ref}"
                         headers.append("set-cookie", _cookie_header(ref, wait, self.max_age))
-                    else:  # nunca se deja un token de espera en la URL
+                    else:  # a wait token is never left in the URL
                         headers["location"] = f"{self.public}/pending"
             await send(message)
 
@@ -590,31 +592,29 @@ class WaitCookie:
 
 
 def pending_page(provider: OAuthProvider, ref: str, wait: str, approval_url: str, product: str) -> Response:
-    """Página del puerto PÚBLICO para el navegador que inició /authorize. Sin formulario, sin id de transacción ni
-    CSRF. Se recarga sola (meta refresh, sin JS) y, cuando Diego decide en la página del tailnet, redirige a ESTE
-    navegador (identificado por su cookie de espera de un solo uso) al redirect_uri con el código o el error. Es el
-    ÚNICO lugar que muestra el código de la solicitud. Bloquea: llamar desde un hilo de trabajo."""
+    """PUBLIC port page for the browser that started /authorize. No form, no transaction id, no CSRF. It reloads
+    itself (meta refresh, no JS) and, when Diego decides on the tailnet page, redirects THIS browser (identified by
+    its single-use wait cookie) to the redirect_uri with the code or the error. It is the ONLY place that shows the
+    request's code. Blocks: call from a worker thread."""
     state, info = provider.poll_decision((wait or "")[:128], ref) if valid_ref(ref) else ("gone", None)
     clear = {"Set-Cookie": _cookie_header(ref, "", 0)} if valid_ref(ref) else {}
     if state == "done" and info is not None:
         return RedirectResponse(info["url"], status_code=302, headers={**PENDING_HEADERS, **clear})
     title = _e(product)
     if state == "gone" or info is None:
-        body = (f"<!doctype html><html lang=es><meta charset=utf-8><title>{title}</title><body style='{_STYLE}'>"
-                "<h1>Solicitud no disponible</h1><p>Expiró, se rechazó, ya se usó o se abrió en otro navegador. "
-                "Vuelve a conectar desde claude.ai.</p><p>This request expired, was already used or was opened in "
-                "another browser. Start again from claude.ai.</p></body></html>")
+        body = (f"<!doctype html><html lang=en><meta charset=utf-8><title>{title}</title><body style='{_STYLE}'>"
+                "<h1>Request not available</h1><p>This request expired, was denied, was already used or was opened "
+                "in another browser. Connect again from claude.ai.</p></body></html>")
         return HTMLResponse(body, status_code=410, headers={**PENDING_HEADERS, **clear})
     shown, url = _e(info["ref"]), _e(approval_url)
     mins = max(1, int((info["expires_at"] - provider.clock() + 59) // 60))
-    body = (f"<!doctype html><html lang=es><meta charset=utf-8><meta http-equiv=refresh content=3>"
-            f"<title>{title}</title><body style='{_STYLE}'><h1>Solicitud pendiente {shown}</h1>"
-            f"<p>Abre <b>{url}</b> desde tu laptop o tu teléfono (red Tailscale), busca esta solicitud y escribe "
-            f"este código: <b style='font-family:monospace;font-size:1.2rem'>{shown}</b>. La página de aprobación "
-            f"no muestra códigos: solo se aprueba escribiendo el que ves aquí. Expira en {mins} min.</p>"
-            "<p>Si no iniciaste tú esta conexión desde claude.ai, no la apruebes.</p>"
-            "<p>Esta página se actualiza sola y continuará en cuanto la apruebes.</p>"
-            f"<p>Open {url} from your Tailscale network and type the code above on this request (the approval page "
-            "does not show codes). This page cannot approve anything; it refreshes itself and continues once "
-            "approved.</p></body></html>")
+    body = (f"<!doctype html><html lang=en><meta charset=utf-8><meta http-equiv=refresh content=3>"
+            f"<title>{title}</title><body style='{_STYLE}'><h1>Pending request {shown}</h1>"
+            f"<p>Open <b>{url}</b> from your laptop or phone (Tailscale network), find this request and type "
+            f"this code: <b style='font-family:monospace;font-size:1.2rem'>{shown}</b>. The approval page "
+            f"does not show codes: a request is only approved by typing the one you see here. Expires in {mins} "
+            "min.</p>"
+            "<p>If you did not start this connection from claude.ai yourself, do not approve it.</p>"
+            "<p>This page cannot approve anything; it refreshes itself and continues as soon as you approve.</p>"
+            "</body></html>")
     return HTMLResponse(body, headers=PENDING_HEADERS)

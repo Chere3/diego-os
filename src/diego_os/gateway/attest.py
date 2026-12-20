@@ -1,102 +1,103 @@
-"""Atestación de solo lectura del LADO DEL BACKEND: lo que gateway_status llama `attested_read_only`.
+"""BACKEND-SIDE read-only attestation: what gateway_status calls `attested_read_only`.
 
-`attested_read_only` es true SOLO si cada mecanismo configurado para ese servidor (`attestation = [...]` en
-deploy/gateway.toml) pasó sus comprobaciones y sigue fresco (`attestation_max_age_seconds`, 900 s por omisión). Un
-servidor sin mecanismo da false con reason "no_backend_mechanism": que alguien haya escrito un motivo en la config
-no prueba nada. `attest_read_only` (ahora `annotation_override` en el estado) sigue siendo SOLO la excepción de
-policy.py para herramientas sin anotaciones; no cambia por esto.
+`attested_read_only` is true ONLY if every mechanism configured for that server (`attestation = [...]` in
+deploy/gateway.toml) passed its checks and is still fresh (`attestation_max_age_seconds`, 900 s by default). A
+server with no mechanism gives false with reason "no_backend_mechanism": someone writing a reason in the config
+proves nothing. `attest_read_only` (now `annotation_override` in the status) is still ONLY the policy.py exception
+for tools without annotations; this does not change it.
 
-Registro CERRADO de mecanismos (MECHANISMS): un nombre desconocido invalida la config. Implementados: "launcher",
-"imap-proxy" (el proxy IMAP de solo lectura de proton, por un socketpair del gateway; ver ImapProxyMechanism) y
-"external-file" (un verificador fuera de banda deja un JSON fresco que el gateway valida; money; ver
-ExternalFileMechanism). Cada mecanismo es una clase (Mechanism) con validate(cfg) (al cargar la config), spawn_hook()
-(si necesita hablar con el hijo al lanzarlo; si no, None), outcome(), refresh() (comprobaciones baratas cuando el
-resultado ya es viejo) y, opcionales, due() (quiere refresh() aunque no esté viejo), bearer_read(id) (el gateway leyó
-el bearer de un servidor HTTP: solo su id numérico) y close(). Attestation los junta: el estado es el PEOR de todos.
+CLOSED registry of mechanisms (MECHANISMS): an unknown name makes the config invalid. Implemented: "launcher",
+"imap-proxy" (proton's read-only IMAP proxy, over a gateway socketpair; see ImapProxyMechanism) and
+"external-file" (an out-of-band verifier leaves a fresh JSON that the gateway validates; money; see
+ExternalFileMechanism). Each mechanism is a class (Mechanism) with validate(cfg) (when the config loads), spawn_hook()
+(if it needs to talk to the child at launch; otherwise None), outcome(), refresh() (cheap checks when the result is
+already old) and, optionally, due() (wants refresh() even when not old), bearer_read(id) (the gateway read the bearer
+of an HTTP server: only its numeric id) and close(). Attestation combines them: the state is the WORST of all.
 
-Mecanismo "launcher" (hijos stdio lanzados por deploy/launchers/landlock_exec.py o readonly_stdio.py con --attest):
-0. Raíz de confianza: Landlock no deja huella en /proc, así que todo lo que el gateway no ve desde fuera lo reporta
-   código del hijo. Eso solo vale si el LANZADOR es el primer código no-root que corre en el proceso. Por eso
-   validate() exige `<intérprete> -I -S <lanzador>`: -S = ni site, ni .pth, ni sitecustomize/usercustomize (los de un
-   venv corren con -I y sin -S, ANTES del lanzador, y podrían falsificar un reporte perfecto: NoNewPrivs + un filtro
-   seccomp que todo lo permite + el JSON); e intérprete de root: su ruta tal cual y su realpath, y cada carpeta que
-   los contiene hasta /, de root y sin escritura para grupo ni otros (os.lstat/os.stat; cualquier error = inválido).
-   Dentro de un user namespace donde root no está mapeado (el unit remoto) root se ve como overflowuid: ahí se acepta
-   ese uid, que también es el de cualquier uid no mapeado (p. ej. un subuid de diego, alcanzable solo con una shell
-   de diego, límite ya aceptado). El venv del proyecto entra DESPUÉS (readonly_stdio.py --venv, bajo la capa). Lo
-   que sigue siendo de confianza: el intérprete y la biblioteca estándar (root) y los archivos de deploy/launchers
-   (los mismos de este gateway).
-1. Antes de cada hijo (StdioTransport.spawn_hook): un pipe (el extremo de escritura solo lo hereda ese hijo, por
-   pass_fds), un nonce nuevo y un CANARIO (32 bytes al azar, 0600) en una carpeta del gateway que el hijo no puede
-   leer (<carpeta del caché de esquemas>/attest: ~/.cache/diego-os-remote/attest dentro del unit, escribible por su
-   CacheDirectory y legible después de confine(); ~/.cache/diego-os/attest bajo el diego-os-mcp de Hermes), y los
-   PUERTOS DE PRUEBA: los TCP que este proceso puede alcanzar (los de su config y Postgres; probe_ports, con una lista
-   fija de respaldo) menos los que el hijo declara, como mucho 16. Se le pasan SOLO por entorno
-   (DIEGO_OS_ATTEST_FD/NONCE/CANARY/PROBE_PORTS): argv queda idéntico a `command`. Un connect() a un puerto que una
-   capa de FUERA ya niega (dentro del unit, casi todos) daría EACCES aunque el hijo no tuviera capa propia: por eso
-   se prueban justo los que el gateway sí alcanza.
-2. El lanzador se restringe, prueba lo que su política debe negar y escribe UN reporte JSON antes de importar o
-   ejecutar el proyecto (ver landlock_exec.py, "Atestación"). Quita las tres variables de os.environ, pero
-   readonly_stdio.py no hace execve: siguen en /proc/self/environ (la memoria inicial del proceso). No importa: cuando
-   el proyecto corre, el reporte ya se entregó y el descriptor está cerrado (el nonce ya no sirve para nada) y el
-   canario sigue ilegible para él. landlock_exec.py ejecuta el programa sin ellas.
-3. El gateway, sin creerle al reporte por sí solo, exige TODO esto (falla cerrado ante cualquier excepción):
-   - el reporte llegó antes de la mitad de timeout_seconds (la otra mitad es para initialize), pesa <= 64 KiB,
-     v == 2, el nonce coincide y pid == Popen.pid;
-   - abi >= 6; la política reportada == la que el gateway deriva del MISMO `command` con el parser del lanzador
-     (con --venv y --prefetch-secret-tool de readonly_stdio.py);
-   - cada intento recibió la negación esperada (DENIALS; ALLOWED o cualquier otro errno = falla), con EXACTAMENTE un
-     "tcp_connect:<puerto>" por puerto de prueba enviado, y el lanzador dice ok; el canario sigue igual (contenido,
-     inodo y mtime) y el archivo de prueba de al lado no existe;
-   - la política tiene --no-unix-socket: si no, falla con reason "child_unix_unconfined" (sin él, un hijo comprometido
-     llega por ruta al bus de sesión real y a ~/.hermes/gateway.sock bajo el diego-os-mcp de Hermes, que no tiene
-     sandbox de montajes);
-   - desde fuera, /proc/<pid>/status: NoNewPrivs 1, Seccomp 2 y Seccomp_filters == los del hilo del gateway que lo
-     lanzó + 1 por capa del lanzador (se calcula de la política); realpath(/proc/<pid>/exe) == realpath(command[0])
-     y /proc/<pid>/cmdline == command (landlock_exec.py hace execve: también vale el programa de después de "--",
-     con su intérprete si es un script "#!");
-   - con --http-get, el ayudante igual: su política == http_helper_policy(puertos), sus intentos negados (los puertos
-     de prueba menos los suyos), y por /proc NoNewPrivs/Seccomp/filtros, exe y cmdline del hijo, y PPid == el hijo.
-   El resultado se guarda con (pid, starttime de /proc/<pid>/stat). Si tiene más de attestation_max_age_seconds,
-   antes de una llamada (y en gateway_status/tools/list) se repiten las comprobaciones baratas desde fuera (mismo
-   pid y starttime, NoNewPrivs/Seccomp/filtros, exe, cmdline; el ayudante vivo con su PPid). Cada hijo relanzado se
-   atestigua desde cero.
-4. require_attestation = true: si falla o venció sin poder renovarse, el namespace no publica nada (excluded
-   "attestation_failed"), el hijo se mata y cada llamada devuelve source_unavailable con reason
-   "attestation_failed". Sin require_attestation el servidor sigue como antes y el estado lo dice con honestidad.
+"launcher" mechanism (stdio children launched by deploy/launchers/landlock_exec.py or readonly_stdio.py with --attest):
+0. Root of trust: Landlock leaves no trace in /proc, so everything the gateway cannot see from outside is reported
+   by the child's code. That only counts if the LAUNCHER is the first non-root code that runs in the process. That is
+   why validate() requires `<interpreter> -I -S <launcher>`: -S = no site, no .pth, no sitecustomize/usercustomize (a
+   venv's run with -I and without -S, BEFORE the launcher, and could forge a perfect report: NoNewPrivs + a seccomp
+   filter that allows everything + the JSON); and a root-owned interpreter: its path as given and its realpath, and
+   every folder that contains them up to /, owned by root and not writable by group or others (os.lstat/os.stat; any
+   error = invalid). Inside a user namespace where root is not mapped (the remote unit) root shows up as overflowuid:
+   there that uid is accepted, which is also the uid of any unmapped uid (e.g. a subuid of diego, reachable only with
+   a diego shell, a limit already accepted). The project venv comes in AFTER (readonly_stdio.py --venv, under the
+   layer). What stays trusted: the interpreter and the standard library (root) and the files in deploy/launchers (the
+   same ones as this gateway).
+1. Before each child (StdioTransport.spawn_hook): a pipe (only that child inherits the write end, via pass_fds), a
+   new nonce and a CANARY (32 random bytes, 0600) in a gateway folder the child cannot read (<schema cache
+   folder>/attest: ~/.cache/diego-os-remote/attest inside the unit, writable through its CacheDirectory and readable
+   after confine(); ~/.cache/diego-os/attest under Hermes' diego-os-mcp), and the PROBE PORTS: the TCP ports this
+   process can reach (those in its config and Postgres; probe_ports, with a fixed fallback list) minus the ones the
+   child declares, at most 16. They are passed ONLY through the environment
+   (DIEGO_OS_ATTEST_FD/NONCE/CANARY/PROBE_PORTS): argv stays identical to `command`. A connect() to a port that an
+   OUTER layer already denies (inside the unit, almost all) would give EACCES even if the child had no layer of its
+   own: that is why exactly the ports the gateway can reach are probed.
+2. The launcher restricts itself, probes what its policy must deny and writes ONE JSON report before importing or
+   running the project (see landlock_exec.py, "Attestation"). It removes the three variables from os.environ, but
+   readonly_stdio.py does not execve: they stay in /proc/self/environ (the process's initial memory). That does not
+   matter: by the time the project runs, the report was already delivered and the descriptor is closed (the nonce is
+   useless by then) and the canary is still unreadable to it. landlock_exec.py runs the program without them.
+3. The gateway, without trusting the report on its own, requires ALL of this (fails closed on any exception):
+   - the report arrived within half of timeout_seconds (the other half is for initialize), weighs <= 64 KiB,
+     v == 2, the nonce matches and pid == Popen.pid;
+   - abi >= 6; the reported policy == the one the gateway derives from the SAME `command` with the launcher's parser
+     (with readonly_stdio.py's --venv and --prefetch-secret-tool);
+   - each attempt got the expected denial (DENIALS; ALLOWED or any other errno = failure), with EXACTLY one
+     "tcp_connect:<port>" per probe port sent, and the launcher says ok; the canary is unchanged (content, inode and
+     mtime) and the probe file next to it does not exist;
+   - the policy has --no-unix-socket: otherwise it fails with reason "child_unix_unconfined" (without it, a
+     compromised child reaches the real session bus by path, and ~/.hermes/gateway.sock under Hermes' diego-os-mcp,
+     which has no mount sandbox);
+   - from outside, /proc/<pid>/status: NoNewPrivs 1, Seccomp 2 and Seccomp_filters == those of the gateway thread
+     that launched it + 1 per launcher layer (computed from the policy); realpath(/proc/<pid>/exe) ==
+     realpath(command[0]) and /proc/<pid>/cmdline == command (landlock_exec.py does execve: the program after "--"
+     also counts, with its interpreter if it is a "#!" script);
+   - with --http-get, the same for the helper: its policy == http_helper_policy(ports), its attempts denied (the probe
+     ports minus its own), and via /proc NoNewPrivs/Seccomp/filters, exe and cmdline of the child, and PPid == the
+     child.
+   The result is stored with (pid, starttime from /proc/<pid>/stat). If it is older than attestation_max_age_seconds,
+   before a call (and in gateway_status/tools/list) the cheap checks from outside are repeated (same pid and
+   starttime, NoNewPrivs/Seccomp/filters, exe, cmdline; the helper alive with its PPid). Each relaunched child is
+   attested from scratch.
+4. require_attestation = true: if it fails or expired without being renewed, the namespace publishes nothing
+   (excluded "attestation_failed"), the child is killed and every call returns source_unavailable with reason
+   "attestation_failed". Without require_attestation the server works as before and the status says so honestly.
 
-Mecanismo "imap-proxy" (proton; exige también "launcher", que atestigua que el hijo no tiene TCP):
-1. Config: imap_proxy = {upstream = "<IP de loopback>:<puerto>", ca_file = "<ruta absoluta>"}, el comando pasa por
-   readonly_stdio.py con --connect-tcp none (y sin --http-get).
-2. UN ImapReadOnlyProxy por servidor, creado al primer spawn (su hilo asyncio nace con el primer new_channel(): en el
-   remoto, después de confine()). Cada hijo recibe un canal NUEVO: el fd va SOLO por entorno (DIEGO_OS_IMAP_CHANNEL_FD)
-   y pass_fds, argv sigue idéntico a `command`; el padre cierra su copia siempre después del Popen (haya funcionado o
-   no) y recuerda el canal ACTUAL. Al cerrarse el hijo (o si no llegó a lanzarse), close_channel.
-3. outcome() es EN VIVO, de channel_report(canal actual): ok solo si la prueba que juzgó el proxy pasó, el TLS hacia
-   el Bridge quedó fijado y no hubo anomalías (un comando prohibido fuera de la prueba = hijo comprometido: falla;
-   con require_attestation el hijo se mata y el siguiente uso lo relanza y atestigua desde cero). Motivos:
-   not_checked_yet, no_child_probe, probe_failed, upstream_tls_failed, unknown_channel, check_failed:anomalies. Las
-   comprobaciones solo muestran contadores, booleanos y nombres de clase. La falla del último hijo se queda hasta que
-   se lance otro.
-4. La primera negativa de cada verbo fuera de la prueba se sella en la bitácora del gateway como
-   "<namespace>.imap_refused:<VERBO>" (resultado "refused"; vocabulario fijo; nunca argumentos ni buzones) por un
-   relevo no bloqueante (store.AuditRelay): el callback corre en el hilo del proxy. Las repetidas de ese verbo en el
-   mismo canal se cuentan y salen en UN registro al cerrarse el canal (resultado "repeated:<n>").
+"imap-proxy" mechanism (proton; also requires "launcher", which attests that the child has no TCP):
+1. Config: imap_proxy = {upstream = "<loopback IP>:<port>", ca_file = "<absolute path>"}, the command goes through
+   readonly_stdio.py with --connect-tcp none (and without --http-get).
+2. ONE ImapReadOnlyProxy per server, created on the first spawn (its asyncio thread starts with the first
+   new_channel(): on the remote, after confine()). Each child gets a NEW channel: the fd goes ONLY through the
+   environment (DIEGO_OS_IMAP_CHANNEL_FD) and pass_fds, argv stays identical to `command`; the parent always closes
+   its copy after Popen (whether it worked or not) and remembers the CURRENT channel. When the child closes (or if it
+   never launched), close_channel.
+3. outcome() is LIVE, from channel_report(current channel): ok only if the probe the proxy judged passed, the TLS to
+   the Bridge was pinned and there were no anomalies (a forbidden command outside the probe = compromised child:
+   failure; with require_attestation the child is killed and the next use relaunches it and attests it from scratch).
+   Reasons: not_checked_yet, no_child_probe, probe_failed, upstream_tls_failed, unknown_channel,
+   check_failed:anomalies. The checks only show counters, booleans and class names. The last child's failure stays
+   until another one is launched.
+4. The first refusal of each verb outside the probe is sealed in the gateway log as
+   "<namespace>.imap_refused:<VERB>" (result "refused"; fixed vocabulary; never arguments or mailboxes) through a
+   non-blocking relay (store.AuditRelay): the callback runs on the proxy's thread. Repeats of that verb on the same
+   channel are counted and come out in ONE record when the channel closes (result "repeated:<n>").
 
-Mecanismo "external-file" (money; solo HTTP): attestation_file (ruta absoluta) y attestation_layers (subconjunto no
-vacío de token_scope/database; binding va siempre). Hasta que el gateway lee el bearer, pending (not_checked_yet);
-luego se queda SOLO con el id numérico del token Sanctum ("<id>|…", nunca el secreto) y valida el archivo con
-attest_file.load_external_attestation (endpoint = url de la config, ese id, las capas, max_age =
-attestation_max_age_seconds). Se relee cada EXTERNAL_FILE_RELOAD_SECONDS (due) y al vencer. La edad es la del
-archivo (checked_at del verificador). Del archivo solo se muestran nombres de capa y motivos de un vocabulario cerrado.
+"external-file" mechanism (money; HTTP only): attestation_file (absolute path) and attestation_layers (non-empty
+subset of token_scope/database; binding is always included). Until the gateway reads the bearer, pending
+(not_checked_yet); then it keeps ONLY the numeric id of the Sanctum token ("<id>|…", never the secret) and validates
+the file with attest_file.load_external_attestation (endpoint = url from the config, that id, the layers, max_age =
+attestation_max_age_seconds). It is reread every EXTERNAL_FILE_RELOAD_SECONDS (due) and on expiry. The age is the
+file's (the verifier's checked_at). From the file only layer names and reasons from a closed vocabulary are shown.
 
-Lo que el estado muestra nunca trae secretos ni valores de entorno: nombres de comprobaciones, errno, números de
-/proc y "match"/"mismatch". Lo que reporta el hijo (o un archivo externo) se muestra solo si cabe en un vocabulario
-CERRADO: un errno de errno.errorcode (o ALLOWED/ERROR/EUNKNOWN), si no "invalid"; la clase de error de una lista fija
-(RESTRICT_ERRORS: las que pueden salir de los lanzadores), si no "other"; pid y abi solo en rango. Un hijo
-comprometido no puede meter texto en gateway_status.
+What the status shows never carries secrets or environment values: check names, errno, numbers from /proc and
+"match"/"mismatch". What the child (or an external file) reports is shown only if it fits a CLOSED vocabulary: an
+errno from errno.errorcode (or ALLOWED/ERROR/EUNKNOWN), otherwise "invalid"; the error class from a fixed list
+(RESTRICT_ERRORS: the ones the launchers can raise), otherwise "other"; pid and abi only within range. A compromised
+child cannot put text into gateway_status.
 """
-
 from __future__ import annotations
 
 import contextlib
@@ -130,24 +131,25 @@ if TYPE_CHECKING:
 
     from .config import ServerConfig
 
-# Registro cerrado. Agregar un mecanismo = una clase aquí + su nombre en MECHANISMS (y sacarlo de PLANNED, donde se
-# reservan nombres que todavía invalidan la config con "not implemented yet").
+# Closed registry. Adding a mechanism = a class here + its name in MECHANISMS (and removing it from PLANNED, which
+# reserves names that still make the config invalid with "not implemented yet").
 PLANNED_MECHANISMS: tuple[str, ...] = ()
 DEFAULT_MAX_AGE_SECONDS = 900
 MAX_AGE_RANGE = (60, 86400)
 
 LAUNCHERS = {"landlock_exec.py": "landlock_exec", "readonly_stdio.py": "readonly_stdio"}
-# Lo único que puede ir entre el intérprete y el lanzador en `command` (p. ej. "-I -S -B -W ignore").
+# The only things allowed between the interpreter and the launcher in `command` (e.g. "-I -S -B -W ignore").
 INTERPRETER_FLAGS = frozenset({"-I", "-S", "-B", "-E", "-s", "-u"})
 INTERPRETER_VALUE_FLAGS = frozenset({"-W", "-X"})
-# Con atestación, obligatorias: -I (sin PYTHON*, sin el cwd ni la carpeta del script en sys.path) y -S (sin site: ni
-# .pth ni sitecustomize antes del lanzador). Ver el punto 0 del docstring.
+# Required with attestation: -I (no PYTHON*, neither the cwd nor the script's folder in sys.path) and -S (no site: no
+# .pth and no sitecustomize before the launcher). See point 0 of the docstring.
 REQUIRED_INTERPRETER_FLAGS = ("-I", "-S")
-# Con atestación: -X nunca (-X pycache_prefix=<carpeta de diego> carga bytecode ajeno de la stdlib antes del
-# lanzador) y -W solo con una acción sola (con "::modulo.Clase" el intérprete importa ese módulo antes del lanzador).
+# With attestation: never -X (-X pycache_prefix=<diego's folder> loads foreign stdlib bytecode before the
+# launcher) and -W only with a bare action (with "::module.Class" the interpreter imports that module before the
+# launcher).
 REFUSED_INTERPRETER_FLAGS = frozenset({"-X"})
 WARNING_ACTIONS = frozenset({"default", "error", "ignore", "always", "all", "module", "once"})
-# El intérprete atestiguado es CPython 3 del sistema (su realpath): no otro binario de root que acepte "-I -S".
+# The attested interpreter is the system CPython 3 (its realpath): not another root binary that accepts "-I -S".
 _PYTHON_NAME = re.compile(r"python3(\.[0-9]{1,2})?")
 ATTEST_FD_ENV = "DIEGO_OS_ATTEST_FD"
 ATTEST_NONCE_ENV = "DIEGO_OS_ATTEST_NONCE"
@@ -157,13 +159,13 @@ REPORT_VERSION = 2
 MAX_REPORT_BYTES = 64 * 1024
 MIN_ABI = 6
 PROBE_SUFFIX = ".probe"
-# Puertos de prueba: los que el gateway alcanza (config + Postgres) y, de respaldo, estos (los del deploy: Bridge
-# IMAP/SMTP, Hermes, Postgres, Alexa, los dos del remoto y Money). Siempre menos los del hijo; como mucho 16.
+# Probe ports: the ones the gateway reaches (config + Postgres) and, as a fallback, these (the deploy's: Bridge
+# IMAP/SMTP, Hermes, Postgres, Alexa, the remote's two and Money). Always minus the child's own; at most 16.
 FALLBACK_PROBE_PORTS = (1143, 1025, 8642, 8644, 15432, 18787, 18798, 18799, 18881, 18882)
 MAX_PROBE_PORTS = 16
 TCP_PROBE = "tcp_connect"
-# Tabla PROPIA del gateway (escrita aparte de la del lanzador; tests/test_attestation.py las compara).
-# "tcp_connect:<puerto>" usa la fila "tcp_connect".
+# The gateway's OWN table (written separately from the launcher's; tests/test_attestation.py compares them).
+# "tcp_connect:<port>" uses the "tcp_connect" row.
 DENIALS: dict[str, frozenset[str]] = {
     TCP_PROBE: frozenset({"EACCES"}), "canary_read": frozenset({"EACCES"}),
     "canary_append": frozenset({"EACCES"}), "sibling_create": frozenset({"EACCES"}),
@@ -172,29 +174,29 @@ DENIALS: dict[str, frozenset[str]] = {
     "sysv_sem": frozenset({"EACCES"}), "sysv_msg": frozenset({"EACCES"}),
     "abstract_bind": frozenset({"EACCES"}), "scope_signal": frozenset({"EPERM"}),
 }
-# Vocabulario CERRADO de lo que el hijo reporta y el estado muestra.
+# CLOSED vocabulary of what the child reports and the status shows.
 ERRNO_NAMES = frozenset(errno.errorcode.values()) | {"ALLOWED", "ERROR", "EUNKNOWN"}
-# Las clases que AttestChannel.fail/_send pueden reportar (landlock_exec.py y readonly_stdio.py).
+# The classes AttestChannel.fail/_send can report (landlock_exec.py and readonly_stdio.py).
 RESTRICT_ERRORS = frozenset({"LandlockError", "PolicyError", "HelperError", "ReportTooLarge", "SecretPrefetchError",
                              "VenvError"})
-MAX_PID = 1 << 22                                   # pid_max más grande que admite Linux
+MAX_PID = 1 << 22                                   # largest pid_max Linux allows
 MAX_SHOWN_ABI = 64
 UNIX_UNCONFINED = "child_unix_unconfined"
-# Solo para nombres de clase que produce el GATEWAY (proxy IMAP, loader del archivo externo, excepciones propias).
+# Only for class names the GATEWAY produces (IMAP proxy, external file loader, its own exceptions).
 _CLASS_SHOWN = re.compile(r"[A-Za-z][A-Za-z0-9]{0,39}")
 CANARY_BYTES = 32
-REPORT_TIMEOUT_FRACTION = 0.5           # del timeout_seconds del servidor (el resto: initialize)
-IDENTITY_TRIES = 25                     # x 20 ms: lo que tarda un execve en asentarse
+REPORT_TIMEOUT_FRACTION = 0.5           # of the server's timeout_seconds (the rest: initialize)
+IDENTITY_TRIES = 25                     # x 20 ms: how long an execve takes to settle
 
 STATE_NONE, STATE_PENDING, STATE_OK, STATE_STALE, STATE_FAILED = "none", "pending", "ok", "stale", "failed"
 _SEVERITY = {STATE_OK: 0, STATE_PENDING: 1, STATE_STALE: 2, STATE_FAILED: 3}
 
 
 class SpecError(ValueError):
-    """Config de atestación inválida (config.py la convierte en ConfigError). Sin valores de secretos."""
+    """Invalid attestation config (config.py turns it into ConfigError). No secret values."""
 
 
-# ------------------------------------------------------------------------------------------------ comando → política
+# ------------------------------------------------------------------------------------------------ command → policy
 
 @dataclass(frozen=True)
 class LauncherSpec:
@@ -202,11 +204,11 @@ class LauncherSpec:
     attest: bool
     policy: Any                     # landlock_exec.Policy
     http_get: tuple[str, ...] = ()
-    target: tuple[str, ...] = ()    # landlock_exec: el programa de después de "--"; readonly_stdio: (módulo,)
-    flags: tuple[str, ...] = ()     # las opciones sueltas del intérprete (sin los valores de -W/-X)
+    target: tuple[str, ...] = ()    # landlock_exec: the program after "--"; readonly_stdio: (module,)
+    flags: tuple[str, ...] = ()     # the interpreter's standalone options (without the -W/-X values)
     extra: tuple[tuple[str, Any], ...] = ()   # readonly_stdio.launcher_json: --venv, --prefetch-secret-tool
-    launcher: str = ""              # la ruta del lanzador tal cual está en `command`
-    values: tuple[tuple[str, str], ...] = ()  # (-W|-X, valor), en orden
+    launcher: str = ""              # the launcher path exactly as in `command`
+    values: tuple[tuple[str, str], ...] = ()  # (-W|-X, value), in order
 
     @property
     def policy_json(self) -> dict[str, Any]:
@@ -221,17 +223,17 @@ class LauncherSpec:
 
     @property
     def layers(self) -> int:
-        """Filtros seccomp que agrega el lanzador (uno por restrict() con algo que filtrar)."""
+        """Seccomp filters the launcher adds (one per restrict() with something to filter)."""
         return 1 if self.policy.seccomp else 0
 
 
 def launcher_spec(command: Sequence[str]) -> LauncherSpec | None:
-    """Lo que el lanzador de `command` va a aplicar, con SU parser. None si el comando no corre un lanzador (el
-    intérprete, solo opciones de INTERPRETER_FLAGS y luego landlock_exec.py o readonly_stdio.py con ruta absoluta);
-    SpecError si lo corre con opciones inválidas."""
+    """What the launcher in `command` will apply, using ITS parser. None if the command does not run a launcher (the
+    interpreter, only INTERPRETER_FLAGS options and then landlock_exec.py or readonly_stdio.py with an absolute path);
+    SpecError if it runs one with invalid options."""
     args = list(command)
     i = 1
-    standalone: list[str] = []       # "-W -I" no es -I: es el valor de -W
+    standalone: list[str] = []       # "-W -I" is not -I: it is the value of -W
     values: list[tuple[str, str]] = []
     while i < len(args):
         arg = args[i]
@@ -262,13 +264,13 @@ def launcher_spec(command: Sequence[str]) -> LauncherSpec | None:
         if policy.empty or not target or not os.path.isabs(target[0]):
             raise SpecError("landlock_exec.py: empty policy or relative program")
         return LauncherSpec(kind, attest, policy, (), tuple(target), flags, **where)
-    except ValueError:                           # PolicyError del lanzador incluida (no se muestra su texto)
+    except ValueError:                           # the launcher's PolicyError included (its text is not shown)
         raise SpecError(f"{kind}: invalid launcher options") from None
 
 
 def _trusted_uids(proc: Path = Path("/proc")) -> frozenset[int]:
-    """Cómo se ve root desde ESTE espacio de usuarios: 0 sin user namespace; el uid de adentro si root está mapeado;
-    el overflowuid si no lo está (el unit remoto). ValueError si no se puede saber (falla cerrado)."""
+    """How root looks from THIS user namespace: 0 without a user namespace; the inside uid if root is mapped;
+    the overflowuid if it is not (the remote unit). ValueError if it cannot be determined (fails closed)."""
     try:
         for line in (proc / "self" / "uid_map").read_text(encoding="ascii").splitlines():
             inside, outside, count = (int(x) for x in line.split())
@@ -280,7 +282,7 @@ def _trusted_uids(proc: Path = Path("/proc")) -> frozenset[int]:
 
 
 def _chain(path: str) -> list[str]:
-    """/a/b/c → ["/", "/a", "/a/b", "/a/b/c"] (sin resolver nada)."""
+    """/a/b/c → ["/", "/a", "/a/b", "/a/b/c"] (resolves nothing)."""
     out, current = ["/"], "/"
     for part in [p for p in path.split("/") if p]:
         current = os.path.join(current, part)
@@ -289,10 +291,10 @@ def _chain(path: str) -> list[str]:
 
 
 def interpreter_problem(path: str, *, proc: Path = Path("/proc")) -> str | None:
-    """None si `path` es un intérprete de root: la ruta tal cual (lstat de cada componente: los symlinks solo por su
-    dueño) y su realpath (stat de cada componente, el último un archivo regular), con cada componente de root y sin
-    escritura para grupo ni otros, y que sea CPython 3 (el realpath se llama python3 o python3.N). Si no, un motivo
-    corto (sin rutas). Cualquier error = problema (falla cerrado)."""
+    """None if `path` is a root-owned interpreter: the path as given (lstat of each component: symlinks only by their
+    owner) and its realpath (stat of each component, the last one a regular file), with every component owned by root
+    and not writable by group or others, and it is CPython 3 (the realpath is named python3 or python3.N). Otherwise a
+    short reason (no paths). Any error = problem (fails closed)."""
     if not os.path.isabs(path) or os.path.normpath(path) != path:
         return "interpreter path is not absolute and normalized"
     try:
@@ -315,16 +317,16 @@ def interpreter_problem(path: str, *, proc: Path = Path("/proc")) -> str | None:
 
 
 def trusted_launcher_dirs() -> frozenset[str]:
-    """Las carpetas de lanzadores en las que confía ESTE gateway: solo la de su propio código (landlock.LAUNCHERS_DIR,
-    resuelta), la misma de donde carga el parser de los lanzadores. Desde otra copia del repo (p. ej. un worktree), la
-    de esa copia."""
+    """The launcher folders THIS gateway trusts: only the one from its own code (landlock.LAUNCHERS_DIR, resolved),
+    the same one it loads the launchers' parser from. From another copy of the repo (e.g. a worktree), that copy's
+    folder."""
     return frozenset({os.path.realpath(landlock.LAUNCHERS_DIR)})
 
 
 def launcher_problem(path: str) -> str | None:
-    """None si el lanzador de `command`, tal cual (sin symlink desde otra carpeta) y resuelto (realpath), es un
-    archivo regular con el MISMO nombre dentro de trusted_launcher_dirs(): una copia o un symlink en la carpeta del
-    proyecto no sirven. Si no, un motivo corto (sin rutas). Cualquier error = problema (falla cerrado)."""
+    """None if the launcher in `command`, as given (no symlink from another folder) and resolved (realpath), is a
+    regular file with the SAME name inside trusted_launcher_dirs(): a copy or a symlink in the project folder does not
+    count. Otherwise a short reason (no paths). Any error = problem (fails closed)."""
     if not os.path.isabs(path) or os.path.normpath(path) != path:
         return "launcher is not in this gateway's deploy/launchers"
     try:
@@ -341,8 +343,8 @@ def launcher_problem(path: str) -> str | None:
 
 
 def interpreter_option_problem(spec: LauncherSpec) -> str | None:
-    """None si las opciones con valor del intérprete no corren nada antes del lanzador: sin -X y cada -W con una
-    acción sola (sin "::módulo"). Si no, un motivo corto."""
+    """None if the interpreter's value options run nothing before the launcher: no -X and every -W with a bare
+    action (no "::module"). Otherwise a short reason."""
     for flag, value in spec.values:
         if flag in REFUSED_INTERPRETER_FLAGS:
             return f"{flag} is refused (it can load code that is not root's before the launcher)"
@@ -352,10 +354,10 @@ def interpreter_option_problem(spec: LauncherSpec) -> str | None:
 
 
 def known_tcp_ports(servers: Iterable[ServerConfig], *, strict: bool = False) -> frozenset[int]:
-    """Puertos TCP que el proceso del gateway alcanza según su config: el de la URL de cada remoto HTTP encendido,
-    los que cada hijo stdio declara (--connect-tcp y --http-get) y el upstream de cada imap_proxy. Lo usan los
-    puertos de prueba (probe_ports) y remote/server.runtime_tcp_ports (strict: opciones de puertos inválidas
-    levantan ValueError; si no, ese hijo no suma nada y fallará en su propio lanzador)."""
+    """TCP ports the gateway process reaches according to its config: the URL port of each enabled HTTP remote, the
+    ones each stdio child declares (--connect-tcp and --http-get) and the upstream of each imap_proxy. Used by the
+    probe ports (probe_ports) and remote/server.runtime_tcp_ports (strict: invalid port options raise ValueError;
+    otherwise that child adds nothing and will fail in its own launcher)."""
     ll = landlock.impl()
     ports: set[int] = set()
     for server in servers:
@@ -376,8 +378,8 @@ def known_tcp_ports(servers: Iterable[ServerConfig], *, strict: bool = False) ->
 
 
 def probe_ports(connect: frozenset[int] | None, known: Iterable[int] = ()) -> tuple[int, ...]:
-    """Los puertos de prueba de un hijo: `known` (ordenados) y luego FALLBACK_PROBE_PORTS, sin los de `connect`, como
-    mucho MAX_PROBE_PORTS. Nunca vacío: si todo está permitido, el primer puerto que no lo esté."""
+    """A child's probe ports: `known` (sorted) and then FALLBACK_PROBE_PORTS, without those in `connect`, at most
+    MAX_PROBE_PORTS. Never empty: if everything is allowed, the first port that is not."""
     allowed = frozenset(connect or ())
     ordered = dict.fromkeys([*sorted(p for p in known if 0 < p < 65536), *FALLBACK_PROBE_PORTS])
     ports = [p for p in ordered if p not in allowed][:MAX_PROBE_PORTS]
@@ -387,8 +389,8 @@ def probe_ports(connect: frozenset[int] | None, known: Iterable[int] = ()) -> tu
 
 
 def expected_probes(policy: Any, ports: Sequence[int] = ()) -> frozenset[str]:
-    """Los intentos que un lanzador con --attest hace para esta política (siempre recibe canario): uno por puerto de
-    prueba ("tcp_connect:<puerto>") y, con --no-unix-socket, los de socketpair, SysV IPC y (con --bind-tcp none)
+    """The attempts a launcher with --attest makes for this policy (it always gets a canary): one per probe port
+    ("tcp_connect:<port>") and, with --no-unix-socket, the socketpair ones, SysV IPC and (with --bind-tcp none)
     abstract_bind."""
     names: set[str] = set()
     if policy.connect is not None:
@@ -407,11 +409,11 @@ def expected_probes(policy: Any, ports: Sequence[int] = ()) -> frozenset[str]:
 
 
 def helper_ports(ports: Sequence[int], helper_policy: Any) -> tuple[int, ...]:
-    """Los puertos de prueba del ayudante: los del hijo menos los que el ayudante sí puede usar (como el lanzador)."""
+    """The helper's probe ports: the child's minus the ones the helper may use (like the launcher)."""
     return tuple(p for p in ports if p not in (helper_policy.connect or ()))
 
 
-# ------------------------------------------------------------------------------------------------ resultados
+# ------------------------------------------------------------------------------------------------ results
 
 @dataclass(frozen=True)
 class Check:
@@ -425,7 +427,7 @@ class Check:
 
 @dataclass(frozen=True)
 class Outcome:
-    state: str                       # pending | ok | failed (stale lo decide la edad)
+    state: str                       # pending | ok | failed (age decides stale)
     reason: str | None
     checks: tuple[Check, ...] = ()
     checked_at: str | None = None
@@ -445,14 +447,14 @@ NOT_RUNNING = Outcome(STATE_PENDING, "not_running")
 
 
 def _shown_errno(value: Any) -> str:
-    """Solo un nombre de errno.errorcode (o ALLOWED/ERROR/EUNKNOWN); cualquier otra cosa, "invalid"."""
+    """Only a name from errno.errorcode (or ALLOWED/ERROR/EUNKNOWN); anything else, "invalid"."""
     if value is None:
         return "missing"
     return value if isinstance(value, str) and value in ERRNO_NAMES else "invalid"
 
 
 def _shown_error_class(value: Any) -> str:
-    """La clase de error del lanzador, solo de RESTRICT_ERRORS; cualquier otra cosa, "other"."""
+    """The launcher's error class, only from RESTRICT_ERRORS; anything else, "other"."""
     return value if isinstance(value, str) and value in RESTRICT_ERRORS else "other"
 
 
@@ -481,8 +483,8 @@ def _int_or_invalid(value: Any, high: int = MAX_PID) -> int | str:
 
 def report_checks(raw: bytes | None, error: str | None, *, nonce: str, pid: int, spec: LauncherSpec,
                   ports: Sequence[int] = ()) -> tuple[list[Check], dict[str, Any] | None]:
-    """Lo que se comprueba del reporte en sí (puro: sin /proc ni archivos). ports: los puertos de prueba que el
-    gateway le pasó a ESTE hijo."""
+    """What is checked in the report itself (pure: no /proc, no files). ports: the probe ports the gateway passed
+    to THIS child."""
     if error is not None:
         return [Check("report", False, error)], None
     if not raw:
@@ -500,7 +502,7 @@ def report_checks(raw: bytes | None, error: str | None, *, nonce: str, pid: int,
     checks.append(Check("nonce", nonce_ok, "match" if nonce_ok else "mismatch"))
     checks.append(Check("pid", type(report.get("pid")) is int and report["pid"] == pid,
                         _int_or_invalid(report.get("pid"))))
-    if "error" in report:                        # restrict() (o el ayudante) falló en el lanzador: salió con 78
+    if "error" in report:                        # restrict() (or the helper) failed in the launcher: exited with 78
         checks.append(Check("restrict", False, f"error:{_shown_error_class(report.get('error'))}"))
         return checks, report
     abi = report.get("abi")
@@ -548,7 +550,7 @@ class ProcInfo:
 
 
 def read_proc(pid: int, root: Path = Path("/proc")) -> ProcInfo | None:
-    """stat (estado, PPid, starttime: campo 22) y status. None si el proceso ya no existe."""
+    """stat (state, PPid, starttime: field 22) and status. None if the process no longer exists."""
     try:
         stat_line = (root / str(pid) / "stat").read_text(encoding="ascii", errors="replace")
         status_text = (root / str(pid) / "status").read_text(encoding="ascii", errors="replace")
@@ -575,7 +577,7 @@ def _status_int(info: ProcInfo, key: str) -> int | None:
 
 
 def own_seccomp_filters(root: Path = Path("/proc")) -> int | None:
-    """Los filtros seccomp del HILO que llama (los que hereda un hijo que este hilo lance)."""
+    """The seccomp filters of the calling THREAD (the ones a child launched by this thread inherits)."""
     for name in ("thread-self", "self"):
         try:
             text = (root / name / "status").read_text(encoding="ascii", errors="replace")
@@ -596,7 +598,7 @@ Identity = tuple[str, tuple[str, ...]]
 
 
 def _shebang(path: str) -> list[str] | None:
-    """El intérprete (y su argumento opcional) de un script "#!" como lo arma Linux; None si no es script."""
+    """The interpreter (and its optional argument) of a "#!" script as Linux builds it; None if not a script."""
     try:
         with open(path, "rb") as f:
             head = f.read(256)
@@ -615,8 +617,8 @@ def _shebang(path: str) -> list[str] | None:
 
 
 def accepted_identities(command: Sequence[str], spec: LauncherSpec) -> tuple[Identity, ...]:
-    """(exe real, cmdline) que puede tener el hijo: el comando tal cual y, si el lanzador hace execve
-    (landlock_exec.py), el programa de después de "--" (con su intérprete si es un script)."""
+    """(real exe, cmdline) the child may have: the command as given and, if the launcher does execve
+    (landlock_exec.py), the program after "--" (with its interpreter if it is a script)."""
     states: list[Identity] = [(os.path.realpath(command[0]), tuple(command))]
     if spec.kind == "landlock_exec" and spec.target:
         target = list(spec.target)
@@ -629,9 +631,9 @@ def accepted_identities(command: Sequence[str], spec: LauncherSpec) -> tuple[Ide
 
 
 def read_identity(pid: int, root: Path = Path("/proc")) -> Identity | None:
-    """(exe, cmdline) leídos de forma consistente: cmdline (no vacío) y exe iguales antes y después. Un execve a la
-    mitad (landlock_exec.py ejecuta el programa justo después de entregar el reporte; mientras el kernel arma la
-    memoria nueva, cmdline se lee vacío) se reintenta. None si no se pueden leer o nunca se estabilizan."""
+    """(exe, cmdline) read consistently: cmdline (non-empty) and exe equal before and after. An execve halfway
+    through (landlock_exec.py runs the program right after delivering the report; while the kernel builds the new
+    memory, cmdline reads empty) is retried. None if they cannot be read or never settle."""
     base = root / str(pid)
     for _ in range(IDENTITY_TRIES):
         try:
@@ -653,10 +655,10 @@ def read_identity(pid: int, root: Path = Path("/proc")) -> Identity | None:
 @dataclass(frozen=True)
 class ProcExpect:
     pid: int
-    filters: int | None                 # Seccomp_filters esperados
+    filters: int | None                 # expected Seccomp_filters
     identities: tuple[Identity, ...]
     ppid: int | None = None
-    starttime: int | None = None        # al re-comprobar: el mismo proceso
+    starttime: int | None = None        # on recheck: the same process
 
 
 def process_checks(expect: ProcExpect, *, prefix: str = "",
@@ -682,10 +684,10 @@ def process_checks(expect: ProcExpect, *, prefix: str = "",
     return checks, info
 
 
-# ------------------------------------------------------------------------------------------------ canario y pipe
+# ------------------------------------------------------------------------------------------------ canary and pipe
 
 class Canary:
-    """32 bytes al azar en un archivo 0600 recién creado, en una carpeta del gateway que el hijo no lee."""
+    """32 random bytes in a freshly created 0600 file, in a gateway folder the child cannot read."""
 
     def __init__(self, folder: Path):
         private_dir(folder)
@@ -729,7 +731,7 @@ class Canary:
 
 
 def read_report(fd: int, timeout: float) -> tuple[bytes | None, str | None]:
-    """Todo lo que llegue por el pipe hasta EOF: (datos, None) o (None, "timeout" | "too_large")."""
+    """Everything that comes through the pipe until EOF: (data, None) or (None, "timeout" | "too_large")."""
     deadline = time.monotonic() + timeout
     poller = select.poll()
     poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
@@ -750,7 +752,7 @@ def read_report(fd: int, timeout: float) -> tuple[bytes | None, str | None]:
         chunks.append(chunk)
 
 
-# ------------------------------------------------------------------------------------------------ mecanismos
+# ------------------------------------------------------------------------------------------------ mechanisms
 
 def _now_iso() -> str:
     return datetime.now(dos_config.TZ).isoformat(timespec="seconds")
@@ -765,14 +767,14 @@ def _class_name(exc: BaseException) -> str:
     return name if _CLASS_SHOWN.fullmatch(name) else "Error"
 
 
-# (herramienta, resultado) hacia la bitácora sellada del gateway (store.AuditRelay: nunca bloquea ni levanta).
+# (tool, result) to the gateway's sealed log (store.AuditRelay: never blocks or raises).
 AuditSink = Callable[[str, str], None]
 
 
 class Mechanism:
-    """Interfaz de un mecanismo del registro. validate/outcome son obligatorios; lo demás tiene un valor por omisión.
+    """Interface of a registry mechanism. validate/outcome are required; the rest have a default.
 
-    Todos se construyen igual: Mechanism(cfg, canary_dir=…, clock=…, proc_root=…, audit=…, wall=…, known_ports=…)."""
+    All are built the same way: Mechanism(cfg, canary_dir=…, clock=…, proc_root=…, audit=…, wall=…, known_ports=…)."""
 
     name: ClassVar[str] = ""
     required: bool = False
@@ -788,28 +790,28 @@ class Mechanism:
         raise NotImplementedError
 
     def refresh(self) -> None:
-        """Comprobaciones baratas cuando el resultado ya es viejo (o due()). Por omisión, nada."""
+        """Cheap checks when the result is already old (or due()). By default, nothing."""
 
     def due(self) -> bool:
-        """True si quiere refresh() aunque su resultado no esté viejo (releer un archivo, cortar un hijo que falló)."""
+        """True if it wants refresh() even though its result is not old (reread a file, cut off a child that failed)."""
         return False
 
     def bearer_read(self, token_id: int | None, *, token_sha256: str | None = None) -> None:
-        """El gateway leyó el bearer de este servidor HTTP: solo su id numérico o sha256 (nunca el secreto)."""
+        """The gateway read this HTTP server's bearer: only its numeric id or sha256 (never the secret)."""
 
     def close(self) -> None:
-        """Libera lo suyo (hilos, proxies) al cerrar el servidor."""
+        """Releases what it owns (threads, proxies) when the server closes."""
 
 
 @dataclass
 class _Facts:
-    """Lo que se re-comprueba barato: el hijo (y su ayudante) que pasó la atestación completa."""
+    """What gets the cheap recheck: the child (and its helper) that passed the full attestation."""
     child: ProcExpect
     helper: ProcExpect | None = None
 
 
 class LauncherAttestation(Mechanism):
-    """Mecanismo "launcher": ver el docstring del módulo."""
+    """The "launcher" mechanism: see the module docstring."""
 
     name: ClassVar[str] = "launcher"
 
@@ -826,7 +828,7 @@ class LauncherAttestation(Mechanism):
         policy = spec.policy
         if not (policy.filesystem and policy.connect is not None and policy.scope):
             raise SpecError("launcher attestation needs a policy with --read/--write, --connect-tcp and --scope")
-        # La raíz de confianza (punto 0 del docstring): nada que no sea de root corre antes del lanzador.
+        # The root of trust (point 0 of the docstring): nothing that is not root's runs before the launcher.
         if not all(flag in spec.flags for flag in REQUIRED_INTERPRETER_FLAGS):
             raise SpecError("launcher attestation needs the interpreter with -I and -S (nothing from site, .pth or "
                             "sitecustomize may run before the launcher)")
@@ -853,11 +855,11 @@ class LauncherAttestation(Mechanism):
             self._spec: LauncherSpec | None = launcher_spec(cfg.command)
         except SpecError:
             self._spec = None
-        # Los puertos de prueba de ESTE hijo (los mismos en cada relanzamiento): ver probe_ports.
+        # THIS child's probe ports (the same on every relaunch): see probe_ports.
         self.probe_ports: tuple[int, ...] = probe_ports(self._spec.policy.connect if self._spec else None,
                                                         known_ports)
 
-    # --- estado ---
+    # --- state ---
 
     def outcome(self) -> Outcome:
         with self._lock:
@@ -866,7 +868,7 @@ class LauncherAttestation(Mechanism):
     def _set(self, outcome: Outcome, facts: _Facts | None, generation: int | None = None) -> None:
         with self._lock:
             if generation is not None and generation != self._generation:
-                return                                   # resultado de un hijo que ya no es el actual
+                return                                   # result from a child that is no longer the current one
             self._outcome, self._facts = outcome, facts
 
     # --- spawn hook (StdioTransport) ---
@@ -875,16 +877,17 @@ class LauncherAttestation(Mechanism):
         return self
 
     def prepare(self) -> _Spawn:
-        """Pipe, nonce y canario para el próximo hijo. Si no se pueden armar (carpeta del canario imposible, sin
-        descriptores…), el hijo no se lanza: sin el canal, su lanzador con --attest saldría con 78 de todos modos."""
+        """Pipe, nonce and canary for the next child. If they cannot be set up (canary folder impossible, out of
+        descriptors…), the child is not launched: without the channel, its launcher with --attest would exit 78
+        anyway."""
         with self._lock:
             self._generation += 1
             generation = self._generation
         fds: list[int] = []
         try:
-            fds = list(os.pipe())                        # los dos con O_CLOEXEC; solo el hijo hereda el de escritura
+            fds = list(os.pipe())                        # both with O_CLOEXEC; only the child inherits the write end
             canary = Canary(self._canary_dir)
-        except Exception as exc:  # noqa: BLE001 - se registra como falla de la atestación (falla cerrado)
+        except Exception as exc:  # noqa: BLE001 - recorded as an attestation failure (fails closed)
             for fd in fds:
                 os.close(fd)
             self._set(Outcome.from_checks([Check("setup", False, type(exc).__name__)], at=_now_iso(),
@@ -897,11 +900,11 @@ class LauncherAttestation(Mechanism):
         mono = self._clock()
         facts = None
         try:
-            os.close(spawn.write_fd)                     # sin esta copia, EOF llega cuando el hijo cierra la suya
+            os.close(spawn.write_fd)                     # without this copy, EOF arrives when the child closes its own
             spawn.write_fd = -1
             raw, error = read_report(spawn.read_fd, max(1.0, self.cfg.timeout_seconds * REPORT_TIMEOUT_FRACTION))
             checks, facts = self._evaluate(raw, error, spawn, proc.pid)
-        except Exception as exc:  # noqa: BLE001 - cualquier falla al verificar = no atestiguado (falla cerrado)
+        except Exception as exc:  # noqa: BLE001 - any failure while verifying = not attested (fails closed)
             checks, facts = [Check("internal", False, type(exc).__name__)], None
         finally:
             spawn.release()
@@ -918,8 +921,8 @@ class LauncherAttestation(Mechanism):
         if spec is None:
             return [Check("spec", False, "invalid_command")], None
         checks, report = report_checks(raw, error, nonce=spawn.nonce, pid=pid, spec=spec, ports=spawn.probe_ports)
-        # Sin --no-unix-socket el hijo llega por ruta a sockets que Landlock no ve (el bus de sesión real, el control
-        # de Hermes bajo su diego-os-mcp): nunca atestiguado (reason child_unix_unconfined).
+        # Without --no-unix-socket the child reaches by path sockets Landlock does not see (the real session bus,
+        # Hermes' control socket under its diego-os-mcp): never attested (reason child_unix_unconfined).
         checks.insert(0, Check("child_unix", spec.policy.no_unix, "confined" if spec.policy.no_unix
                                else "unconfined"))
         checks.append(spawn.canary.check())
@@ -946,13 +949,13 @@ class LauncherAttestation(Mechanism):
         return checks, facts
 
     def _closed(self, generation: int) -> None:
-        """El transporte cerró a ESTE hijo: si estaba atestiguado, ya no hay nada atestiguado corriendo. Un
-        resultado fallido se queda (sigue bloqueando hasta que un hijo nuevo pase)."""
+        """The transport closed THIS child: if it was attested, nothing attested is running anymore. A failed
+        result stays (it keeps blocking until a new child passes)."""
         with self._lock:
             if generation == self._generation and self._outcome.state == STATE_OK:
                 self._outcome, self._facts = NOT_RUNNING, None
 
-    # --- re-comprobación barata ---
+    # --- cheap recheck ---
 
     def refresh(self) -> None:
         with self._lock:
@@ -965,10 +968,10 @@ class LauncherAttestation(Mechanism):
             if facts.helper is not None and checks[0].ok:
                 helper_checks, _ = process_checks(facts.helper, prefix="helper.", root=self._proc)
                 checks += helper_checks
-        except Exception as exc:  # noqa: BLE001 - una falla al re-comprobar es una falla (nunca "no corre")
+        except Exception as exc:  # noqa: BLE001 - a failure while rechecking is a failure (never "not running")
             checks = [Check("internal", False, type(exc).__name__)]
         if checks[0].name == "process" and checks[0].observed == "exited":
-            self._set(NOT_RUNNING, None, generation)     # el hijo ya no existe: se relanzará y atestiguará
+            self._set(NOT_RUNNING, None, generation)     # the child is gone: relaunched and attested later
             return
         failed = next((c for c in checks if not c.ok), None)
         if failed is None:
@@ -981,7 +984,7 @@ class LauncherAttestation(Mechanism):
 
 @dataclass
 class _Spawn:
-    """Lo preparado para UN hijo (mcp_client.PreparedSpawn)."""
+    """What is prepared for ONE child (mcp_client.PreparedSpawn)."""
     owner: LauncherAttestation
     generation: int
     read_fd: int
@@ -1022,11 +1025,11 @@ class _Spawn:
 
 # ------------------------------------------------------------------------------------------------ imap-proxy
 
-# Igual a imap_channel.ENV_CHANNEL_FD (deploy/launchers; un test exige que sean iguales).
+# Same as imap_channel.ENV_CHANNEL_FD (deploy/launchers; a test requires them to be equal).
 IMAP_CHANNEL_ENV = "DIEGO_OS_IMAP_CHANNEL_FD"
 IMAP_AUDIT_EVENTS = frozenset({"imap_refused", "imap_refused_repeated"})
 MAX_REPEATS_SHOWN = 10**9
-# VERBO del vocabulario fijo del proxy ("UID STORE", "UNKNOWN", "MALFORMED"…); en la bitácora, con "_".
+# VERB from the proxy's fixed vocabulary ("UID STORE", "UNKNOWN", "MALFORMED"…); in the log, with "_".
 _VERB_SHOWN = re.compile(r"[A-Z]{1,20}(?: [A-Z]{1,20})?")
 
 
@@ -1036,12 +1039,12 @@ def _count(report: Mapping[str, Any], key: str) -> int | str:
 
 
 def imap_outcome(report: Mapping[str, Any], *, at: str, mono: float) -> Outcome:
-    """El resultado del canal ACTUAL a partir de channel_report (puro). Solo contadores, booleanos y clases."""
+    """The result for the CURRENT channel from channel_report (pure). Only counters, booleans and classes."""
     unknown = report.get("last_error_class") == "UnknownChannel" and report.get("channel_open") is False
     channel_open = report.get("channel_open") is True
     probe_ok = report.get("probe_ok") is True
     tls = report.get("upstream_tls_pinned") is True
-    probed = report.get("checked_at") is not None              # el proxy ya juzgó la prueba de este canal
+    probed = report.get("checked_at") is not None              # the proxy already judged this channel's probe
     anomalies = _count(report, "anomalies")
     error = report.get("last_error_class")
     shown_error = None if error is None else (error if isinstance(error, str) and _CLASS_SHOWN.fullmatch(error)
@@ -1055,14 +1058,14 @@ def imap_outcome(report: Mapping[str, Any], *, at: str, mono: float) -> Outcome:
         Check("upstream_tls", tls, "pinned" if tls else "not_pinned"),
         Check("anomalies", anomalies == 0, anomalies),
         Check("sessions", type(sessions) is int, sessions),
-        Check("refusals", type(refusals) is int, refusals),     # cada negativa también es una anomalía
+        Check("refusals", type(refusals) is int, refusals),     # every refusal is also an anomaly
         Check("last_error_class", True, shown_error),
     )
     if unknown:
         state, reason = STATE_FAILED, "unknown_channel"
     elif not probed:
-        # Sin prueba todavía: pendiente mientras el canal siga abierto (el hijo la hace antes de importar el
-        # proyecto); un canal cerrado sin prueba es un hijo que nunca la hizo.
+        # No probe yet: pending while the channel is still open (the child runs it before importing the
+        # project); a closed channel without a probe is a child that never ran it.
         state, reason = (STATE_PENDING if channel_open else STATE_FAILED), "no_child_probe"
     elif not tls:
         state, reason = STATE_FAILED, "upstream_tls_failed"
@@ -1078,7 +1081,7 @@ def imap_outcome(report: Mapping[str, Any], *, at: str, mono: float) -> Outcome:
 
 
 class ImapProxyMechanism(Mechanism):
-    """Mecanismo "imap-proxy": ver el docstring del módulo."""
+    """The "imap-proxy" mechanism: see the module docstring."""
 
     name: ClassVar[str] = "imap-proxy"
 
@@ -1107,9 +1110,9 @@ class ImapProxyMechanism(Mechanism):
         self._audit = audit
         self._lock = threading.Lock()
         self._proxy: ImapReadOnlyProxy | None = None
-        self._cid: str | None = None                    # canal del hijo ACTUAL
+        self._cid: str | None = None                    # channel of the CURRENT child
         self._generation = 0
-        self._kept: Outcome | None = None               # la falla del último hijo (hasta que se lance otro)
+        self._kept: Outcome | None = None               # the last child's failure (until another one is launched)
         self._spawned = False
         try:
             self.validate(cfg)
@@ -1117,7 +1120,7 @@ class ImapProxyMechanism(Mechanism):
         except SpecError:
             self._valid = False
 
-    # --- estado ---
+    # --- state ---
 
     def outcome(self) -> Outcome:
         if not self._valid:
@@ -1135,12 +1138,12 @@ class ImapProxyMechanism(Mechanism):
         try:
             report = proxy.channel_report(cid)
             return imap_outcome(report, at=_now_iso(), mono=mono)
-        except Exception as exc:  # noqa: BLE001 - no poder leer el canal = falla (falla cerrado)
+        except Exception as exc:  # noqa: BLE001 - not being able to read the channel = failure (fails closed)
             return Outcome.from_checks([Check("internal", False, _class_name(exc))], at=_now_iso(), mono=mono)
 
     def due(self) -> bool:
-        """Con require_attestation, un hijo vivo cuyo canal ya falló (p. ej. una anomalía) se corta en el próximo
-        tools/list o gateway_status, no solo en la próxima llamada."""
+        """With require_attestation, a live child whose channel already failed (e.g. an anomaly) is cut off at the
+        next tools/list or gateway_status, not only at the next call."""
         with self._lock:
             current = self._cid is not None
         return self.required and current and self.outcome().state == STATE_FAILED
@@ -1151,7 +1154,8 @@ class ImapProxyMechanism(Mechanism):
         return self
 
     def _proxy_instance(self) -> ImapReadOnlyProxy:
-        """El proxy se crea al primer spawn (su hilo, al primer new_channel(): en el remoto, después de confine())."""
+        """The proxy is created on the first spawn (its thread, on the first new_channel(): on the remote, after
+        confine())."""
         upstream = self.cfg.imap_proxy
         if upstream is None:
             raise SpecError("imap_proxy missing")
@@ -1162,13 +1166,14 @@ class ImapProxyMechanism(Mechanism):
             return self._proxy
 
     def prepare(self) -> _ImapSpawn:
-        """Un canal NUEVO para el próximo hijo. Si no se puede (proxy imposible, sin descriptores…), el hijo no se
-        lanza: sin canal su lanzador no llegaría al Bridge (y sin TCP propio no tiene otro camino)."""
+        """A NEW channel for the next child. If that is not possible (proxy impossible, out of descriptors…), the
+        child is not launched: without a channel its launcher would not reach the Bridge (and with no TCP of its own
+        it has no other path)."""
         try:
             if not self._valid:
                 raise SpecError("invalid imap-proxy config")
             cid, fd = self._proxy_instance().new_channel()
-        except Exception as exc:  # noqa: BLE001 - se registra como falla de la atestación (falla cerrado)
+        except Exception as exc:  # noqa: BLE001 - recorded as an attestation failure (fails closed)
             with self._lock:
                 self._generation += 1
                 self._cid = None
@@ -1182,8 +1187,8 @@ class ImapProxyMechanism(Mechanism):
         return _ImapSpawn(self, generation, cid, fd)
 
     def _closed(self, generation: int, cid: str) -> None:
-        """El hijo de ESE canal se cerró (o no llegó a lanzarse): se olvida el canal. Si era el actual y su resultado
-        era una falla, la falla se queda (sigue bloqueando hasta que un hijo nuevo se lance y pase)."""
+        """The child of THAT channel closed (or never launched): the channel is forgotten. If it was the current one
+        and its result was a failure, the failure stays (it keeps blocking until a new child is launched and passes)."""
         with self._lock:
             current = generation == self._generation and self._cid == cid
             proxy = self._proxy
@@ -1196,9 +1201,9 @@ class ImapProxyMechanism(Mechanism):
             proxy.close_channel(cid)
 
     def _audit_refused(self, event: str, verb: str, count: object = None) -> None:
-        """Callback del proxy (corre en SU hilo): solo encola en el relevo de la bitácora; nunca bloquea.
-        ("imap_refused", VERBO) → resultado "refused"; ("imap_refused_repeated", VERBO, n) → "repeated:<n>" (las n
-        negativas más de ese verbo en ese canal, en un solo registro). Mismo nombre de herramienta en los dos."""
+        """Proxy callback (runs on ITS thread): only enqueues on the log relay; never blocks.
+        ("imap_refused", VERB) → result "refused"; ("imap_refused_repeated", VERB, n) → "repeated:<n>" (the n
+        further refusals of that verb on that channel, in a single record). Same tool name in both."""
         sink = self._audit
         if sink is None or event not in IMAP_AUDIT_EVENTS:
             return
@@ -1220,7 +1225,7 @@ class ImapProxyMechanism(Mechanism):
 
 @dataclass
 class _ImapSpawn:
-    """Lo preparado para UN hijo: el extremo del hijo del canal de control (mcp_client.PreparedSpawn)."""
+    """What is prepared for ONE child: the child's end of the control channel (mcp_client.PreparedSpawn)."""
     owner: ImapProxyMechanism
     generation: int
     cid: str
@@ -1234,8 +1239,8 @@ class _ImapSpawn:
         self.pass_fds = (self.fd,)
 
     def _release_fd(self) -> None:
-        """La copia del PADRE se cierra siempre, una sola vez (si se quedara, el proxy no vería EOF cuando el hijo
-        muere; si se cerrara dos veces, podría cerrar un descriptor ajeno que reusó el número)."""
+        """The PARENT's copy is always closed, exactly once (if it stayed open, the proxy would not see EOF when the
+        child dies; if it were closed twice, it could close an unrelated descriptor that reused the number)."""
         with self._fd_lock:
             fd, self.fd = self.fd, -1
         if fd >= 0:
@@ -1258,9 +1263,9 @@ class _ImapSpawn:
 
 MONEY_EXTERNAL_LAYERS = ("token_scope", "database")
 TEAMS_EXTERNAL_LAYERS = ("proxy_policy", "child_sandbox")
-EXTERNAL_FILE_LAYERS = MONEY_EXTERNAL_LAYERS + TEAMS_EXTERNAL_LAYERS  # las que se pueden exigir; "binding" va siempre
+EXTERNAL_FILE_LAYERS = MONEY_EXTERNAL_LAYERS + TEAMS_EXTERNAL_LAYERS  # requirable; "binding" always applies
 EXTERNAL_FILE_RELOAD_SECONDS = 60.0
-# Motivos del loader que se muestran tal cual; los demás se resumen (nunca texto del archivo).
+# Loader reasons shown as is; the rest are summarized (never text from the file).
 _EXTERNAL_REASONS = frozenset({
     "ok", "missing", "unreadable", "not_regular_file", "bad_owner", "bad_permissions", "too_large", "malformed_json",
     "unsupported_verifier_version", "inconsistent_layers", "endpoint_mismatch", "token_id_mismatch",
@@ -1270,8 +1275,8 @@ _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 def bearer_token_id(token: Any) -> int | None:
-    """El id de un token Sanctum "<id>|<secreto>" (como attest_money.token_id_from_bearer). Solo el entero: el resto
-    del token no sale de aquí. None si no tiene esa forma."""
+    """The id of a Sanctum token "<id>|<secret>" (like attest_money.token_id_from_bearer). Only the integer: the rest
+    of the token never leaves here. None if it does not have that shape."""
     if not isinstance(token, str):
         return None
     prefix, sep, rest = token.strip().partition("|")
@@ -1281,7 +1286,7 @@ def bearer_token_id(token: Any) -> int | None:
 
 
 def bearer_token_sha256(token: Any) -> str | None:
-    """SHA-256 hex digest del bearer (una sola vía; nunca expone el secreto). None si el token está vacío."""
+    """SHA-256 hex digest of the bearer (one-way; never exposes the secret). None if the token is empty."""
     if not isinstance(token, str):
         return None
     clean = token.strip()
@@ -1291,7 +1296,7 @@ def bearer_token_sha256(token: Any) -> str | None:
 
 
 def external_file_reason(reason: Any) -> str:
-    """El motivo del loader en un vocabulario cerrado."""
+    """The loader's reason in a closed vocabulary."""
     if not isinstance(reason, str):
         return "invalid"
     if reason in _EXTERNAL_REASONS:
@@ -1306,7 +1311,7 @@ def external_file_reason(reason: Any) -> str:
 
 
 def _layer_reason(reason: Any, ok: bool) -> str:
-    """El motivo de una capa (texto libre del verificador) en un vocabulario cerrado."""
+    """A layer's reason (free text from the verifier) in a closed vocabulary."""
     if ok:
         return "ok"
     if isinstance(reason, str) and reason.startswith("not_enforced"):
@@ -1317,7 +1322,7 @@ def _layer_reason(reason: Any, ok: bool) -> str:
 
 
 def _shown_time(value: Any) -> str | None:
-    """checked_at del archivo, vuelto a escribir por el gateway (nunca el texto tal cual)."""
+    """The file's checked_at, rewritten by the gateway (never the text as is)."""
     if not isinstance(value, str) or len(value) > 64:
         return None
     try:
@@ -1330,8 +1335,8 @@ def _shown_time(value: Any) -> str | None:
 
 
 def external_file_outcome(result: Mapping[str, Any], layers: Sequence[str], *, mono: float) -> Outcome:
-    """El resultado de load_external_attestation como comprobaciones del gateway (puro): "file" (el archivo y su
-    vínculo: endpoint, token, frescura…) y una por capa exigida (binding siempre). La edad es la del archivo."""
+    """The result of load_external_attestation as gateway checks (pure): "file" (the file and its binding:
+    endpoint, token, freshness…) and one per required layer (binding always). The age is the file's."""
     reason = result.get("reason")
     all_layers = attest_file.ALL_LAYERS
     layer_failure = isinstance(reason, str) and any(reason.startswith(f"{n}: ") for n in all_layers)
@@ -1352,9 +1357,9 @@ def external_file_outcome(result: Mapping[str, Any], layers: Sequence[str], *, m
         if name in seen and name in wanted:
             checks.append(seen[name])
         elif name in wanted and file_reason == "ok":
-            checks.append(Check(name, False, "missing"))            # el archivo pasó pero falta la capa
+            checks.append(Check(name, False, "missing"))            # the file passed but the layer is missing
     if not loader_ok and all(c.ok for c in checks):
-        checks.append(Check("loader", False, "not_ok"))              # nunca ok sin el visto bueno del loader
+        checks.append(Check("loader", False, "not_ok"))              # never ok without the loader's approval
     age = result.get("age_seconds")
     age = age if type(age) is int and age >= 0 else None
     at = _shown_time(result.get("checked_at")) or _now_iso()
@@ -1362,7 +1367,7 @@ def external_file_outcome(result: Mapping[str, Any], layers: Sequence[str], *, m
 
 
 class ExternalFileMechanism(Mechanism):
-    """Mecanismo "external-file": ver el docstring del módulo."""
+    """The "external-file" mechanism: see the module docstring."""
 
     name: ClassVar[str] = "external-file"
 
@@ -1392,7 +1397,7 @@ class ExternalFileMechanism(Mechanism):
         self._clock = clock
         self._wall = wall or _wall_now
         self._lock = threading.Lock()
-        self._bound = False                       # ya se leyó el bearer
+        self._bound = False                       # the bearer was already read
         self._token_id: int | None = None
         self._token_sha256: str | None = None
         self._teams_mode = set(cfg.attestation_layers) <= set(TEAMS_EXTERNAL_LAYERS)
@@ -1421,7 +1426,7 @@ class ExternalFileMechanism(Mechanism):
         with self._lock:
             bound, token_id, token_sha256 = self._bound, self._token_id, self._token_sha256
         if not bound:
-            return                                # sin bearer leído: pending (not_checked_yet)
+            return                                # no bearer read: pending (not_checked_yet)
         mono = self._clock()
         try:
             if self._teams_mode:
@@ -1433,7 +1438,7 @@ class ExternalFileMechanism(Mechanism):
                         expected_token_sha256=token_sha256, required_layers=list(self.cfg.attestation_layers),
                         max_age_seconds=self.cfg.attestation_max_age_seconds, now=self._wall())
                     outcome = external_file_outcome(result, self.cfg.attestation_layers, mono=mono)
-            elif token_id is None:                # un bearer sin id Sanctum no se puede ligar a ningún archivo money
+            elif token_id is None:                # a bearer without a Sanctum id cannot be bound to any money file
                 outcome = Outcome.from_checks([Check("token_id", False, "unknown")], at=_now_iso(), mono=mono)
             else:
                 result = attest_file.load_external_attestation(
@@ -1441,7 +1446,7 @@ class ExternalFileMechanism(Mechanism):
                     expected_token_id=token_id, required_layers=list(self.cfg.attestation_layers),
                     max_age_seconds=self.cfg.attestation_max_age_seconds, now=self._wall())
                 outcome = external_file_outcome(result, self.cfg.attestation_layers, mono=mono)
-        except Exception as exc:  # noqa: BLE001 - cualquier falla al validar = no atestiguado (falla cerrado)
+        except Exception as exc:  # noqa: BLE001 - any failure while validating = not attested (fails closed)
             outcome = Outcome.from_checks([Check("internal", False, _class_name(exc))], at=_now_iso(), mono=mono)
         with self._lock:
             self._outcome, self._loaded = outcome, mono
@@ -1452,7 +1457,7 @@ MECHANISMS: dict[str, type[Mechanism]] = {
 
 
 def validate(cfg: ServerConfig) -> None:
-    """Al cargar la config: nombres del registro cerrado y lo que cada mecanismo exige. SpecError si no."""
+    """When the config loads: names from the closed registry and what each mechanism requires. SpecError otherwise."""
     for name in cfg.attestation:
         if name in PLANNED_MECHANISMS:
             raise SpecError(f"attestation mechanism {name!r} is not implemented yet")
@@ -1461,11 +1466,11 @@ def validate(cfg: ServerConfig) -> None:
         MECHANISMS[name].validate(cfg)
     if cfg.transport == "stdio" and "launcher" not in cfg.attestation and "--attest" in cfg.command[1:]:
         spec = launcher_spec(cfg.command)
-        if spec is not None and spec.attest:             # el lanzador saldría con 78 sin el canal del gateway
+        if spec is not None and spec.attest:             # the launcher would exit 78 without the gateway's channel
             raise SpecError('a launcher with --attest needs attestation = ["launcher"]')
 
 
-# ------------------------------------------------------------------------------------------------ por servidor
+# ------------------------------------------------------------------------------------------------ per server
 
 class _CombinedSpawn:
     def __init__(self, parts: list[Any]):
@@ -1474,13 +1479,13 @@ class _CombinedSpawn:
         self.pass_fds = tuple(fd for part in parts for fd in part.pass_fds)
 
     def started(self, proc: subprocess.Popen[bytes]) -> None:
-        """Cada parte recibe started() (cada una libera lo suyo: el fd del canal IMAP se cierra aunque el lanzador
-        no pase); se levanta la primera falla y StdioTransport mata al hijo y llama closed() en todas."""
+        """Each part gets started() (each releases its own: the IMAP channel fd is closed even if the launcher does
+        not pass); the first failure is raised and StdioTransport kills the child and calls closed() on all of them."""
         error: Exception | None = None
         for part in self.parts:
             try:
                 part.started(proc)
-            except Exception as exc:  # noqa: BLE001 - se levanta después de darle su turno a cada parte
+            except Exception as exc:  # noqa: BLE001 - raised after every part gets its turn
                 error = error or exc
         if error is not None:
             raise error
@@ -1499,7 +1504,8 @@ class _CombinedHook:
         self.hooks = hooks
 
     def prepare(self) -> _CombinedSpawn:
-        """Si una parte no se puede preparar, las ya preparadas se abandonan (pipe, canario, canal) y se levanta."""
+        """If a part cannot be prepared, the ones already prepared are abandoned (pipe, canary, channel) and it
+        raises."""
         parts: list[Any] = []
         try:
             for hook in self.hooks:
@@ -1512,13 +1518,13 @@ class _CombinedHook:
 
 
 class Attestation:
-    """Todos los mecanismos de un servidor. El estado es el peor de ellos; ok solo si todos pasaron y están frescos."""
+    """All of a server's mechanisms. The state is the worst of them; ok only if all passed and are fresh."""
 
     def __init__(self, cfg: ServerConfig, *, canary_dir: Path, clock: Callable[[], float] = time.monotonic,
                  proc_root: Path = Path("/proc"), audit: AuditSink | None = None,
                  wall: Callable[[], datetime] | None = None, known_ports: Iterable[int] = ()):
-        """known_ports: los puertos TCP que este proceso alcanza (Gateway: known_tcp_ports de su config + Postgres);
-        de ahí salen los puertos de prueba de cada hijo."""
+        """known_ports: the TCP ports this process reaches (Gateway: known_tcp_ports from its config + Postgres);
+        each child's probe ports come from these."""
         self.required = cfg.require_attestation
         self.max_age = cfg.attestation_max_age_seconds
         self._clock = clock
@@ -1545,19 +1551,19 @@ class Attestation:
         return any(self._wants_refresh(m) for m in self.mechanisms)
 
     def ensure_fresh(self) -> None:
-        """Repite las comprobaciones baratas de lo que ya está viejo (o lo que el mecanismo pide: due())."""
+        """Repeats the cheap checks for whatever is already old (or what the mechanism asks for: due())."""
         for mechanism in self.mechanisms:
             if self._wants_refresh(mechanism):
                 mechanism.refresh()
 
     def bearer_read(self, token_id: int | None, *, token_sha256: str | None = None) -> None:
-        """El gateway leyó el bearer (HTTP): cada mecanismo recibe SOLO su id numérico o sha256."""
+        """The gateway read the bearer (HTTP): each mechanism gets ONLY its numeric id or sha256."""
         for mechanism in self.mechanisms:
             mechanism.bearer_read(token_id, token_sha256=token_sha256)
 
     def close(self) -> None:
         for mechanism in self.mechanisms:
-            with contextlib.suppress(Exception):          # cerrar nunca rompe el apagado
+            with contextlib.suppress(Exception):          # closing never breaks shutdown
                 mechanism.close()
 
     def _states(self) -> list[tuple[str, Outcome, str]]:
@@ -1585,11 +1591,12 @@ class Attestation:
 
     @property
     def blocked(self) -> bool:
-        """require_attestation y la última atestación de un hijo vivo falló o venció: no se publica ni se llama."""
+        """require_attestation and the last attestation of a live child failed or expired: nothing is published or
+        called."""
         return self.required and self.state()[0] in (STATE_FAILED, STATE_STALE)
 
     def status(self) -> dict[str, Any]:
-        """Sin secretos ni valores de entorno: nombres, errno, números de /proc y match/mismatch."""
+        """No secrets or environment values: names, errno, numbers from /proc and match/mismatch."""
         state, reason = self.state()
         states = self._states()
         checked = [o for _, o, _ in states if o.checked_mono is not None]

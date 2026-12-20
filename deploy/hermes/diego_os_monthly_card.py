@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Hermes cron (no_agent), día 1 de cada mes: tarjeta de salud del mes anterior por WhatsApp.
+"""Hermes cron (no_agent), day 1 of each month: health card for the previous month over WhatsApp.
 
-stdout = el mensaje (Hermes lo entrega tal cual). Se imprime UNA sola vez por mes: si la tarea se
-re-ejecuta, stdout queda vacío. Si falla, una línea sanitizada en stderr y código 1 (alerta).
-Fuente: ~/proyectos/diego-os/deploy/hermes/diego_os_monthly_card.py (copiado a ~/.hermes/scripts/).
+stdout = the message (Hermes delivers it as is). It is printed ONLY once per month: if the job
+runs again, stdout stays empty. On failure, one sanitized line on stderr and exit code 1 (alert).
+Source: ~/proyectos/diego-os/deploy/hermes/diego_os_monthly_card.py (copied to ~/.hermes/scripts/).
 """
 
 import subprocess

@@ -1,7 +1,7 @@
-"""Adaptador cuadra: libro SQLite FICTICIO con el subconjunto del esquema de cuadra (src/finance/db.py, v3).
+"""cuadra adapter: FAKE SQLite ledger with the subset of cuadra's schema (src/finance/db.py, v3).
 
-Ningún dato es de Diego. Los textos SENTINEL (descripción, comercio, texto crudo, folio, categoría) y el saldo
-SENTINEL_BALANCE nunca deben aparecer en un evento.
+None of the data is Diego's. The SENTINEL texts (description, merchant, raw text, reference, category) and the
+SENTINEL_BALANCE balance must never appear in an event.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ NOW = "2026-11-01T12:00:00+00:00"
 ALLOWED_KEYS = {"cuadra_account", "whisper_account_id", "bank", "amount_minor", "amount_sign", "currency",
                 "date_op", "date_post", "date_value", "statement_id", "period_start", "period_end", "fx"}
 
-# Subconjunto del DDL de cuadra (mismos nombres y tipos de columna).
+# Subset of cuadra's DDL (same column names and types).
 DDL = """
 CREATE TABLE institutions (institution_id TEXT PRIMARY KEY, name TEXT NOT NULL, country TEXT DEFAULT 'MX',
   created_at TEXT NOT NULL);
@@ -61,7 +61,7 @@ CREATE TABLE quarantine (statement_id TEXT NOT NULL, account_id TEXT, month TEXT
 
 
 class Ledger:
-    """Escribe un libro ficticio como lo dejaría `finance commit` de cuadra."""
+    """Writes a fake ledger as cuadra's `finance commit` would leave it."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -116,7 +116,7 @@ class Ledger:
         return tid
 
     def rollback(self, sid):
-        """Como `finance rollback`: borra los renglones y la conciliación del import; el estado queda ROLLED_BACK."""
+        """Like `finance rollback`: deletes the import's lines and reconciliation; the statement ends up ROLLED_BACK."""
         with self.connect() as conn:
             conn.execute("DELETE FROM transaction_sources WHERE statement_id = ?", (sid,))
             conn.execute("DELETE FROM transactions WHERE import_id = ?", (f"imp_{sid}",))
@@ -152,7 +152,7 @@ def write_map(folder: Path, text: str = '[accounts]\nbbva_debito = "w-bbva"\nbbv
 
 @pytest.fixture()
 def mapping(tmp_path):
-    folder = tmp_path / "config"                         # como ~/.config/diego-os: aparte del vault
+    folder = tmp_path / "config"                         # like ~/.config/diego-os: outside the vault
     folder.mkdir(mode=0o700)
     folder.chmod(0o700)
     return write_map(folder)
@@ -170,11 +170,11 @@ def by_id(evts):
     return {e.source_id: e for e in evts}
 
 
-# --- qué renglones entran -------------------------------------------------------------------------------------
+# --- which lines get in --------------------------------------------------------------------------------------
 
 def test_only_committed_ok_non_superseded_statements_are_emitted(ledger, mapping):
     ok = ledger.statement("stmt_ok")
-    keep = [ledger.line(ok), ledger.line(ok, review="por_revisar")]   # por_revisar es solo de categoría
+    keep = [ledger.line(ok), ledger.line(ok, review="por_revisar")]   # por_revisar is only about the category
     skip = [ledger.line(ok, review="cuarentena"), ledger.line(ok, dup_of=keep[0])]
     for sid, kwargs in (("stmt_warn", {"result": "WARNING"}), ("stmt_blocked", {"result": "BLOCKED"}),
                         ("stmt_review", {"result": "REVIEW_REQUIRED"}), ("stmt_sup", {"superseded_by": "stmt_ok"}),
@@ -190,7 +190,7 @@ def test_only_committed_ok_non_superseded_statements_are_emitted(ledger, mapping
     skip.append(ledger.line(quarantined))
     nocheck = ledger.statement("stmt_nocheck")
     skip.append(ledger.line(nocheck))
-    # Un import que no se committeó (o se revirtió) no cuenta aunque su renglón siga ahí.
+    # An import that was not committed (or was rolled back) does not count even if its line is still there.
     rolled_imp = ledger.statement("stmt_rolled_imp")
     skip.append(ledger.line(rolled_imp))
     dry_imp = ledger.statement("stmt_dry_imp")
@@ -220,7 +220,7 @@ def test_payload_is_whitelisted_and_never_carries_ledger_text(ledger, mapping):
                      "date_op": "2026-10-10", "date_post": "2026-10-11", "date_value": "2026-10-12",
                      "statement_id": "stmt_ok", "period_start": "2026-10-01", "period_end": "2026-10-31",
                      "fx": True}
-    assert evts[1].data["fx"] is False and "date_post" not in evts[1].data   # ausente ≠ inventado
+    assert evts[1].data["fx"] is False and "date_post" not in evts[1].data   # absent ≠ invented
     assert evts[0].local_date == date(2026, 10, 10) and evts[0].ts.utcoffset() == timedelta(hours=-6)
 
 
@@ -247,7 +247,7 @@ def test_credit_card_sign_convention(ledger, mapping):
                    debit: "cash_flow"}
 
 
-# --- solo lectura y errores -----------------------------------------------------------------------------------
+# --- read only and errors ------------------------------------------------------------------------------------
 
 def test_adapter_connection_cannot_write(ledger, mapping):
     ledger.line(ledger.statement("stmt_ok"))
@@ -258,7 +258,7 @@ def test_adapter_connection_cannot_write(ledger, mapping):
                     "UPDATE statements SET status = 'X'", "CREATE TABLE evil (x)"):
             with pytest.raises(sqlite3.OperationalError):
                 conn.execute(sql)
-        conn.execute("PRAGMA query_only = OFF")              # ni quitando query_only: el archivo es mode=ro
+        conn.execute("PRAGMA query_only = OFF")              # not even by removing query_only: the file is mode=ro
         with pytest.raises(sqlite3.OperationalError):
             conn.execute("DELETE FROM transactions")
     finally:
@@ -341,7 +341,7 @@ def test_mapping_must_be_private_and_strict(vault, ledger):
     vault.chmod(0o700)
 
 
-# --- Postgres: idempotencia, rollback y freno -----------------------------------------------------------------
+# --- Postgres: idempotency, rollback and brake ---------------------------------------------------------------
 
 def live(conn):
     return conn.execute("SELECT count(*) FROM events WHERE source = 'cuadra' AND deleted_at IS NULL").fetchone()[0]
@@ -362,8 +362,8 @@ def test_run_twice_is_unchanged_and_rollback_marks_deleted_then_restores(ledger,
         assert s3.deleted == 5 and live(conn) == 60
         rows = conn.execute("SELECT count(*) FROM events WHERE source = 'cuadra' AND deleted_at IS NOT NULL "
                             "AND source_id = ANY(%s)", (gone,)).fetchone()[0]
-        assert rows == 5                                     # soft delete, nunca DELETE
-        # Se vuelve a committear el mismo archivo: mismos ids, se restauran.
+        assert rows == 5                                     # soft delete, never DELETE
+        # The same file is committed again: same ids, they are restored.
         with ledger.connect() as sq:
             sq.execute("UPDATE statements SET status = 'COMMITTED' WHERE statement_id = ?", (b,))
             sq.execute("UPDATE imports SET rolled_back = 0 WHERE statement_id = ?", (b,))
@@ -385,11 +385,11 @@ def test_mass_vanish_is_refused(ledger, mapping, dsns):
     ledger.line(small, day="2026-09-03")
     with db.connect("dos_writer") as conn:
         adapter(ledger, mapping).run(conn)
-        ledger.rollback(sid)                                 # 70 de 71 desaparecerían: más de max(50, 20 %)
+        ledger.rollback(sid)                                 # 70 of 71 would vanish: more than max(50, 20 %)
         with pytest.raises(cuadra.SuspiciousDeletion):
             adapter(ledger, mapping).run(conn)
         assert live(conn) == 71
-        ledger.rollback(small)                               # libro vacío: nunca se borra todo
+        ledger.rollback(small)                               # empty ledger: never delete everything
         with pytest.raises(cuadra.SuspiciousDeletion):
             adapter(ledger, mapping).run(conn)
         assert live(conn) == 71
@@ -400,9 +400,9 @@ def test_mass_vanish_is_refused(ledger, mapping, dsns):
 def test_end_to_end_cuadra_then_diego_money_fills_charged_at(ledger, mapping, dsns):
     sid = ledger.statement("stmt_a", period=("2026-10-01", "2026-11-15"))
     line_id = ledger.line(sid, day="2026-11-03", post="2026-11-04", amount=-53350)
-    rows = [txn(1, "2026-11-01", amount=-53350, account_id="w-bbva"),           # tecleada 2 días antes
-            txn(2, "2026-11-05", amount=-1000, account_id="w-bbva"),            # cubierta, sin renglón
-            txn(3, "2026-11-05", amount=-1000, account_id="w-otra")]            # cuenta sin estados
+    rows = [txn(1, "2026-11-01", amount=-53350, account_id="w-bbva"),           # typed 2 days earlier
+            txn(2, "2026-11-05", amount=-1000, account_id="w-bbva"),            # covered, no line
+            txn(3, "2026-11-05", amount=-1000, account_id="w-otra")]            # account without statements
     server = FakeServer(rows)
     with db.connect("dos_writer") as conn:
         adapter(ledger, mapping).run(conn)
@@ -411,7 +411,7 @@ def test_end_to_end_cuadra_then_diego_money_fills_charged_at(ledger, mapping, ds
             "SELECT source_id, data, local_date FROM events WHERE source = 'diego_money'")}
     assert got["t1"][0]["charged_at"] == "2026-11-03" and got["t1"][0]["posted_at"] == "2026-11-04"
     assert got["t1"][0]["charge_match"] == {"status": "matched", "statement_line": line_id, "rule": "v1"}
-    assert got["t1"][1] == date(2026, 11, 1)                 # ts/local_date: la fecha tecleada, intacta
+    assert got["t1"][1] == date(2026, 11, 1)                 # ts/local_date: the typed date, untouched
     assert got["t2"][0]["charge_match"]["status"] == "no_candidate" and got["t2"][0]["charged_at"] is None
     assert got["t3"][0]["charge_match"]["status"] == "not_covered"
 

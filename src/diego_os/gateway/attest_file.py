@@ -1,20 +1,20 @@
-"""Atestación EXTERNA de solo lectura: carga y valida, sin efectos, el archivo que deja un verificador fuera de
-banda (hoy `diego-os attest money` → ~/.local/state/diego-os/attest/money.json, ver src/diego_os/attest_money.py).
+"""EXTERNAL read-only attestation: loads and validates, with no side effects, the file an out-of-band verifier
+leaves (today `diego-os attest money` → ~/.local/state/diego-os/attest/money.json, see src/diego_os/attest_money.py).
 
     load_external_attestation(path, *, expected_endpoint, expected_token_id, required_layers,
                               max_age_seconds, now) -> {"ok", "reason", "checked_at", "age_seconds", "checks"}
 
-- ok: True SOLO si el archivo es de este usuario y nadie más puede escribirlo, el esquema es EXACTO (ni una clave de
-  más o de menos, sin claves repetidas, sin NaN), la versión del verificador es conocida, `endpoint` y `token_id`
-  son exactamente los que el gateway usa, no está vencido (ni viene del futuro) y TODAS las capas pedidas pasaron.
-  `binding` se exige siempre: sin ella las otras capas no dicen nada del endpoint al que el gateway habla.
-- reason: código corto ("ok", "missing", "stale", "token_id_mismatch", "database: not_enforced: …"). Nunca
-  secretos: el archivo no los tiene y el loader nunca lee el bearer (solo recibe su id).
-- checked_at / age_seconds: del archivo (None si no se pudo leer).
-- checks: una entrada por capa exigida {"layer", "ok", "reason"} (vacía si el archivo no pasó el esquema).
+- ok: True ONLY if the file belongs to this user and nobody else can write it, the schema is EXACT (not one key
+  more or less, no repeated keys, no NaN), the verifier version is known, `endpoint` and `token_id` are exactly
+  the ones the gateway uses, it has not expired (nor comes from the future) and ALL requested layers passed.
+  `binding` is always required: without it the other layers say nothing about the endpoint the gateway talks to.
+- reason: short code ("ok", "missing", "stale", "token_id_mismatch", "database: not_enforced: …"). Never
+  secrets: the file has none and the loader never reads the bearer (it only receives its id).
+- checked_at / age_seconds: from the file (None if it could not be read).
+- checks: one entry per required layer {"layer", "ok", "reason"} (empty if the file did not pass the schema).
 
-Falla cerrado: cualquier error (también argumentos inválidos) da ok=False; nunca lanza. No escribe nada y no
-cambia la política del gateway (policy.py): solo dice si hay evidencia fresca y ligada al endpoint.
+Fails closed: any error (invalid arguments too) gives ok=False; it never raises. It writes nothing and does not
+change the gateway's policy (policy.py): it only says whether there is fresh evidence bound to the endpoint.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-# Versiones de verificador que este loader entiende (el escritor importa la suya de aquí).
+# Verifier versions this loader understands (the writer imports its own from here).
 WHISPER_MONEY_V1 = "whisper_money/1"
 TEAMS_RO_V1 = "teams_ro/1"
 VERIFIER_VERSIONS = frozenset({WHISPER_MONEY_V1, TEAMS_RO_V1})
@@ -60,7 +60,7 @@ _CHECK_NAME = re.compile(r"[a-z0-9_.:-]{1,80}")
 
 
 class _Invalid(ValueError):
-    """Motivo corto y seguro (nunca contenido del archivo)."""
+    """Short, safe reason (never file content)."""
 
 
 def _text(where: str, value: Any, *, max_len: int, nullable: bool = False) -> str | None:
@@ -119,7 +119,7 @@ def _no_constants(_: str) -> Any:
 
 
 def validate_document(doc: Any) -> str | None:
-    """None si `doc` cumple el esquema EXACTO; si no, el motivo. Puro: también lo usa el escritor antes de guardar."""
+    """None if `doc` matches the EXACT schema; otherwise the reason. Pure: the writer also uses it before saving."""
     try:
         _validate(doc)
     except _Invalid as exc:
@@ -149,7 +149,7 @@ def _validate_layers_and_checks(doc: Mapping[str, Any], expected_layers: tuple[s
             raise _Invalid(f"bad_schema:checks[{i}].ok")
         _text(f"checks[{i}].detail", check["detail"], max_len=500)
         per_layer[check["layer"]].append(check["ok"])
-    # Coherencia: una capa está en verdadero solo si tiene checks y todos pasaron.
+    # Consistency: a layer is true only if it has checks and all of them passed.
     for name in expected_layers:
         if layers[name]["ok"] != (bool(per_layer[name]) and all(per_layer[name])):
             raise _Invalid("inconsistent_layers")
@@ -197,7 +197,7 @@ def _read(path: Path) -> bytes:
     except FileNotFoundError:
         raise _Invalid("missing") from None
     except OSError:
-        # ELOOP (symlink), EACCES…: nunca se sigue un enlace ni se adivina.
+        # ELOOP (symlink), EACCES…: a link is never followed and nothing is guessed.
         raise _Invalid("unreadable") from None
     try:
         st = os.fstat(fd)
@@ -259,7 +259,7 @@ def load_external_attestation(path: Path | str, *, expected_endpoint: str,
                               expected_token_sha256: str | None = None,
                               required_layers: Sequence[str], max_age_seconds: float,
                               now: datetime) -> dict[str, Any]:
-    """Ver el docstring del módulo. Nunca lanza: cualquier error es ok=False con su motivo."""
+    """See the module docstring. Never raises: any error is ok=False with its reason."""
     result: dict[str, Any] = {"ok": False, "reason": "", "checked_at": None, "age_seconds": None, "checks": []}
     try:
         endpoint, token_id, token_sha256, required, max_age, now = _arguments(
@@ -300,7 +300,7 @@ def load_external_attestation(path: Path | str, *, expected_endpoint: str,
     except _Invalid as exc:
         result["reason"] = str(exc)
         return result
-    except Exception as exc:  # noqa: BLE001 - frontera: falla cerrado, nunca lanza
+    except Exception as exc:  # noqa: BLE001 - boundary: fails closed, never raises
         result["reason"] = f"error:{type(exc).__name__}"
         return result
     result["ok"], result["reason"] = True, "ok"

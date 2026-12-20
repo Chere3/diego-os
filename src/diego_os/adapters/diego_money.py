@@ -1,31 +1,31 @@
-"""Adaptador de Diego Money (Whisper Money) → eventos `finanzas/transaction`.
+"""Diego Money (Whisper Money) adapter → `finanzas/transaction` events.
 
-Lee por el MCP existente con el token de solo lectura. No escribe nada en Diego Money.
+Reads through the existing MCP with the read-only token. Writes nothing to Diego Money.
 
-- `search_transactions` devuelve máx. 200 filas y no pagina: el rango se parte por la mitad hasta que
-  cada tramo traiga menos de 200. Un solo día con 200 o más es un error (no se acepta un dato incompleto).
-- `from`/`to` son inclusivos (verificado 2026-11-16). Montos en unidades menores (centavos), con signo.
-- Las `notes` NO entran: son texto libre escrito por personas y agentes, y Hermes lee este registro.
-- Límite compartido de 60 req/min por usuario: el cliente espera 3 s entre solicitudes y respeta 429.
-- Borrados en origen → `deleted_at` (nunca DELETE), solo dentro de la ventana leída y con un freno contra
-  borrados masivos por una respuesta rara.
+- `search_transactions` returns at most 200 rows and does not paginate: the range is split in half until
+  each piece returns fewer than 200. A single day with 200 or more is an error (incomplete data is not accepted).
+- `from`/`to` are inclusive (verified 2026-11-16). Amounts in minor units (cents), signed.
+- `notes` do NOT get in: they are free text written by people and agents, and Hermes reads this record.
+- Shared limit of 60 req/min per user: the client waits 3 s between requests and honors 429.
+- Deletions at the source → `deleted_at` (never DELETE), only inside the window read and with a brake against
+  mass deletions caused by an odd response.
 
-Fechas:
-- `ts`/`local_date` = medianoche local de `date`, que es el `transaction_date` de Whisper: la fecha que Diego
-  TECLEA al capturar (casi siempre ya retrofechada). NO es la fecha de captura (`created_at`), que el MCP de
-  Whisper no expone, ni la del banco. Nunca se cambia aquí.
-- La fecha real de cargo sale de cuadra (charge_dates.py, regla v1) y va APARTE en cada evento:
-  `charged_at` (date_op del renglón, "YYYY-MM-DD", o null), `posted_at` (date_post, o null) y
-  `charge_match` {status, statement_line (solo si matched), rule}. null explícito: Diego pidió null, no ausente.
-- `prepare(conn)` carga de Postgres los renglones vivos de cuadra (ventana ± 7 días) y las transacciones ya
-  guardadas justo fuera de la ventana (para que la unicidad mutua no se rompa en las orillas). Por eso
-  `cuadra` corre ANTES que `diego_money` en el job de Hermes.
-- Si alguna transacción guardada como `matched` ya no cumple la regla v1 con los eventos en Postgres (rollback,
-  reemplazo, cuarentena o un nuevo renglón/transacción competidor), `prepare` extiende la ventana hasta su fecha
-  (y lo anota en adapter_runs) para volver a evaluarla en la misma corrida aunque esté fuera de los 120 días. La
-  detección de borrados en Whisper se queda en la ventana base (para no disparar `SuspiciousDeletion` por borrados
-  viejos), y `reconcile` re-evalúa en la misma transacción las transacciones de contexto en las orillas sin volver
-  a consultar Whisper.
+Dates:
+- `ts`/`local_date` = local midnight of `date`, which is Whisper's `transaction_date`: the date Diego TYPES
+  when entering it (almost always backdated already). It is NOT the entry date (`created_at`), which Whisper's
+  MCP does not expose, nor the bank's date. It is never changed here.
+- The real charge date comes from cuadra (charge_dates.py, rule v1) and goes SEPARATELY in each event:
+  `charged_at` (the line's date_op, "YYYY-MM-DD", or null), `posted_at` (date_post, or null) and
+  `charge_match` {status, statement_line (only if matched), rule}. Explicit null: Diego asked for null, not absent.
+- `prepare(conn)` loads from Postgres the live cuadra lines (window ± 7 days) and the transactions already
+  stored just outside the window (so mutual uniqueness does not break at the edges). That is why
+  `cuadra` runs BEFORE `diego_money` in the Hermes job.
+- If any transaction stored as `matched` no longer meets rule v1 against the events in Postgres (rollback,
+  supersede, quarantine or a new competing line/transaction), `prepare` extends the window to its date
+  (and notes it in adapter_runs) to evaluate it again in the same run even if it is outside the 120 days.
+  Deletion detection in Whisper stays in the base window (so old deletions do not trigger
+  `SuspiciousDeletion`), and `reconcile` re-evaluates the context transactions at the edges in the same
+  transaction without querying Whisper again.
 """
 
 from __future__ import annotations
@@ -45,14 +45,14 @@ from .base import Adapter, Event, RunStats, content_hash
 
 DOMAIN = "finanzas"
 TOOL = "search_transactions"
-CATEGORIES_TOOL = "list_categories"  # solo lectura: tipo de cada categoría (gasto, ingreso, transferencia…)
+CATEGORIES_TOOL = "list_categories"  # read only: type of each category (expense, income, transfer…)
 CATEGORY_TYPES = frozenset({"expense", "income", "transfer", "savings", "investment"})
 PAGE_LIMIT = 200
 ALL_HISTORY_FLOOR = date(2000, 1, 1)
 MAX_DELETE_FRACTION = 0.2
 MAX_DELETE_ABSOLUTE = 10
-# Diego Money limita el MCP a 60 solicitudes/min POR USUARIO, compartidas con Hermes y con Diego.
-# 1 cada 3 s = máx. 20/min: Diego OS nunca usa más de un tercio del presupuesto.
+# Diego Money limits the MCP to 60 requests/min PER USER, shared with Hermes and with Diego.
+# 1 every 3 s = max 20/min: Diego OS never uses more than a third of the budget.
 MIN_INTERVAL_SECONDS = 3.0
 
 
@@ -97,7 +97,7 @@ def normalize_transaction(txn: dict[str, Any], space_id: str | None,
 
 
 class ChargeInputsMissing(RuntimeError):
-    """events() sin prepare(): sin los renglones de cuadra no se escribe ninguna transacción."""
+    """events() without prepare(): without the cuadra lines no transaction is written."""
 
 
 class DiegoMoneyAdapter(Adapter):
@@ -113,7 +113,7 @@ class DiegoMoneyAdapter(Adapter):
         self._seen_dates: dict[str, date] = {}
         self._lines: list[charge_dates.Line] | None = None
         self._context: list[charge_dates.Txn] = []
-        self._range: tuple[date, date] | None = None  # la ventana extendida por prepare(), si hizo falta
+        self._range: tuple[date, date] | None = None  # the window extended by prepare(), if needed
 
     @property
     def client(self) -> ReadOnlyMcpClient:
@@ -128,7 +128,7 @@ class DiegoMoneyAdapter(Adapter):
         return start, self.today
 
     def date_range(self) -> tuple[date, date]:
-        """La ventana que se lee y se empata: la de `days`, extendida por prepare() si hace falta."""
+        """The window that is read and matched: the `days` one, extended by prepare() if needed."""
         return self._range or self.base_range()
 
     def window(self) -> tuple[datetime | None, datetime | None]:
@@ -160,16 +160,16 @@ class DiegoMoneyAdapter(Adapter):
         return {str(c["id"]): c["type"] for c in rows if c.get("type") in CATEGORY_TYPES}
 
     def prepare(self, conn: psycopg.Connection) -> None:
-        # Un match guardado que ya no cumple la regla v1 con Postgres (rollback, reemplazo, cuarentena o nuevo
-        # competidor en cuadra/Whisper) puede estar fuera de la ventana: se extiende la ventana hasta él para
-        # re-evaluarlo en esta misma transacción (ediciones viejas en Whisper fuera de los 120 días siguen
-        # requiriendo `--all`).
+        # A stored match that no longer meets rule v1 against Postgres (rollback, supersede, quarantine or a new
+        # competitor in cuadra/Whisper) may be outside the window: the window is extended up to it to
+        # re-evaluate it in this same transaction (old edits in Whisper outside the 120 days still
+        # need `--all`).
         self._range = None
         start, end = self.base_range()
         if (stale := charge_dates.stale_match_dates(conn)) is not None:
             start, end = min(start, stale[0]), max(end, stale[1])
             self._range = (start, end)
-            if (run_id := getattr(self, "run_id", None)) is not None:  # adapter_runs dice lo que se leyó de verdad
+            if (run_id := getattr(self, "run_id", None)) is not None:  # adapter_runs states what was actually read
                 window_from, window_to = self.window()
                 conn.execute("UPDATE adapter_runs SET window_from = %s, window_to = %s WHERE run_id = %s",
                              (window_from, window_to, run_id))
@@ -177,7 +177,7 @@ class DiegoMoneyAdapter(Adapter):
                                charge_dates.context_transactions(conn, start, end))
 
     def use_charge_inputs(self, lines: Iterable[charge_dates.Line], context: Iterable[charge_dates.Txn]) -> None:
-        """Renglones de cuadra y transacciones de contexto (fuera de la ventana) para la regla de charged_at."""
+        """cuadra lines and context transactions (outside the window) for the charged_at rule."""
         self._lines = list(lines)
         self._context = list(context)
 
@@ -196,18 +196,18 @@ class DiegoMoneyAdapter(Adapter):
             self._seen.add(event.source_id)
             self._seen_dates[event.source_id] = event.local_date
             events.append(event)
-        # La unicidad mutua necesita TODAS las de la ventana (más el contexto de las orillas) antes de escribir.
+        # Mutual uniqueness needs ALL of the window (plus the edge context) before writing.
         txns = [charge_dates.txn_from_event(e.source_id, e.local_date, e.data) for e in events]
-        context = [t for t in self._context if t.id not in self._seen]  # si cambió de fecha, gana la de Whisper
+        context = [t for t in self._context if t.id not in self._seen]  # if the date changed, Whisper's wins
         results = charge_dates.match(txns + context, self._lines)
         for event in events:
             charge = charge_dates.charge_fields(results[event.source_id])
             yield dataclasses.replace(event, data={**event.data, **charge})
 
     def _rescore_stored(self, conn: psycopg.Connection, stats: RunStats) -> None:
-        """Re-evalúa en la misma transacción (desde Postgres, sin consultar Whisper) las transacciones guardadas
-        fuera de `self._seen` cuyo resultado de charge_dates pudo cambiar: contexto en las orillas de la ventana
-        y cualquier `matched` que siga inconsistente (p. ej. si se borró en Whisper fuera de `base_range`)."""
+        """Re-evaluates in the same transaction (from Postgres, without querying Whisper) the stored transactions
+        outside `self._seen` whose charge_dates result may have changed: context at the window edges
+        and any `matched` that is still inconsistent (e.g. if it was deleted in Whisper outside `base_range`)."""
         start, end = self.date_range()
         reach = timedelta(days=2 * charge_dates.WINDOW_DAYS)
         bands: list[tuple[date, date]] = [
@@ -245,8 +245,8 @@ class DiegoMoneyAdapter(Adapter):
                     updated_ids.add(sid)
 
     def reconcile(self, conn: psycopg.Connection, stats: RunStats) -> None:
-        # Los borrados en origen solo se concilian en la ventana base: extender la ventana por un match viejo no
-        # debe convertir borrados antiguos en Whisper en un SuspiciousDeletion permanente.
+        # Source deletions are only reconciled in the base window: extending the window for an old match must
+        # not turn old deletions in Whisper into a permanent SuspiciousDeletion.
         base_start, base_end = self.base_range()
         live = conn.execute(
             "SELECT source_id FROM events WHERE source = %s AND type = 'transaction' AND deleted_at IS NULL "

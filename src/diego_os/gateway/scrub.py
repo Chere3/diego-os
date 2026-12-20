@@ -1,33 +1,40 @@
-"""drop_keys: claves que el resultado de un remoto nunca entrega a un cliente (p. ej. `captured_title` de Tivra).
+"""drop_keys: keys that a remote's result never delivers to a client (e.g. Tivra's `captured_title`).
 
-Es defensa en profundidad: la garantía de fondo es el filtro del propio servicio. Si ese filtro tiene un bug, el
-gateway quita las claves antes de que el resultado llegue a Hermes o a claude.ai. Reglas (con drop_keys
-configurado; sin él, el resultado pasa como siempre):
+This is defense in depth: the real guarantee is the service's own filter. If that filter has a bug, the
+gateway removes the keys before the result reaches Hermes or claude.ai. Rules (with drop_keys
+configured; without it, the result passes as always):
 
-- Comparación normalizada: NFKC, casefold y solo [a-z0-9]. `captured_title`, `Captured_Title`, `capturedTitle`,
-  `captured-title` y `ＣＡＰＴＵＲＥＤ_TITLE` son la misma clave.
-- Una clave cae si su forma normalizada CONTIENE una clave prohibida: también `captured_titles`,
-  `raw_captured_url` o `captured_title_hash` (falla cerrado). `captured_app` y `captured_domain` siguen.
-- Se quita la clave con todo su valor, a cualquier profundidad, en `structuredContent` y en cada bloque de texto
-  que sea JSON. Un texto que cambió sale como el objeto ya revisado, vuelto a serializar; uno que no cambió sale
-  byte por byte (solo si se leyó sin claves repetidas: ver abajo, así lo que sale es exactamente lo que se revisó).
-- Un string dentro del JSON que también es JSON (objeto o arreglo) se revisa igual (JSON doblemente codificado).
-- Falla cerrado (`Withheld`: el resultado entero se retiene) cuando no se puede quitar con certeza:
-  · un objeto JSON con una clave REPETIDA (en el texto o en un string con JSON dentro): json.loads se queda con la
-    última y el cliente podría quedarse con otra (la que traía la clave prohibida);
-  · un string dentro del JSON (que no sea JSON) que MENCIONA una clave prohibida, normalizado y como subcadena, la
-    misma regla que las claves y el texto: un encabezado de columna (`columns` + `rows`, también `captured_titles`),
-    una lista clave/valor, un "clave=valor" o un JSON con prefijo dentro de un mensaje de error;
-  · un texto que no es JSON (o un string con forma de JSON que no se puede leer) que menciona una clave
-    prohibida, normalizado y como subcadena (JSON truncado, NDJSON, clave=valor…);
-  · un bloque que no es de texto (imagen, audio, recurso, enlace): no se puede revisar;
-  · más de MAX_DEPTH niveles de anidación.
-- De cada bloque solo sale el texto (sin `_meta` ni `annotations`, que podrían traer cualquier cosa).
-- Un texto que no es JSON y no menciona ninguna clave sale tal cual. Los demás strings (los que no mencionan una
-  clave prohibida) son datos: no se tocan. Ojo al elegir drop_keys: un valor de texto libre que, sin espacios ni
-  signos, contenga una de ellas (p. ej. "Device type" con `deviceType`) retiene el resultado entero.
-- Límite conocido: no cubre homoglifos (una "с" cirílica en lugar de "c"). Esto atrapa un bug de alcance del servicio,
-  no a un servidor hostil; contra eso está la allowlist de herramientas y su propio filtro.
+- Normalized comparison: NFKC, casefold and only [a-z0-9]. `captured_title`, `Captured_Title`, `capturedTitle`,
+  `captured-title` and `ＣＡＰＴＵＲＥＤ_TITLE` are the same key.
+- A key is dropped if its normalized form CONTAINS a forbidden key: also `captured_titles`,
+  `raw_captured_url` or `captured_title_hash` (fails closed). `captured_app` and `captured_domain` stay.
+- The key is removed with its whole value, at any depth, in `structuredContent` and in every text block
+  that is JSON. A text that changed goes out as the already-checked object, serialized again; one that did not change goes out
+  byte for byte (only if it was read without repeated keys: see below, so what goes out is exactly what was checked).
+- A string inside the JSON that is also JSON (object or array) is checked the same way (double-encoded JSON).
+- Fails closed (`Withheld`: the whole result is withheld) when it cannot be removed with certainty:
+  · a JSON object with a REPEATED key (in the text or in a string with JSON inside): json.loads keeps the
+    last one and the client could keep another (the one carrying the forbidden key);
+  · a string inside the JSON (that is not JSON) that MENTIONS a forbidden key, normalized and as a substring, the
+    same rule as keys and text: a column header (`columns` + `rows`, also `captured_titles`),
+    a key/value list, a "key=value" or a prefixed JSON inside an error message;
+  · a text that is not JSON (or a JSON-shaped string that cannot be read) that mentions a forbidden
+    key, normalized and as a substring (truncated JSON, NDJSON, key=value…);
+  · a block that is not text (image, audio, resource, link): it cannot be checked;
+  · more than MAX_DEPTH levels of nesting.
+- Only the text goes out of each block (no `_meta` or `annotations`, which could carry anything).
+- A text that is not JSON and mentions no key goes out as is. The other strings (those that do not mention a
+  forbidden key) are data: they are not touched. Careful when choosing drop_keys: a free-text value that, without spaces or
+  punctuation, contains one of them (e.g. "Device type" with `deviceType`) withholds the whole result.
+- `value_rules` (optional, per server; Tivra): rules on the VALUES, at any depth and in JSON inside
+  strings. Any violation withholds the whole result (Withheld):
+  · `host_keys`: the value of those keys (compared like drop_keys, normalized) is null or a valid host
+    (lowercase, no scheme, port, path or spaces): `"https://bank.example/account"` is withheld;
+  · `forbid`: substrings that no string may contain (e.g. "://": a URL where there should only be hosts and
+    names), also in text that is not JSON;
+  · `max_length`: no longer string (screen text stuffed into a short field).
+- Known limit: it does not cover homoglyphs (a Cyrillic "с" instead of "c"). This catches a scope bug in the service,
+  not a hostile server; against that there is the tool allowlist and its own filter.
 """
 
 from __future__ import annotations
@@ -40,15 +47,16 @@ from typing import Any
 
 MAX_DEPTH = 64
 _NOT_ALNUM = re.compile(r"[^a-z0-9]")
+_HOST = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
 _NOT_JSON = object()
 
 
 class _DuplicateKey(Exception):
-    """Un objeto JSON con una clave repetida (no es ValueError: no se confunde con "no es JSON")."""
+    """A JSON object with a repeated key (not a ValueError: it is not confused with "not JSON")."""
 
 
 class Withheld(Exception):
-    """El resultado no se puede entregar sin riesgo de que salga una clave prohibida. Sin datos en el mensaje."""
+    """The result cannot be delivered without risking that a forbidden key gets out. No data in the message."""
 
 
 def normalize_key(name: str) -> str:
@@ -56,7 +64,7 @@ def normalize_key(name: str) -> str:
 
 
 def _dumps(value: Any) -> str:
-    """JSON legible (acentos tal cual); con escapes ASCII si trae surrogates sueltos que UTF-8 no puede llevar."""
+    """Readable JSON (accents as is); with ASCII escapes if it has lone surrogates that UTF-8 cannot carry."""
     text = json.dumps(value, ensure_ascii=False)
     try:
         text.encode("utf-8")
@@ -75,8 +83,8 @@ def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _loads(text: str) -> Any:
-    """El valor JSON, o _NOT_JSON si no es JSON. Un JSON con una clave repetida en cualquier objeto → Withheld (lo
-    que se revisa y lo que leería el cliente podrían ser objetos distintos)."""
+    """The JSON value, or _NOT_JSON if it is not JSON. A JSON with a repeated key in any object → Withheld (what
+    is checked and what the client would read could be different objects)."""
     try:
         return json.loads(text, object_pairs_hook=_unique_pairs)
     except _DuplicateKey:
@@ -86,22 +94,40 @@ def _loads(text: str) -> Any:
 
 
 class KeyDropper:
-    def __init__(self, keys: Iterable[str]):
+    def __init__(self, keys: Iterable[str], *, host_keys: Iterable[str] = (), forbid: Iterable[str] = (),
+                 max_length: int | None = None):
         self.keys = frozenset(normalize_key(k) for k in keys)
+        self.host_keys = frozenset(normalize_key(k) for k in host_keys)
+        self.forbid = tuple(forbid)
+        self.max_length = max_length
 
     def __bool__(self) -> bool:
-        return bool(self.keys)
+        return bool(self.keys or self.host_keys or self.forbid or self.max_length)
 
     def _mentions(self, text: str) -> bool:
+        if not self.keys:
+            return False
         flat = normalize_key(text)
         return any(key in flat for key in self.keys)
 
+    def _check_value(self, text: str) -> None:
+        """value_rules on a string that is not JSON: forbid and max_length. No data in the message."""
+        if self.max_length is not None and len(text) > self.max_length:
+            raise Withheld("a value is longer than max_length")
+        if any(bad in text for bad in self.forbid):
+            raise Withheld("a value contains a forbidden substring")
+
+    def _check_host(self, key: str, value: Any) -> None:
+        if (self.host_keys and normalize_key(key) in self.host_keys and value is not None
+                and (not isinstance(value, str) or not _HOST.match(value))):
+            raise Withheld("a host key is not a bare host")
+
     def drops(self, key: str) -> bool:
-        """Si una clave de objeto JSON cae (contiene, normalizada, una clave prohibida)."""
+        """Whether a JSON object key is dropped (it contains, normalized, a forbidden key)."""
         return self._mentions(key)
 
     def _strip(self, value: Any, depth: int) -> tuple[Any, bool]:
-        """(valor sin las claves, si cambió). Lo que no cambió se devuelve idéntico (mismo objeto)."""
+        """(value without the keys, whether it changed). What did not change is returned identical (same object)."""
         if depth > MAX_DEPTH:
             raise Withheld("too deep")
         if isinstance(value, dict):
@@ -111,6 +137,7 @@ class KeyDropper:
                 if self.drops(str(key)):
                     changed = True
                     continue
+                self._check_host(str(key), item)
                 out[key], item_changed = self._strip(item, depth + 1)
                 changed = changed or item_changed
             return (out, True) if changed else (value, False)
@@ -124,8 +151,8 @@ class KeyDropper:
         return value, False
 
     def _string(self, text: str, depth: int) -> tuple[str, bool]:
-        """Un string dentro del JSON: si es JSON (objeto o arreglo), se revisa igual; si no, la misma regla que el
-        texto y las claves: si menciona una clave prohibida (normalizado, como subcadena), nada sale."""
+        """A string inside the JSON: if it is JSON (object or array), it is checked the same way; if not, the same rule as
+        text and keys: if it mentions a forbidden key (normalized, as a substring), nothing goes out."""
         if text.lstrip().startswith(("{", "[")):
             parsed = _loads(text)
             if parsed is not _NOT_JSON and isinstance(parsed, (dict, list)):
@@ -133,10 +160,11 @@ class KeyDropper:
                 return (_dumps(stripped), True) if changed else (text, False)
         if self._mentions(text):
             raise Withheld("a value mentions a dropped key")
+        self._check_value(text)
         return text, False
 
     def text(self, text: str) -> str:
-        """Un bloque de texto: JSON → sin las claves; otro texto → tal cual, salvo que mencione una."""
+        """A text block: JSON → without the keys; other text → as is, unless it mentions one."""
         parsed = _loads(text)
         if parsed is not _NOT_JSON:
             stripped, changed = self._strip(parsed, 0)
@@ -146,10 +174,12 @@ class KeyDropper:
                 return text
         if self._mentions(text):
             raise Withheld("text mentions a dropped key")
+        if any(bad in text for bad in self.forbid):
+            raise Withheld("text contains a forbidden substring")
         return text
 
     def result(self, raw: Mapping[str, Any]) -> dict[str, Any]:
-        """El resultado MCP crudo de un remoto, listo para entregar (content, isError, structuredContent)."""
+        """A remote's raw MCP result, ready to deliver (content, isError, structuredContent)."""
         content = raw.get("content")
         blocks: list[dict[str, Any]] = []
         for block in content if isinstance(content, list) else []:

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Hermes cron (no_agent): sincroniza el cepillado Oral-B (nube → SQLite local) antes de los briefs.
+"""Hermes cron (no_agent): syncs Oral-B brushing (cloud → local SQLite) before the briefs.
 
-En éxito no imprime nada. Avisa solo cuando falla 2 veces seguidas (una vez por caída) y manda una
-sola nota cuando se recupera. La nube de Oral-B se llena cuando la app del teléfono sincroniza, así que
-una corrida sin sesiones nuevas es normal y no avisa.
-Fuente: ~/proyectos/diego-os/deploy/hermes/oralb_sync.py (copiado a ~/.hermes/scripts/).
+On success it prints nothing. It alerts only after 2 failures in a row (once per outage) and sends a
+single note when it recovers. The Oral-B cloud fills up when the phone app syncs, so a run with no new
+sessions is normal and does not alert.
+Source: ~/proyectos/diego-os/deploy/hermes/oralb_sync.py (copied to ~/.hermes/scripts/).
 """
 
 import json
@@ -36,7 +36,7 @@ def _save(state: dict) -> None:
 
 
 def _run() -> str | None:
-    """None si salió bien; si no, un código de error sanitizado."""
+    """None on success; otherwise a sanitized error code."""
     try:
         result = subprocess.run([BIN, "sync"], capture_output=True, text=True, timeout=TIMEOUT_SECONDS, check=False)
     except subprocess.TimeoutExpired:
@@ -59,15 +59,15 @@ def main() -> int:
         was_alerted = state.get("alerted")
         _save({"failures": 0, "alerted": False, "last_ok": now})
         if was_alerted:
-            print("✅ Oral-B volvió a sincronizar.")
+            print("✅ Oral-B is syncing again.")
         return 0
     failures = int(state.get("failures") or 0) + 1
     alerted = bool(state.get("alerted"))
     _save({**state, "failures": failures, "alerted": alerted or failures >= ALERT_AFTER, "last_error": error,
            "last_error_at": now})
     if failures >= ALERT_AFTER and not alerted:
-        hint = ("la sesión de Oral-B probablemente expiró: repite el login por ssh -t en zephyr"
-                if error in ("CloudResponseError", "cloud_session_missing") else "revisa oralb-kpis en zephyr")
+        hint = ("the Oral-B session probably expired: repeat the login over ssh -t on zephyr"
+                if error in ("CloudResponseError", "cloud_session_missing") else "check oralb-kpis on zephyr")
         print(f"Oral-B sync failed {failures} times in a row: {error} ({hint})", file=sys.stderr)
         return 1
     return 0

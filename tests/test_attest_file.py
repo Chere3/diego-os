@@ -1,4 +1,4 @@
-"""Loader puro de atestaciones externas (src/diego_os/gateway/attest_file.py): falla cerrado ante cualquier duda."""
+"""Pure loader for external attestations (src/diego_os/gateway/attest_file.py): fails closed on any doubt."""
 
 from __future__ import annotations
 
@@ -110,7 +110,7 @@ def test_required_layer_not_ok(tmp_path):
     assert result["reason"] == "database: not_enforced: app user has ALL PRIVILEGES"
     assert result["checks"][-1] == {"layer": "database", "ok": False,
                                     "reason": "not_enforced: app user has ALL PRIVILEGES"}
-    # Si solo se pide token_scope, la falla de database no importa…
+    # If only token_scope is requested, the database failure does not matter…
     assert load(write(tmp_path, doc), required_layers=["token_scope"])["ok"] is True
 
 
@@ -175,11 +175,11 @@ def test_exact_schema(tmp_path, change, reason):
 
 
 @pytest.mark.parametrize("mutate", [
-    # Capa en verdadero con un check fallido.
+    # Layer true with a failed check.
     lambda d: d["checks"][1].update(ok=False),
-    # Capa en verdadero sin ningún check.
+    # Layer true with no checks at all.
     lambda d: d.update(checks=[c for c in d["checks"] if c["layer"] != "database"]),
-    # Capa en falso con todos sus checks bien.
+    # Layer false with all its checks passing.
     lambda d: d["layers"]["token_scope"].update(ok=False),
 ])
 def test_layers_must_agree_with_checks(tmp_path, mutate):
@@ -195,7 +195,7 @@ def test_file_safety(tmp_path, monkeypatch):
     assert load(link)["reason"] == "unreadable"
     assert load(write(tmp_path, good_doc(), mode=0o620))["reason"] == "bad_permissions"
     assert load(write(tmp_path, good_doc(), mode=0o602))["reason"] == "bad_permissions"
-    assert load(write(tmp_path, good_doc(), mode=0o640))["ok"] is True  # solo lectura para el grupo: sí
+    assert load(write(tmp_path, good_doc(), mode=0o640))["ok"] is True  # read-only for the group: allowed
     assert load(tmp_path)["reason"] == "not_regular_file"
     fifo = tmp_path / "fifo"
     os.mkfifo(fifo, 0o600)

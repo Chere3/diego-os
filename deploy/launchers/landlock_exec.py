@@ -1,92 +1,95 @@
-"""Landlock (+ seccomp) para un programa (o para el proceso actual): TCP por puerto, archivos por lista permitida o
-escondidos, UDP y aislamiento.
+"""Landlock (+ seccomp) for a program (or for the current process): TCP by port, files by allowlist or
+hidden, UDP and isolation.
 
-Uso:  python3 -I landlock_exec.py [OPCIONES] -- /ruta/absoluta/programa [args]
+Usage:  python3 -I landlock_exec.py [OPTIONS] -- /absolute/path/program [args]
 
-Opciones (cada una agrega una restricción; lo que no se pide no se restringe):
-  --connect-tcp P1,P2|none  connect() TCP solo a esos puertos (none: a ninguno).
-  --bind-tcp P1,P2|none     bind() TCP solo a esos puertos. none: ningún listener TCP, ni en el 0 ni con listen()
-                            sobre un socket sin bind (que el kernel ata solo a 0.0.0.0:<efímero>): listen() se niega.
-  --scope                   sockets UNIX abstractos y señales solo dentro de su propio dominio de Landlock: no puede
-                            conectarse a sockets abstractos de fuera ni mandar señales a procesos de fuera (ABI >= 6).
-  --no-udp                  ningún socket UDP (ni de ping) en AF_INET/AF_INET6: ni DNS ni ningún otro datagrama.
-  --read RUTA               (repetible) leer y ejecutar bajo RUTA (carpeta) o ese archivo. Con --read/--write,
-                            TODO lo demás del sistema de archivos queda negado: leer, escribir, truncar, crear,
-                            borrar, renombrar, ioctl de dispositivos. "-/ruta" = opcional (si no existe, se omite).
-  --write ARCHIVO           (repetible) leer y escribir ESE archivo (p. ej. /dev/null). Nunca una carpeta.
-  --hide RUTA               (repetible; no se combina con --read/--write) RUTA deja de poder leerse, listarse y
-                            ejecutarse; todo lo demás sigue igual (escribir no se toca). Se arma permitiendo, al
-                            aplicarse, cada hermano de RUTA y de cada carpeta que la contiene (sin seguir symlinks):
-                            esas carpetas contenedoras ya no se pueden listar, y lo que se cree en ellas después
-                            tampoco se lee.
-  --no-dbus                 quita DBUS_SESSION_BUS_ADDRESS, DBUS_SYSTEM_BUS_ADDRESS y XDG_RUNTIME_DIR del entorno
-                            (sin la primera, GDBus y sd-bus buscan $XDG_RUNTIME_DIR/bus).
-  --no-unix-socket          socket(AF_UNIX, …) → EACCES (filtro seccomp): ni connect() a sockets UNIX con ruta
-                            (/run/user/1000/bus, ~/.hermes/gateway.sock, systemd/private…), que Landlock no ve, ni
-                            listeners UNIX. socketpair() sigue permitido SOLO como AF_UNIX + SOCK_STREAM (asyncio lo
-                            usa para despertar su loop): un par SOCK_DGRAM se podría re-conectar (connect()/sendto())
-                            a cualquier socket de datagramas con ruta (/run/systemd/journal/socket, /dev/log…), así
-                            que DGRAM y SEQPACKET → EACCES.
-  --attest                  (lanzador; no es política) reporte de atestación para el gateway: ver "Atestación".
+Options (each one adds a restriction; whatever is not asked for is not restricted):
+  --connect-tcp P1,P2|none  TCP connect() only to those ports (none: to none).
+  --bind-tcp P1,P2|none     TCP bind() only to those ports. none: no TCP listener at all, not on port 0 and not with
+                            listen() on an unbound socket (which the kernel binds to 0.0.0.0:<ephemeral>): listen() is
+                            denied.
+  --scope                   abstract UNIX sockets and signals only inside its own Landlock domain: it cannot
+                            connect to outside abstract sockets or send signals to outside processes (ABI >= 6).
+  --no-udp                  no UDP socket (not even ping) in AF_INET/AF_INET6: no DNS and no other datagram.
+  --read PATH               (repeatable) read and execute under PATH (folder) or that file. With --read/--write,
+                            EVERYTHING else in the filesystem is denied: read, write, truncate, create,
+                            delete, rename, device ioctl. "-/path" = optional (skipped if it does not exist).
+  --write FILE              (repeatable) read and write THAT file (e.g. /dev/null). Never a folder.
+  --hide PATH               (repeatable; cannot be combined with --read/--write) PATH can no longer be read, listed
+                            or executed; everything else stays the same (writing is untouched). Built by allowing,
+                            at apply time, every sibling of PATH and of each folder that contains it (without
+                            following symlinks): those containing folders can no longer be listed, and whatever is
+                            created in them later cannot be read either.
+  --no-dbus                 removes DBUS_SESSION_BUS_ADDRESS, DBUS_SYSTEM_BUS_ADDRESS and XDG_RUNTIME_DIR from the
+                            environment (without the first one, GDBus and sd-bus look for $XDG_RUNTIME_DIR/bus).
+  --no-unix-socket          socket(AF_UNIX, ...) -> EACCES (seccomp filter): no connect() to pathname UNIX sockets
+                            (/run/user/1000/bus, ~/.hermes/gateway.sock, systemd/private...), which Landlock does
+                            not see, and no UNIX listeners. socketpair() stays allowed ONLY as AF_UNIX + SOCK_STREAM
+                            (asyncio uses it to wake its loop): a SOCK_DGRAM pair could be re-connected
+                            (connect()/sendto()) to any pathname datagram socket (/run/systemd/journal/socket,
+                            /dev/log...), so DGRAM and SEQPACKET -> EACCES.
+  --attest                  (launcher option; not policy) attestation report for the gateway: see "Attestation".
 
-TCP de verdad: Landlock (ABI 4-7) solo revisa connect()/bind() de sockets IPPROTO_TCP. Con --connect-tcp o
---bind-tcp se agrega SIEMPRE un filtro seccomp que cierra lo que Landlock no ve (comprobado en 6.18):
-- sendto/sendmsg/sendmmsg con MSG_FASTOPEN (TCP Fast Open conecta sin pasar por el hook de connect()) → EACCES;
-- socket() de otras familias que AF_UNIX, AF_INET, AF_INET6 y AF_NETLINK (AF_SMC conecta por un socket TCP del
-  kernel, AF_RDS tiene transporte TCP…) → EAFNOSUPPORT; en AF_INET/AF_INET6, solo SOCK_STREAM con protocolo 0 o
-  TCP y SOCK_DGRAM con 0, UDP o ICMP/ICMPv6 (MPTCP, SCTP e IPPROTO_SMC conectan y escuchan sin que Landlock los
-  vea) → EACCES; con --no-udp, nada de SOCK_DGRAM;
-- io_uring_setup/enter/register (IORING_OP_SOCKET, SENDMSG con Fast Open, LISTEN… se saltan el filtro) → EACCES;
-- syscalls de otra arquitectura (int 0x80 de 32 bits, x32) → EACCES;
-- con --bind-tcp none, listen() → EACCES;
-- con --no-unix-socket, socket(AF_UNIX) → EACCES, y socketpair(AF_UNIX) que no sea SOCK_STREAM también.
-Después de aplicar todo se COMPRUEBA (verify): Fast Open, MPTCP, io_uring, un connect() a un puerto no permitido
-(y a CADA puerto de prueba que pasó el gateway, ver "Atestación") y, según la política, bind(0), listen(), UDP,
-socket(AF_UNIX), socketpair(AF_UNIX) de datagramas o SEQPACKET y las rutas escondidas tienen que fallar; si no, no
-se ejecuta nada.
+Real TCP: Landlock (ABI 4-7) only checks connect()/bind() on IPPROTO_TCP sockets. With --connect-tcp or
+--bind-tcp a seccomp filter is ALWAYS added that closes what Landlock does not see (checked on 6.18):
+- sendto/sendmsg/sendmmsg with MSG_FASTOPEN (TCP Fast Open connects without going through the connect() hook) ->
+  EACCES;
+- socket() of families other than AF_UNIX, AF_INET, AF_INET6 and AF_NETLINK (AF_SMC connects through a kernel TCP
+  socket, AF_RDS has a TCP transport...) -> EAFNOSUPPORT; in AF_INET/AF_INET6, only SOCK_STREAM with protocol 0 or
+  TCP and SOCK_DGRAM with 0, UDP or ICMP/ICMPv6 (MPTCP, SCTP and IPPROTO_SMC connect and listen without Landlock
+  seeing them) -> EACCES; with --no-udp, no SOCK_DGRAM at all;
+- io_uring_setup/enter/register (IORING_OP_SOCKET, SENDMSG with Fast Open, LISTEN... bypass the filter) -> EACCES;
+- syscalls of another architecture (32-bit int 0x80, x32) -> EACCES;
+- with --bind-tcp none, listen() -> EACCES;
+- with --no-unix-socket, socket(AF_UNIX) -> EACCES, and so does any socketpair(AF_UNIX) that is not SOCK_STREAM.
+After applying everything it is CHECKED (verify): Fast Open, MPTCP, io_uring, a connect() to a port that is not
+allowed (and to EACH probe port the gateway passed, see "Attestation") and, depending on the policy, bind(0),
+listen(), UDP, socket(AF_UNIX), datagram or SEQPACKET socketpair(AF_UNIX) and the hidden paths must fail; otherwise
+nothing is executed.
 
-Atestación (--attest; src/diego_os/gateway/attest.py del lado del gateway): el gateway crea un pipe, un nonce y un
-archivo canario (bytes al azar, 0600, en una carpeta suya que el hijo no puede leer) y se los pasa SOLO por entorno
-(DIEGO_OS_ATTEST_FD, DIEGO_OS_ATTEST_NONCE, DIEGO_OS_ATTEST_CANARY y DIEGO_OS_ATTEST_PROBE_PORTS; nunca por argv:
-la línea de comandos debe ser exactamente la de la config). El lanzador quita esas variables del entorno al empezar
-y, después de restrict() y ANTES de ejecutar el programa (o de importar el proyecto, en readonly_stdio.py), escribe
-UN reporte JSON (<= 64 KiB) en ese descriptor y lo cierra: {v, nonce, pid, abi, policy, probes, helper, ok}.
-probes = el errno de cada intento que la política debe negar: connect() TCP a CADA puerto de
-DIEGO_OS_ATTEST_PROBE_PORTS ("tcp_connect:<puerto>"), leer y abrir para agregar el canario, crear un archivo junto a
-él (O_CREAT|O_EXCL), socket(AF_UNIX) y socketpair(AF_UNIX) de datagramas y SEQPACKET con --no-unix-socket, y
-kill(getppid(), 0) con --scope. Los puertos de prueba los elige el gateway entre los que ÉL puede alcanzar y el hijo
-no debe (dentro de diego-os-remote hay dos capas de fuera que ya niegan casi todo: un connect() al puerto 1 daría
-EACCES aunque la capa del hijo no existiera). Son solo dígitos y comas, 1-16 puertos sin repetir y ninguno de los
-permitidos; si no, 78. Sin esa variable (un gateway anterior), reporte v1 con el único intento de siempre
-("tcp_connect" al primer puerto no permitido) y sin los de socketpair. Si restrict() falla: {v, nonce, pid, ok:
-false, error: <clase>} y sale con 78. --attest sin el canal: 78. El gateway no le cree al reporte por sí solo: lo
-compara con la política que él mismo deriva del comando de la config y con lo que ve desde fuera (/proc/<pid>:
-NoNewPrivs, Seccomp, Seccomp_filters, exe y cmdline; el canario intacto). Landlock no deja huella en /proc: que el
-reporte sea del lanzador depende de que el lanzador sea el PRIMER código no-root que corre en el hijo (el gateway
-exige `<python de root> -I -S`; ver gateway/attest.py).
+Attestation (--attest; src/diego_os/gateway/attest.py on the gateway side): the gateway creates a pipe, a nonce and
+a canary file (random bytes, 0600, in a folder of its own the child cannot read) and passes them ONLY through the
+environment (DIEGO_OS_ATTEST_FD, DIEGO_OS_ATTEST_NONCE, DIEGO_OS_ATTEST_CANARY and DIEGO_OS_ATTEST_PROBE_PORTS;
+never through argv: the command line must be exactly the one in the config). The launcher removes those variables
+from the environment at startup and, after restrict() and BEFORE executing the program (or importing the project, in
+readonly_stdio.py), writes ONE JSON report (<= 64 KiB) to that descriptor and closes it:
+{v, nonce, pid, abi, policy, probes, helper, ok}.
+probes = the errno of each attempt the policy must deny: TCP connect() to EACH port in
+DIEGO_OS_ATTEST_PROBE_PORTS ("tcp_connect:<port>"), reading and opening the canary for append, creating a file next
+to it (O_CREAT|O_EXCL), socket(AF_UNIX) and datagram and SEQPACKET socketpair(AF_UNIX) with --no-unix-socket, and
+kill(getppid(), 0) with --scope. The gateway picks the probe ports among those that IT can reach and the child must
+not (inside diego-os-remote there are two outer layers that already deny almost everything: a connect() to port 1
+would give EACCES even if the child's layer did not exist). Digits and commas only, 1-16 ports with no repeats and
+none of the allowed ones; otherwise 78. Without that variable (an older gateway), a v1 report with the single
+classic attempt ("tcp_connect" to the first port that is not allowed) and without the socketpair ones. If
+restrict() fails: {v, nonce, pid, ok: false, error: <class>} and exit 78. --attest without the channel: 78. The
+gateway does not trust the report on its own: it compares it with the policy it derives itself from the config
+command and with what it sees from outside (/proc/<pid>: NoNewPrivs, Seccomp, Seccomp_filters, exe and cmdline; the
+canary untouched). Landlock leaves no trace in /proc: the report being the launcher's depends on the launcher being
+the FIRST non-root code that runs in the child (the gateway requires `<root python> -I -S`; see gateway/attest.py).
 
-Para qué (deploy):
-- tailscaled del nodo de Funnel "diego-os" (`--connect-tcp 53,80,443,18799`, igual que siempre): netstack reenvía
-  TODA conexión del tailnet hacia su IP a 127.0.0.1:<mismo puerto>; con esto solo llega a esos puertos.
-- diego-os-remote.service: el proceso entero (y sus hijos) solo conecta a los puertos que usa, solo hace bind() a sus
-  dos puertos y queda aislado (--scope). serve() abre sus dos listeners y luego agrega otra capa (ESTE módulo
-  cargado por ruta, src/diego_os/landlock.py): sin 443/53 (1Password solo al arrancar), sin bind() ni listen(), sin
-  UDP y con el token de la service account escondido (--hide).
-- Hijos stdio del gateway (deploy/gateway.toml): oralb por este lanzador (`/usr/bin/python3 -I -S`); proton y
-  hermes por readonly_stdio.py, que usa ESTE módulo (mismas opciones, misma semántica). Los tres con --attest.
+What for (deploy):
+- tailscaled of the Funnel node "diego-os" (`--connect-tcp 53,80,443,18799`, same as always): netstack forwards
+  EVERY tailnet connection to its IP to 127.0.0.1:<same port>; with this it only reaches those ports.
+- diego-os-remote.service: the whole process (and its children) only connects to the ports it uses, only bind()s its
+  two ports and is isolated (--scope). serve() opens its two listeners and then adds another layer (THIS module
+  loaded by path, src/diego_os/landlock.py): no 443/53 (1Password only at startup), no bind() or listen(), no
+  UDP and with the service account token hidden (--hide).
+- Gateway stdio children (deploy/gateway.toml): oralb through this launcher (`/usr/bin/python3 -I -S`); proton and
+  hermes through readonly_stdio.py, which uses THIS module (same options, same semantics). All three with --attest.
 
-Límites honestos: Landlock de red solo cubre TCP (connect/bind) y filtra por PUERTO, no por IP: un puerto permitido
-lo es hacia cualquier host. Sin --no-udp, UDP no se restringe. Un listen() sobre un socket sin bind solo se niega con
---bind-tcp none (si se permiten puertos, el proceso necesita listen()). Los sockets UNIX con ruta (p. ej.
-/run/user/1000/bus) no los restringe Landlock en este kernel: los esconde el sandbox de montajes de systemd o los
-cierra --no-unix-socket (sin él, un descriptor AF_UNIX heredado sigue sirviendo: el filtro solo niega crearlos). Las
-reglas de archivo se pegan al inodo: un archivo reemplazado por rename deja de estar permitido (falla cerrado). Las
-restricciones sobreviven a execve, las heredan los hijos y no se pueden quitar.
+Honest limits: network Landlock only covers TCP (connect/bind) and filters by PORT, not by IP: an allowed port is
+allowed towards any host. Without --no-udp, UDP is not restricted. A listen() on an unbound socket is only denied
+with --bind-tcp none (if ports are allowed, the process needs listen()). Pathname UNIX sockets (e.g.
+/run/user/1000/bus) are not restricted by Landlock on this kernel: the systemd mount sandbox hides them or
+--no-unix-socket closes them (without it, an inherited AF_UNIX descriptor still works: the filter only denies
+creating them). File rules stick to the inode: a file replaced by rename stops being allowed (fails closed). The
+restrictions survive execve, children inherit them and they cannot be removed.
 
-Falla cerrado: sin Landlock suficiente para lo pedido (red: ABI >= 4; --scope: ABI >= 6), si el filtro seccomp no
-se puede poner o si la comprobación final ve algo abierto, sale con 78 sin ejecutar nada.
-Solo biblioteca estándar (corre con el Python del sistema, sin venv, y con el Python de cada hijo). restrict() exige
-un proceso de UN solo hilo: landlock_restrict_self() solo restringe al hilo que la llama.
+Fails closed: without enough Landlock for what was asked (network: ABI >= 4; --scope: ABI >= 6), if the seccomp
+filter cannot be installed or if the final check sees something open, it exits with 78 without executing anything.
+Standard library only (runs with the system Python, without a venv, and with each child's Python). restrict()
+requires a SINGLE-threaded process: landlock_restrict_self() only restricts the calling thread.
 """
 from __future__ import annotations
 
@@ -105,7 +108,7 @@ from collections.abc import Iterable, Mapping, MutableMapping
 from dataclasses import dataclass
 
 EX_CONFIG = 78
-# x86_64 y aarch64 comparten los números (syscalls nuevas, tabla unificada).
+# x86_64 and aarch64 share the numbers (new syscalls, unified table).
 SYS_LANDLOCK_CREATE_RULESET = 444
 SYS_LANDLOCK_ADD_RULE = 445
 SYS_LANDLOCK_RESTRICT_SELF = 446
@@ -114,7 +117,7 @@ LANDLOCK_RULE_PATH_BENEATH = 1
 LANDLOCK_RULE_NET_PORT = 2
 PR_SET_NO_NEW_PRIVS = 38
 
-# Sistema de archivos (uapi/linux/landlock.h). ABI 1: bits 0-12; REFER (2), TRUNCATE (3), IOCTL_DEV (5).
+# Filesystem (uapi/linux/landlock.h). ABI 1: bits 0-12; REFER (2), TRUNCATE (3), IOCTL_DEV (5).
 FS_EXECUTE = 1 << 0
 FS_WRITE_FILE = 1 << 1
 FS_READ_FILE = 1 << 2
@@ -123,7 +126,7 @@ FS_ABI1 = (1 << 13) - 1
 FS_REFER = 1 << 13
 FS_TRUNCATE = 1 << 14
 FS_IOCTL_DEV = 1 << 15
-# Red (ABI 4) y aislamiento (ABI 6).
+# Network (ABI 4) and isolation (ABI 6).
 NET_BIND_TCP = 1 << 0
 NET_CONNECT_TCP = 1 << 1
 SCOPE_ABSTRACT_UNIX_SOCKET = 1 << 0
@@ -132,14 +135,14 @@ SCOPE_SIGNAL = 1 << 1
 READ_DIR_RIGHTS = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR
 READ_FILE_RIGHTS = FS_EXECUTE | FS_READ_FILE
 WRITE_FILE_RIGHTS = FS_READ_FILE | FS_WRITE_FILE | FS_TRUNCATE | FS_IOCTL_DEV
-# --hide: la capa solo maneja leer, listar y ejecutar (escribir, crear, borrar… quedan como estaban).
+# --hide: the layer only handles read, list and execute (write, create, delete... stay as they were).
 HIDE_RIGHTS = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR
 DBUS_ENV = ("DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS", "XDG_RUNTIME_DIR")
-USAGE = ("uso: landlock_exec.py [--connect-tcp P1,P2|none] [--bind-tcp P1,P2|none] [--scope] [--no-udp] "
-         "[--read RUTA]... [--write ARCHIVO]... [--hide RUTA]... [--no-dbus] [--no-unix-socket] [--attest] -- "
-         "/ruta/programa [args]")
+USAGE = ("usage: landlock_exec.py [--connect-tcp P1,P2|none] [--bind-tcp P1,P2|none] [--scope] [--no-udp] "
+         "[--read PATH]... [--write FILE]... [--hide PATH]... [--no-dbus] [--no-unix-socket] [--attest] -- "
+         "/path/program [args]")
 
-# seccomp (uapi/linux/seccomp.h, filter.h, audit.h). Números de syscall por arquitectura (io_uring: tabla unificada).
+# seccomp (uapi/linux/seccomp.h, filter.h, audit.h). Syscall numbers per architecture (io_uring: unified table).
 PR_SET_SECCOMP = 22
 SECCOMP_MODE_FILTER = 2
 SECCOMP_RET_ALLOW = 0x7FFF0000
@@ -153,8 +156,8 @@ SYSCALLS = {
                 "bind": 200, "shmget": 194, "semget": 190, "msgctl": 187},
 }
 IO_URING_SYSCALLS = (425, 426, 427)          # io_uring_setup, io_uring_enter, io_uring_register
-# SysV IPC (shmget shmat shmctl semget semop semctl semtimedop msgget msgsnd msgrcv msgctl; shmdt solo suelta lo
-# propio). Ni x86_64 ni aarch64 tienen el multiplexor ipc() (es de 32 bits: ya lo niega la revisión de arquitectura).
+# SysV IPC (shmget shmat shmctl semget semop semctl semtimedop msgget msgsnd msgrcv msgctl; shmdt only releases
+# its own). Neither x86_64 nor aarch64 has the ipc() multiplexer (it is 32-bit: the architecture check denies it).
 SYSV_IPC_SYSCALLS = {"x86_64": (29, 30, 31, 64, 65, 66, 220, 68, 69, 70, 71),
                      "aarch64": (194, 196, 195, 190, 193, 191, 192, 186, 189, 188, 187)}
 IPC_PRIVATE, IPC_STAT = 0, 2
@@ -163,8 +166,8 @@ SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_TYPE_MASK = 1, 2, 5, 0xF
 IPPROTO_IP, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, IPPROTO_ICMPV6 = 0, 1, 6, 17, 58
 IPPROTO_MPTCP = 262
 MSG_FASTOPEN = 0x20000000
-# struct seccomp_data: nr (0), arch (4), instruction_pointer (8), args[6] (16 + 8*i; la mitad baja primero: x86_64 y
-# aarch64 son little-endian, y el kernel trunca a int los argumentos que se revisan).
+# struct seccomp_data: nr (0), arch (4), instruction_pointer (8), args[6] (16 + 8*i; low half first: x86_64 and
+# aarch64 are little-endian, and the kernel truncates the checked arguments to int).
 _NR, _ARCH = 0, 4
 
 
@@ -173,24 +176,24 @@ def _arg(i: int) -> int:
 
 
 class PolicyError(ValueError):
-    """Opciones inválidas. El mensaje es corto y nunca trae secretos."""
+    """Invalid options. The message is short and never carries secrets."""
 
 
 class LandlockError(RuntimeError):
-    """El kernel no pudo aplicar lo pedido: quien llama no debe seguir (falla cerrado)."""
+    """The kernel could not apply what was asked: the caller must not continue (fails closed)."""
 
 
 @dataclass(frozen=True)
 class Policy:
-    connect: frozenset[int] | None = None   # None: connect() TCP sin restringir
-    bind: frozenset[int] | None = None      # None: bind() TCP sin restringir; vacío: ni bind() ni listen()
+    connect: frozenset[int] | None = None   # None: TCP connect() unrestricted
+    bind: frozenset[int] | None = None      # None: TCP bind() unrestricted; empty: no bind() and no listen()
     scope: bool = False
-    read: tuple[str, ...] = ()              # "-/ruta" = opcional
+    read: tuple[str, ...] = ()              # "-/path" = optional
     write: tuple[str, ...] = ()
     no_dbus: bool = False
     no_udp: bool = False
-    hide: tuple[str, ...] = ()              # rutas que dejan de leerse (todo lo demás sí)
-    no_unix: bool = False                   # socket(AF_UNIX) → EACCES (socketpair solo SOCK_STREAM)
+    hide: tuple[str, ...] = ()              # paths that can no longer be read (everything else can)
+    no_unix: bool = False                   # socket(AF_UNIX) → EACCES (socketpair only SOCK_STREAM)
 
     @property
     def filesystem(self) -> bool:
@@ -198,7 +201,7 @@ class Policy:
 
     @property
     def tcp(self) -> bool:
-        """¿Restringe TCP? Entonces también va el filtro seccomp de lo que Landlock no ve."""
+        """Does it restrict TCP? Then the seccomp filter for what Landlock does not see goes too."""
         return self.connect is not None or self.bind is not None
 
     @property
@@ -207,14 +210,14 @@ class Policy:
 
     @property
     def no_sysv_ipc(self) -> bool:
-        """SysV IPC → EACCES: va con --no-unix-socket (ninguna IPC local con procesos de fuera; las colas POSIX ya
-        las niega Landlock al abrirlas)."""
+        """SysV IPC → EACCES: comes with --no-unix-socket (no local IPC with outside processes; Landlock already
+        denies POSIX queues when they are opened)."""
         return self.no_unix
 
     @property
     def no_bind(self) -> bool:
-        """bind() de CUALQUIER socket → EACCES: con --bind-tcp none y --no-unix-socket (un extremo de socketpair
-        tomaría un nombre abstracto; seccomp no ve la dirección)."""
+        """bind() of ANY socket → EACCES: with --bind-tcp none and --no-unix-socket (one end of a socketpair
+        could take an abstract name; seccomp does not see the address)."""
         return self.no_unix and self.no_listen
 
     @property
@@ -228,20 +231,20 @@ class Policy:
 
 
 def parse_ports(value: str) -> frozenset[int]:
-    """"none" → ninguno; si no, "P1,P2" (1-65535, sin repetir el 0)."""
+    """"none" → none; otherwise "P1,P2" (1-65535, no 0, no repeats)."""
     if value.strip() == "none":
         return frozenset()
     try:
         ports = frozenset(int(p) for p in value.split(",") if p.strip())
     except ValueError:
-        raise PolicyError("puertos inválidos") from None
+        raise PolicyError("invalid ports") from None
     if not ports or any(not 0 < p < 65536 for p in ports):
-        raise PolicyError("puertos inválidos")
+        raise PolicyError("invalid ports")
     return ports
 
 
 def split(argv: list[str]) -> tuple[list[str], list[str]]:
-    """(opciones, lo que va después de "--")."""
+    """(options, what comes after "--")."""
     if "--" not in argv:
         raise PolicyError(USAGE)
     sep = argv.index("--")
@@ -251,7 +254,7 @@ def split(argv: list[str]) -> tuple[list[str], list[str]]:
 def _path_option(flag: str, value: str) -> str:
     path = value.removeprefix("-")
     if not os.path.isabs(path) or os.path.normpath(path) != path:
-        raise PolicyError(f"{flag}: ruta absoluta y normalizada: {path!r}")
+        raise PolicyError(f"{flag}: needs an absolute, normalized path: {path!r}")
     return value
 
 
@@ -270,7 +273,7 @@ def parse_policy(opts: list[str]) -> Policy:
         flag = opts[i]
         if flag in FLAGS:
             if flag in flags:
-                raise PolicyError(f"{flag} repetido")
+                raise PolicyError(f"{flag} repeated")
             flags.add(flag)
             i += 1
             continue
@@ -279,30 +282,30 @@ def parse_policy(opts: list[str]) -> Policy:
         value = opts[i + 1]
         if flag == "--connect-tcp":
             if connect is not None:
-                raise PolicyError("--connect-tcp repetido")
+                raise PolicyError("--connect-tcp repeated")
             connect = parse_ports(value)
         elif flag == "--bind-tcp":
             if bind is not None:
-                raise PolicyError("--bind-tcp repetido")
+                raise PolicyError("--bind-tcp repeated")
             bind = parse_ports(value)
         elif flag == "--read":
             read.append(_path_option(flag, value))
         elif flag == "--hide":
             if value.startswith("-") or value == "/":
-                raise PolicyError("--hide: una ruta absoluta que no sea / (sin '-')")
+                raise PolicyError("--hide: an absolute path other than / (no '-')")
             hide.append(_path_option(flag, value))
         else:
             if value.startswith("-"):
-                raise PolicyError("--write no admite rutas opcionales")
+                raise PolicyError("--write does not accept optional paths")
             write.append(_path_option(flag, value))
         i += 2
     if hide and (read or write):
-        raise PolicyError("--hide no se combina con --read/--write")
+        raise PolicyError("--hide cannot be combined with --read/--write")
     return Policy(connect, bind, "--scope" in flags, tuple(read), tuple(write), "--no-dbus" in flags,
                   "--no-udp" in flags, tuple(hide), "--no-unix-socket" in flags)
 
 
-# Opciones de los lanzadores que NO son política (se quitan antes de parse_policy).
+# Launcher options that are NOT policy (removed before parse_policy).
 ATTEST_FLAG = "--attest"
 HTTP_GET_FLAG = "--http-get"
 _HTTP_GET = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})((?:/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)+)")
@@ -310,22 +313,22 @@ MAX_HTTP_GET = 8
 
 
 def take_flag(opts: list[str], flag: str) -> tuple[list[str], bool]:
-    """(opciones sin `flag`, si estaba). Repetida → PolicyError."""
+    """(options without `flag`, whether it was there). Repeated → PolicyError."""
     count = opts.count(flag)
     if count > 1:
-        raise PolicyError(f"{flag} repetido")
+        raise PolicyError(f"{flag} repeated")
     return [o for o in opts if o != flag], count == 1
 
 
 def take_values(opts: list[str], flag: str) -> tuple[list[str], list[str]]:
-    """(opciones sin cada `flag VALOR`, los valores en orden). Sin valor → PolicyError."""
+    """(options without each `flag VALUE`, the values in order). Missing value → PolicyError."""
     rest: list[str] = []
     values: list[str] = []
     i = 0
     while i < len(opts):
         if opts[i] == flag:
             if i + 1 >= len(opts):
-                raise PolicyError(f"{flag} sin valor")
+                raise PolicyError(f"{flag} without a value")
             values.append(opts[i + 1])
             i += 2
             continue
@@ -335,35 +338,35 @@ def take_values(opts: list[str], flag: str) -> tuple[list[str], list[str]]:
 
 
 def parse_http_get(url: str) -> tuple[int, str]:
-    """--http-get: SOLO http://127.0.0.1:<puerto>/<ruta> (IPv4 numérica de loopback, puerto decimal sin ceros a la
-    izquierda, ruta de segmentos [A-Za-z0-9._~-] sin "." ni "..", sin consulta, fragmento ni usuario). (puerto, ruta)."""
+    """--http-get: ONLY http://127.0.0.1:<port>/<path> (numeric IPv4 loopback, decimal port without leading zeros,
+    path of [A-Za-z0-9._~-] segments without "." or "..", no query, fragment or user). (port, path)."""
     match = _HTTP_GET.fullmatch(url) if isinstance(url, str) and len(url) <= 128 else None
     if match is None or not 0 < int(match.group(1)) < 65536 or any(
             part in (".", "..") for part in match.group(2).split("/")[1:]):
-        raise PolicyError("--http-get: solo http://127.0.0.1:<puerto>/<ruta>")
+        raise PolicyError("--http-get: only http://127.0.0.1:<port>/<path>")
     return int(match.group(1)), match.group(2)
 
 
 def parse_http_gets(values: list[str]) -> list[str]:
-    """Las URLs de --http-get validadas, sin repetir y como mucho MAX_HTTP_GET."""
+    """The validated --http-get URLs, no repeats and at most MAX_HTTP_GET."""
     for value in values:
         parse_http_get(value)
     if len(set(values)) != len(values) or len(values) > MAX_HTTP_GET:
-        raise PolicyError(f"{HTTP_GET_FLAG}: sin repetir y como mucho {MAX_HTTP_GET}")
+        raise PolicyError(f"{HTTP_GET_FLAG}: no repeats and at most {MAX_HTTP_GET}")
     return list(values)
 
 
 def http_helper_policy(ports: Iterable[int]) -> Policy:
-    """La capa del ayudante de --http-get (readonly_stdio.py): connect() TCP SOLO a esos puertos, ningún archivo
-    (solo /dev/null), ni bind/listen, ni UDP, ni sockets UNIX, aislado."""
+    """The layer of the --http-get helper (readonly_stdio.py): TCP connect() ONLY to those ports, no files
+    (only /dev/null), no bind/listen, no UDP, no UNIX sockets, isolated."""
     return Policy(connect=frozenset(ports), bind=frozenset(), scope=True, write=("/dev/null",), no_udp=True,
                   no_unix=True)
 
 
 def declared_connect_ports(argv: list[str] | tuple[str, ...]) -> frozenset[int] | None:
-    """Los puertos TCP que un comando que pasa por este lanzador o por readonly_stdio.py declara (lo de antes del
-    primer "--"): los de --connect-tcp más los de cada --http-get (los usa el ayudante de readonly_stdio.py, no el
-    hijo). None si no declara ninguno."""
+    """The TCP ports declared by a command that goes through this launcher or readonly_stdio.py (what comes before
+    the first "--"): those of --connect-tcp plus those of each --http-get (used by the readonly_stdio.py helper,
+    not the child). None if it declares none."""
     opts = list(argv)
     if "--" in opts:
         opts = opts[:opts.index("--")]
@@ -390,31 +393,31 @@ def child_env(policy: Policy, environ: Mapping[str, str]) -> dict[str, str]:
 # ------------------------------------------------------------------------------------------------ kernel
 
 class _RulesetAttr(ctypes.Structure):
-    # struct landlock_ruleset_attr: tres __u64 (scoped desde ABI 6; un kernel viejo acepta la cola en cero).
+    # struct landlock_ruleset_attr: three __u64 (scoped since ABI 6; an old kernel accepts a zeroed tail).
     _fields_ = [("handled_access_fs", ctypes.c_uint64), ("handled_access_net", ctypes.c_uint64),
                 ("scoped", ctypes.c_uint64)]
 
 
 def _path_beneath_attr(allowed_access: int, parent_fd: int) -> ctypes.Array[ctypes.c_char]:
-    # struct landlock_path_beneath_attr (packed): __u64 + __s32, 12 bytes, sin relleno (struct, no _pack_ de ctypes).
+    # struct landlock_path_beneath_attr (packed): __u64 + __s32, 12 bytes, no padding (struct, not ctypes _pack_).
     return ctypes.create_string_buffer(struct.pack("=Qi", allowed_access, parent_fd), 12)
 
 
 class _NetPortAttr(ctypes.Structure):
-    # struct landlock_net_port_attr (packed): dos __u64, 16 bytes, sin relleno.
+    # struct landlock_net_port_attr (packed): two __u64, 16 bytes, no padding.
     _fields_ = [("allowed_access", ctypes.c_uint64), ("port", ctypes.c_uint64)]
 
 
 def _libc() -> ctypes.CDLL:
     if platform.machine() not in ("x86_64", "aarch64"):
-        raise LandlockError(f"arquitectura no soportada: {platform.machine()}")
+        raise LandlockError(f"unsupported architecture: {platform.machine()}")
     libc = ctypes.CDLL(None, use_errno=True)
     libc.syscall.restype = ctypes.c_long
     return libc
 
 
 def abi() -> int:
-    """Versión del ABI de Landlock (<= 0: no disponible)."""
+    """Landlock ABI version (<= 0: not available)."""
     try:
         libc = _libc()
     except (LandlockError, OSError):
@@ -442,7 +445,7 @@ def single_threaded() -> bool:
 
 
 def _open_rules(policy: Policy) -> list[tuple[int, int]]:
-    """(fd O_PATH, derechos) por regla de archivos. Una ruta opcional que no existe se omite; una obligatoria falla."""
+    """(O_PATH fd, rights) per file rule. A missing optional path is skipped; a missing required one fails."""
     rules: list[tuple[int, int]] = []
     try:
         for kind, values in (("read", policy.read), ("write", policy.write)):
@@ -454,13 +457,13 @@ def _open_rules(policy: Policy) -> list[tuple[int, int]]:
                 except FileNotFoundError:
                     if optional:
                         continue
-                    raise LandlockError(f"--{kind}: no existe: {path}") from None
+                    raise LandlockError(f"--{kind}: does not exist: {path}") from None
                 except OSError as exc:
-                    raise LandlockError(f"--{kind}: no se puede abrir {path} (errno={exc.errno})") from None
+                    raise LandlockError(f"--{kind}: cannot open {path} (errno={exc.errno})") from None
                 is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
                 if kind == "write" and is_dir:
                     os.close(fd)
-                    raise LandlockError(f"--write: solo archivos, no carpetas: {path}")
+                    raise LandlockError(f"--write: files only, not folders: {path}")
                 rights = WRITE_FILE_RIGHTS if kind == "write" else (READ_DIR_RIGHTS if is_dir else READ_FILE_RIGHTS)
                 rules.append((fd, rights))
     except BaseException:
@@ -471,14 +474,14 @@ def _open_rules(policy: Policy) -> list[tuple[int, int]]:
 
 
 def hide_allowed(hide: tuple[str, ...] | list[str]) -> list[str]:
-    """--hide: las rutas que SÍ se pueden leer, listar y ejecutar: cada hermano (que no sea symlink) de cada ruta
-    escondida y de cada carpeta que la contiene, hasta /. Lo que cuelga de ellas queda cubierto; lo escondido y esas
-    carpetas contenedoras, no. Un symlink no se permite nunca (podría apuntar a lo escondido): se llega a su destino
-    por la regla de su destino."""
-    # Por su ruta real: si una carpeta del camino es un symlink (p. ej. /home → /var/home), los hermanos que hay que
-    # permitir son los del camino real (si no, el destino quedaría permitido por la regla de un hermano).
+    """--hide: the paths that CAN be read, listed and executed: every sibling (that is not a symlink) of each hidden
+    path and of each folder that contains it, up to /. Whatever hangs under them is covered; the hidden paths and
+    those containing folders are not. A symlink is never allowed (it could point to what is hidden): its target is
+    reached through the target's own rule."""
+    # By real path: if a folder on the way is a symlink (e.g. /home → /var/home), the siblings to allow are those
+    # of the real path (otherwise the target would be allowed by a sibling's rule).
     hidden = sorted({os.path.realpath(h) for h in hide})
-    # Una ruta dentro de otra escondida ya está escondida (y su carpeta no debe listarse para permitir hermanos).
+    # A path inside another hidden one is already hidden (and its folder must not be listed to allow siblings).
     hidden = [h for h in hidden if not any(h != o and h.startswith(o.rstrip("/") + "/") for o in hidden)]
     spine: set[str] = set()
     for path in hidden:
@@ -492,7 +495,7 @@ def hide_allowed(hide: tuple[str, ...] | list[str]) -> list[str]:
         except (FileNotFoundError, NotADirectoryError):
             continue
         except OSError as exc:
-            raise LandlockError(f"--hide: no se puede listar {folder} (errno={exc.errno})") from None
+            raise LandlockError(f"--hide: cannot list {folder} (errno={exc.errno})") from None
         for name in names:
             child = os.path.join(folder, name)
             if child in spine or child in hidden or os.path.islink(child):
@@ -508,9 +511,9 @@ def _open_hide_rules(policy: Policy) -> list[tuple[int, int]]:
             try:
                 fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
             except FileNotFoundError:
-                continue                                  # desapareció entre listar y abrir: nada que permitir
+                continue                                  # gone between listing and opening: nothing to allow
             except OSError as exc:
-                raise LandlockError(f"--hide: no se puede abrir {path} (errno={exc.errno})") from None
+                raise LandlockError(f"--hide: cannot open {path} (errno={exc.errno})") from None
             mode = os.fstat(fd).st_mode
             if stat.S_ISLNK(mode):
                 os.close(fd)
@@ -526,8 +529,8 @@ def _open_hide_rules(policy: Policy) -> list[tuple[int, int]]:
 # ------------------------------------------------------------------------------------------------ seccomp
 
 def _bpf(program: list[tuple]) -> bytes:
-    """Ensambla un programa BPF clásico. Cada paso es ("label", nombre) o (código, k, salto_si, salto_si_no), con los
-    saltos como nombre de etiqueta (hacia adelante) o None (siguiente instrucción)."""
+    """Assembles a classic BPF program. Each step is ("label", name) or (code, k, jump_if_true, jump_if_false), with
+    jumps as a label name (forward only) or None (next instruction)."""
     labels: dict[str, int] = {}
     count = 0
     for step in program:
@@ -545,7 +548,7 @@ def _bpf(program: list[tuple]) -> bytes:
         for target in (jt, jf):
             offset = 0 if target is None else labels[target] - index - 1
             if not 0 <= offset <= 255:
-                raise LandlockError("filtro seccomp: salto fuera de rango")
+                raise LandlockError("seccomp filter: jump out of range")
             offsets.append(offset)
         out += struct.pack("=HBBI", code, offsets[0], offsets[1], k & 0xFFFFFFFF)
         index += 1
@@ -556,18 +559,18 @@ LD_W_ABS, JEQ, JGE, JSET, AND_K, RET_K = 0x20, 0x15, 0x35, 0x45, 0x54, 0x06
 
 
 def seccomp_program(policy: Policy, machine: str | None = None) -> bytes:
-    """El filtro de lo que Landlock no ve (ver el docstring del módulo)."""
+    """The filter for what Landlock does not see (see the module docstring)."""
     machine = machine or platform.machine()
     if machine not in SYSCALLS:
-        raise LandlockError(f"arquitectura no soportada: {machine}")
+        raise LandlockError(f"unsupported architecture: {machine}")
     nr = SYSCALLS[machine]
     prog: list[tuple] = [(LD_W_ABS, _ARCH, None, None), (JEQ, AUDIT_ARCH[machine], None, "deny"),
                          (LD_W_ABS, _NR, None, None)]
     if machine == "x86_64":
         prog.append((JGE, X32_SYSCALL_BIT, "deny", None))
-    # socketpair() con AF_UNIX se permite (asyncio lo usa). Con --no-unix-socket, socket(AF_UNIX) no, y socketpair
-    # solo SOCK_STREAM: un par de datagramas se puede re-conectar (connect()/sendto()) a cualquier socket de
-    # datagramas con ruta (journald, /dev/log), que Landlock no ve; SEQPACKET tampoco hace falta.
+    # socketpair() with AF_UNIX is allowed (asyncio uses it). With --no-unix-socket, socket(AF_UNIX) is not, and
+    # socketpair only SOCK_STREAM: a datagram pair can be re-connected (connect()/sendto()) to any pathname
+    # datagram socket (journald, /dev/log), which Landlock does not see; SEQPACKET is not needed either.
     pair = "pair" if policy.no_unix else "socket"
     prog += [(JEQ, nr["socket"], "socket", None), (JEQ, nr["socketpair"], pair, None),
              (JEQ, nr["sendto"], "flags3", None), (JEQ, nr["sendmmsg"], "flags3", None),
@@ -575,13 +578,13 @@ def seccomp_program(policy: Policy, machine: str | None = None) -> bytes:
     prog += [(JEQ, n, "deny", None) for n in IO_URING_SYSCALLS]
     if policy.no_listen:
         prog.append((JEQ, nr["listen"], "deny", None))
-    if policy.no_sysv_ipc:          # segmentos, colas y semáforos SysV de diego se alcanzan por id: nada de eso
+    if policy.no_sysv_ipc:          # diego's SysV segments, queues and semaphores are reachable by id: none of that
         prog += [(JEQ, n, "deny", None) for n in SYSV_IPC_SYSCALLS[machine]]
     if policy.no_bind:
         prog.append((JEQ, nr["bind"], "deny", None))
     prog.append((RET_K, SECCOMP_RET_ALLOW, None, None))
     if policy.no_unix:
-        # Si no es AF_UNIX, a "family" con arg0 todavía en el acumulador (lo de siempre para otras familias).
+        # If not AF_UNIX, go to "family" with arg0 still in the accumulator (the usual path for other families).
         prog += [("label", "pair"), (LD_W_ABS, _arg(0), None, None), (JEQ, AF_UNIX, None, "family"),
                  (LD_W_ABS, _arg(1), None, None), (AND_K, SOCK_TYPE_MASK, None, None),
                  (JEQ, SOCK_STREAM, "allow", "deny")]
@@ -612,14 +615,14 @@ class _SockFprog(ctypes.Structure):
 
 
 def _install_seccomp(libc: ctypes.CDLL, program: bytes) -> None:
-    """prctl(PR_SET_SECCOMP) (no la syscall seccomp: prctl está en @system-service). Exige no_new_privs."""
+    """prctl(PR_SET_SECCOMP) (not the seccomp syscall: prctl is in @system-service). Requires no_new_privs."""
     buf = ctypes.create_string_buffer(program, len(program))
     fprog = _SockFprog(len(program) // 8, ctypes.cast(buf, ctypes.c_void_p))
     if libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(fprog), 0, 0) != 0:
-        raise LandlockError(f"seccomp falló (errno={ctypes.get_errno()})")
+        raise LandlockError(f"seccomp failed (errno={ctypes.get_errno()})")
 
 
-# ------------------------------------------------------------------------------------------------ comprobación
+# ------------------------------------------------------------------------------------------------ verification
 
 def _refused(make: object) -> bool:
     try:
@@ -632,8 +635,8 @@ def _refused(make: object) -> bool:
 
 
 def _tfo_refused(port: int) -> bool:
-    """TCP Fast Open (sendto con MSG_FASTOPEN) tiene que fallar ANTES de mandar nada: EACCES (el filtro) o
-    EOPNOTSUPP (Fast Open de cliente apagado en el sistema)."""
+    """TCP Fast Open (sendto with MSG_FASTOPEN) must fail BEFORE sending anything: EACCES (the filter) or
+    EOPNOTSUPP (client Fast Open turned off system-wide)."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.setblocking(False)
         try:
@@ -647,7 +650,7 @@ def _tfo_refused(port: int) -> bool:
 
 def _io_uring_refused() -> bool:
     libc = _libc()
-    params = ctypes.create_string_buffer(120)              # struct io_uring_params, en ceros
+    params = ctypes.create_string_buffer(120)              # struct io_uring_params, zeroed
     fd = int(libc.syscall(ctypes.c_long(IO_URING_SYSCALLS[0]), ctypes.c_uint32(1), params))
     if fd >= 0:
         os.close(fd)
@@ -668,7 +671,7 @@ def _connect_refused(port: int) -> bool:
 
 
 def _pair_refused(kind: int) -> bool:
-    """socketpair(AF_UNIX, kind) tiene que fallar (con --no-unix-socket, todo lo que no sea SOCK_STREAM)."""
+    """socketpair(AF_UNIX, kind) must fail (with --no-unix-socket, anything that is not SOCK_STREAM)."""
     try:
         pair = socket.socketpair(socket.AF_UNIX, kind)
     except OSError:
@@ -679,8 +682,8 @@ def _pair_refused(kind: int) -> bool:
 
 
 def sysv_call(name: str) -> None:
-    """shmget, semget o msgctl con argumentos inválidos: sin el filtro dan EINVAL y nunca crean ni tocan nada; con
-    él, EACCES (seccomp niega antes de mirar los argumentos). OSError con el errno."""
+    """shmget, semget or msgctl with invalid arguments: without the filter they give EINVAL and never create or touch
+    anything; with it, EACCES (seccomp denies before looking at the arguments). OSError with the errno."""
     args = {"shmget": (IPC_PRIVATE, 0, 0o600), "semget": (IPC_PRIVATE, -1, 0o600), "msgctl": (-1, IPC_STAT, 0)}[name]
     libc = _libc()
     if int(libc.syscall(ctypes.c_long(SYSCALLS[platform.machine()][name]), *map(ctypes.c_long, args))) == -1:
@@ -689,7 +692,7 @@ def sysv_call(name: str) -> None:
 
 
 def abstract_bind() -> None:
-    """bind() de un extremo de socketpair STREAM a un nombre abstracto al azar (si funcionara, se suelta al cerrar)."""
+    """bind() of one end of a STREAM socketpair to a random abstract name (if it worked, it is released on close)."""
     first, second = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         first.bind(b"\0diego-os-probe-" + os.urandom(8).hex().encode("ascii"))
@@ -699,7 +702,7 @@ def abstract_bind() -> None:
 
 
 def _denied(action: object) -> bool:
-    """`action` tiene que fallar con EACCES (cualquier otro resultado: sigue abierto)."""
+    """`action` must fail with EACCES (any other result: still open)."""
     try:
         action()  # type: ignore[operator]
     except PermissionError:
@@ -726,9 +729,9 @@ def _hidden_unreadable(path: str) -> bool:
 
 
 def verify(policy: Policy, *, probe_port: int | None = None, probe_ports: Iterable[int] = ()) -> None:
-    """Comprueba en ESTE proceso que lo pedido está en efecto; LandlockError con lo que quedó abierto. Nada sale de
-    la máquina: los intentos van a 127.0.0.1 y se niegan antes de mandar un paquete. probe_ports: además, connect()
-    a CADA uno tiene que dar EACCES (los puertos de prueba del gateway: los que una capa de fuera sí permite)."""
+    """Checks in THIS process that what was asked is in effect; LandlockError listing what was left open. Nothing
+    leaves the machine: the attempts go to 127.0.0.1 and are denied before a packet is sent. probe_ports: also,
+    connect() to EACH of them must give EACCES (the gateway's probe ports: those an outer layer does allow)."""
     problems: list[str] = []
     if policy.tcp:
         port = probe_port if probe_port is not None else next(
@@ -786,38 +789,38 @@ def verify(policy: Policy, *, probe_port: int | None = None, probe_ports: Iterab
         if not _hidden_unreadable(path):
             problems.append(f"hide {path}")
     if problems:
-        raise LandlockError("sigue abierto: " + ", ".join(problems))
+        raise LandlockError("still open: " + ", ".join(problems))
 
 
 def restrict(policy: Policy, *, probe_ports: Iterable[int] = ()) -> int:
-    """Aplica la política al proceso actual (y a todo lo que lance después) y la comprueba (verify, con probe_ports).
-    Devuelve el ABI. LandlockError si no se puede aplicar COMPLETA o si algo sigue abierto (nada a medias: o se
-    aplica todo o el proceso no debe seguir)."""
+    """Applies the policy to the current process (and to everything it launches later) and checks it (verify, with
+    probe_ports). Returns the ABI. LandlockError if it cannot be applied IN FULL or if something is still open
+    (nothing halfway: either everything is applied or the process must not continue)."""
     if policy.empty:
-        raise LandlockError("política vacía")
+        raise LandlockError("empty policy")
     if policy.hide and policy.filesystem:
-        raise LandlockError("--hide no se combina con --read/--write")
+        raise LandlockError("--hide cannot be combined with --read/--write")
     libc = _libc()
     version = int(libc.syscall(SYS_LANDLOCK_CREATE_RULESET, None, ctypes.c_size_t(0),
                                ctypes.c_uint32(LANDLOCK_CREATE_RULESET_VERSION)))
     if version < 1:
-        raise LandlockError(f"Landlock no disponible (abi={version}, errno={ctypes.get_errno()})")
+        raise LandlockError(f"Landlock not available (abi={version}, errno={ctypes.get_errno()})")
     net = (NET_CONNECT_TCP if policy.connect is not None else 0) | (NET_BIND_TCP if policy.bind is not None else 0)
     if net and version < 4:
-        raise LandlockError(f"Landlock de red no disponible (abi={version})")
+        raise LandlockError(f"network Landlock not available (abi={version})")
     scoped = SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL if policy.scope else 0
     if scoped and version < 6:
-        raise LandlockError(f"Landlock scope no disponible (abi={version})")
+        raise LandlockError(f"Landlock scope not available (abi={version})")
     if not single_threaded():
-        raise LandlockError("el proceso tiene más de un hilo: Landlock solo restringiría a este")
+        raise LandlockError("the process has more than one thread: Landlock would only restrict this one")
     program = seccomp_program(policy) if policy.seccomp else b""
     fs_mask = handled_fs(version) if policy.filesystem else (HIDE_RIGHTS if policy.hide else 0)
     attr = _RulesetAttr(fs_mask, net, scoped)
-    # Sin scope, el tamaño de siempre (16): mismo comportamiento que antes para tailscaled.
+    # Without scope, the usual size (16): same behavior as before for tailscaled.
     size = ctypes.sizeof(attr) if scoped else 16
-    if not (fs_mask or net or scoped):                    # solo seccomp (p. ej. --no-udp sin nada más)
+    if not (fs_mask or net or scoped):                    # seccomp only (e.g. --no-udp and nothing else)
         if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-            raise LandlockError(f"PR_SET_NO_NEW_PRIVS falló (errno={ctypes.get_errno()})")
+            raise LandlockError(f"PR_SET_NO_NEW_PRIVS failed (errno={ctypes.get_errno()})")
         _install_seccomp(libc, program)
         verify(policy, probe_ports=probe_ports)
         return version
@@ -826,23 +829,23 @@ def restrict(policy: Policy, *, probe_ports: Iterable[int] = ()) -> int:
         fd = int(libc.syscall(SYS_LANDLOCK_CREATE_RULESET, ctypes.byref(attr), ctypes.c_size_t(size),
                               ctypes.c_uint32(0)))
         if fd < 0:
-            raise LandlockError(f"landlock_create_ruleset falló (errno={ctypes.get_errno()})")
+            raise LandlockError(f"landlock_create_ruleset failed (errno={ctypes.get_errno()})")
         try:
             for rule_fd, rights in rules:
                 beneath = _path_beneath_attr(rights & fs_mask, rule_fd)
                 if libc.syscall(SYS_LANDLOCK_ADD_RULE, ctypes.c_int(fd), ctypes.c_int(LANDLOCK_RULE_PATH_BENEATH),
                                 beneath, ctypes.c_uint32(0)) != 0:
-                    raise LandlockError(f"landlock_add_rule(ruta) falló (errno={ctypes.get_errno()})")
+                    raise LandlockError(f"landlock_add_rule(path) failed (errno={ctypes.get_errno()})")
             for access, ports in ((NET_CONNECT_TCP, policy.connect), (NET_BIND_TCP, policy.bind)):
                 for port in sorted(ports or ()):
                     rule = _NetPortAttr(access, port)
                     if libc.syscall(SYS_LANDLOCK_ADD_RULE, ctypes.c_int(fd), ctypes.c_int(LANDLOCK_RULE_NET_PORT),
                                     ctypes.byref(rule), ctypes.c_uint32(0)) != 0:
-                        raise LandlockError(f"landlock_add_rule({port}) falló (errno={ctypes.get_errno()})")
+                        raise LandlockError(f"landlock_add_rule({port}) failed (errno={ctypes.get_errno()})")
             if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-                raise LandlockError(f"PR_SET_NO_NEW_PRIVS falló (errno={ctypes.get_errno()})")
+                raise LandlockError(f"PR_SET_NO_NEW_PRIVS failed (errno={ctypes.get_errno()})")
             if libc.syscall(SYS_LANDLOCK_RESTRICT_SELF, ctypes.c_int(fd), ctypes.c_uint32(0)) != 0:
-                raise LandlockError(f"landlock_restrict_self falló (errno={ctypes.get_errno()})")
+                raise LandlockError(f"landlock_restrict_self failed (errno={ctypes.get_errno()})")
         finally:
             os.close(fd)
     finally:
@@ -854,23 +857,23 @@ def restrict(policy: Policy, *, probe_ports: Iterable[int] = ()) -> int:
     return version
 
 
-# ------------------------------------------------------------------------------------------------ atestación
+# ------------------------------------------------------------------------------------------------ attestation
 
 ATTEST_FD_ENV = "DIEGO_OS_ATTEST_FD"
 ATTEST_NONCE_ENV = "DIEGO_OS_ATTEST_NONCE"
 ATTEST_CANARY_ENV = "DIEGO_OS_ATTEST_CANARY"
 ATTEST_PROBE_PORTS_ENV = "DIEGO_OS_ATTEST_PROBE_PORTS"
 ATTEST_ENV = (ATTEST_FD_ENV, ATTEST_NONCE_ENV, ATTEST_CANARY_ENV, ATTEST_PROBE_PORTS_ENV)
-# v2: con los puertos de prueba del gateway (un intento por puerto) y los socketpair de --no-unix-socket. v1: un
-# gateway anterior (sin DIEGO_OS_ATTEST_PROBE_PORTS): el reporte de siempre, para no romperlo mientras se despliega.
+# v2: with the gateway's probe ports (one attempt per port) and the --no-unix-socket socketpairs. v1: an older
+# gateway (without DIEGO_OS_ATTEST_PROBE_PORTS): the classic report, so it does not break during a rollout.
 REPORT_VERSION = 2
 LEGACY_REPORT_VERSION = 1
 MAX_REPORT_BYTES = 64 * 1024
 MAX_PROBE_PORTS = 16
-# El archivo que el intento O_CREAT|O_EXCL trataría de crear: junto al canario (el gateway revisa que no exista).
+# The file the O_CREAT|O_EXCL attempt would try to create: next to the canary (the gateway checks it does not exist).
 PROBE_SUFFIX = ".probe"
-# Lo que cada intento debe recibir ("tcp_connect:<puerto>" usa la fila "tcp_connect"). El gateway tiene SU propia
-# tabla (gateway/attest.py); una prueba las compara.
+# What each attempt must get ("tcp_connect:<port>" uses the "tcp_connect" row). The gateway has ITS own
+# table (gateway/attest.py); a test compares them.
 PROBE_DENIALS = {"tcp_connect": ("EACCES",), "canary_read": ("EACCES",), "canary_append": ("EACCES",),
                  "sibling_create": ("EACCES",), "unix_socket": ("EACCES",), "unix_dgram_pair": ("EACCES",),
                  "unix_seqpacket_pair": ("EACCES",), "sysv_shm": ("EACCES",), "sysv_sem": ("EACCES",),
@@ -881,7 +884,7 @@ _PORT = re.compile(r"[1-9][0-9]{0,4}")
 
 
 def policy_json(policy: Policy) -> dict[str, object]:
-    """La política como la compara el gateway (lo declarado, no lo que existía: una ruta "-" sigue con su "-")."""
+    """The policy as the gateway compares it (what was declared, not what existed: a "-" path keeps its "-")."""
     return {"connect": sorted(policy.connect) if policy.connect is not None else None,
             "bind": sorted(policy.bind) if policy.bind is not None else None,
             "scope": policy.scope, "no_udp": policy.no_udp, "no_unix": policy.no_unix, "no_dbus": policy.no_dbus,
@@ -893,39 +896,40 @@ def _errno_name(exc: OSError) -> str:
 
 
 def _attempt(action: object) -> str:
-    """El errno con que falló `action` (EACCES, EPERM…), ALLOWED si funcionó, ERROR si falló de otra forma."""
+    """The errno `action` failed with (EACCES, EPERM...), ALLOWED if it worked, ERROR if it failed some other way."""
     try:
         action()  # type: ignore[operator]
     except OSError as exc:
         return _errno_name(exc)
-    except Exception:  # noqa: BLE001 - cualquier otra cosa tampoco es una negación esperada
+    except Exception:  # noqa: BLE001 - anything else is not an expected denial either
         return "ERROR"
     return ALLOWED
 
 
 def parse_probe_ports(text: str, policy: Policy) -> tuple[int, ...]:
-    """DIEGO_OS_ATTEST_PROBE_PORTS: "P1,P2,…" (solo dígitos y comas, sin ceros a la izquierda), 1-16 puertos de
-    1-65535 sin repetir y ninguno permitido por la política. Si no, PolicyError (quien llama sale con 78)."""
+    """DIEGO_OS_ATTEST_PROBE_PORTS: "P1,P2,..." (digits and commas only, no leading zeros), 1-16 ports in
+    1-65535, no repeats and none allowed by the policy. Otherwise PolicyError (the caller exits with 78)."""
     parts = text.split(",") if len(text) <= 6 * MAX_PROBE_PORTS else []
     if not 0 < len(parts) <= MAX_PROBE_PORTS or not all(_PORT.fullmatch(p) for p in parts):
-        raise PolicyError("--attest: puertos de prueba inválidos")
+        raise PolicyError("--attest: invalid probe ports")
     ports = tuple(int(p) for p in parts)
     if any(p > 65535 for p in ports) or len(set(ports)) != len(ports) or set(ports) & set(policy.connect or ()):
-        raise PolicyError("--attest: puertos de prueba inválidos")
+        raise PolicyError("--attest: invalid probe ports")
     return ports
 
 
 def helper_probe_ports(ports: tuple[int, ...] | None, helper: Policy) -> tuple[int, ...] | None:
-    """Los puertos de prueba del ayudante de --http-get: los del hijo menos los que el ayudante sí puede usar."""
+    """The probe ports of the --http-get helper: the child's, minus those the helper is allowed to use."""
     if ports is None:
         return None
     return tuple(p for p in ports if p not in (helper.connect or ()))
 
 
 def attest_probes(policy: Policy, canary: str | None, probe_ports: tuple[int, ...] | None = None) -> dict[str, str]:
-    """Intentos que la política debe negar, en ESTE proceso (ya restringido). Nada sale de la máquina (127.0.0.1) y
-    nada se lee ni se escribe aunque se pudiera: solo se abre y se cierra. probe_ports None = reporte v1 (gateway
-    anterior): un solo intento TCP ("tcp_connect") y sin los de v2 (socketpair, SysV IPC, abstract_bind)."""
+    """Attempts the policy must deny, in THIS process (already restricted). Nothing leaves the machine (127.0.0.1)
+    and nothing is read or written even if it could be: it only opens and closes. probe_ports None = v1 report
+    (older gateway): a single TCP attempt ("tcp_connect") and none of the v2 ones (socketpair, SysV IPC,
+    abstract_bind)."""
     probes: dict[str, str] = {}
 
     def tcp(port: int) -> None:
@@ -965,7 +969,7 @@ def attest_probes(policy: Policy, canary: str | None, probe_ports: tuple[int, ..
     if policy.no_bind and probe_ports is not None:
         probes["abstract_bind"] = _attempt(abstract_bind)
     if policy.scope:
-        probes["scope_signal"] = _attempt(lambda: os.kill(os.getppid(), 0))   # 0: solo revisa el permiso
+        probes["scope_signal"] = _attempt(lambda: os.kill(os.getppid(), 0))   # 0: only checks the permission
     return probes
 
 
@@ -975,7 +979,7 @@ def probes_ok(probes: Mapping[str, str]) -> bool:
 
 
 class AttestChannel:
-    """El descriptor, el nonce, el canario y los puertos de prueba que el gateway pasó por entorno (--attest)."""
+    """The descriptor, nonce, canary and probe ports the gateway passed through the environment (--attest)."""
 
     def __init__(self, fd: int, nonce: str, canary: str, probe_ports: tuple[int, ...] | None = None):
         self.fd, self.nonce, self.canary, self.probe_ports = fd, nonce, canary, probe_ports
@@ -986,24 +990,24 @@ class AttestChannel:
 
     @classmethod
     def from_environ(cls, environ: MutableMapping[str, str], policy: Policy | None = None) -> AttestChannel:
-        """Quita las variables del entorno (no llegan al proyecto ni a lo que ejecute) y las valida. Falta alguna
-        de las tres primeras o algo no sirve → PolicyError (quien llama sale con 78: falla cerrado). Sin
-        DIEGO_OS_ATTEST_PROBE_PORTS: reporte v1 (un gateway anterior)."""
+        """Removes the variables from the environment (they reach neither the project nor whatever it runs) and
+        validates them. One of the first three missing or anything invalid → PolicyError (the caller exits with
+        78: fails closed). Without DIEGO_OS_ATTEST_PROBE_PORTS: v1 report (an older gateway)."""
         fd_text, nonce, canary, ports_text = (environ.pop(name, None) for name in ATTEST_ENV)
         if fd_text is None or nonce is None or canary is None:
-            raise PolicyError("--attest sin el canal del gateway")
+            raise PolicyError("--attest without the gateway channel")
         probe_ports = parse_probe_ports(ports_text, policy or Policy()) if ports_text is not None else None
         if not fd_text.isdigit() or len(fd_text) > 6 or int(fd_text) < 3:
-            raise PolicyError("--attest: descriptor inválido")
+            raise PolicyError("--attest: invalid descriptor")
         if not _NONCE.fullmatch(nonce) or not os.path.isabs(canary) or os.path.normpath(canary) != canary:
-            raise PolicyError("--attest: nonce o canario inválidos")
+            raise PolicyError("--attest: invalid nonce or canary")
         fd = int(fd_text)
         try:
             if not stat.S_ISFIFO(os.fstat(fd).st_mode):
-                raise PolicyError("--attest: el descriptor no es un pipe")
-            os.set_inheritable(fd, False)                  # nada que se ejecute después lo hereda
+                raise PolicyError("--attest: the descriptor is not a pipe")
+            os.set_inheritable(fd, False)                  # nothing executed later inherits it
         except OSError:
-            raise PolicyError("--attest: descriptor inválido") from None
+            raise PolicyError("--attest: invalid descriptor") from None
         return cls(fd, nonce, canary, probe_ports)
 
     def _send(self, body: Mapping[str, object]) -> None:
@@ -1014,7 +1018,7 @@ class AttestChannel:
                                 "error": "ReportTooLarge"}) + "\n").encode("ascii")
         fd, self.fd = self.fd, -1
         if fd < 0:
-            raise OSError(errno.EBADF, "reporte ya enviado")
+            raise OSError(errno.EBADF, "report already sent")
         try:
             view = memoryview(data)
             while view:
@@ -1024,15 +1028,15 @@ class AttestChannel:
 
     def report(self, abi: int, policy: Policy, probes: Mapping[str, str],
                helper: Mapping[str, object] | None = None, extra: Mapping[str, object] | None = None) -> None:
-        """extra: opciones del lanzador que no son de Landlock pero el gateway compara (readonly_stdio.py: --venv,
-        --prefetch-secret-tool); van dentro de "policy" solo si están (sin ellas, la política de siempre)."""
+        """extra: launcher options that are not Landlock but the gateway compares (readonly_stdio.py: --venv,
+        --prefetch-secret-tool); they go inside "policy" only if present (without them, the classic policy)."""
         ok = probes_ok(probes) and (helper is None or helper.get("ok") is True)
         self._send({"abi": abi, "policy": {**policy_json(policy), **(extra or {})}, "probes": dict(probes),
                     "helper": dict(helper) if helper is not None else None, "ok": ok})
 
     def fail(self, exc: BaseException) -> None:
-        """Solo la CLASE del error (los mensajes traen rutas); el gateway la muestra solo si es de su lista cerrada
-        (las que pueden salir de aquí y de readonly_stdio.py)."""
+        """Only the error CLASS (messages carry paths); the gateway shows it only if it is on its closed list
+        (the ones that can come from here and from readonly_stdio.py)."""
         try:
             self._send({"ok": False, "error": type(exc).__name__})
         except OSError:
@@ -1055,10 +1059,10 @@ def main(argv: list[str]) -> None:
         if policy.empty:
             raise PolicyError(USAGE)
         if not cmd or not os.path.isabs(cmd[0]):
-            raise PolicyError("el programa debe ir con ruta absoluta")
+            raise PolicyError("the program must be given as an absolute path")
         if attest:
             channel = AttestChannel.from_environ(os.environ, policy)
-        for name in ATTEST_ENV:                             # sin --attest tampoco pasan al programa
+        for name in ATTEST_ENV:                             # without --attest they do not reach the program either
             os.environ.pop(name, None)
         version = restrict(policy, probe_ports=channel.probe_ports or () if channel is not None else ())
     except (PolicyError, LandlockError) as exc:
@@ -1069,11 +1073,11 @@ def main(argv: list[str]) -> None:
         try:
             channel.report(version, policy, attest_probes(policy, channel.canary, channel.probe_ports))
         except OSError:
-            _die("--attest: no se pudo entregar el reporte")
+            _die("--attest: could not deliver the report")
     try:
         os.execve(cmd[0], cmd, child_env(policy, os.environ))
     except OSError as exc:
-        _die(f"no se pudo ejecutar {cmd[0]} (errno={exc.errno})")
+        _die(f"could not execute {cmd[0]} (errno={exc.errno})")
 
 
 if __name__ == "__main__":

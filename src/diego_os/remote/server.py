@@ -1,47 +1,47 @@
-"""MCP remoto de Diego OS para claude.ai: reemplaza a los conectores "Hermes MCP" y "Proton MCP".
+"""Diego OS remote MCP for claude.ai: replaces the "Hermes MCP" and "Proton MCP" connectors.
 
-Misma forma que hermes-mcp/proton-mcp (un proceso, dos puertos, ambos en 127.0.0.1), endurecida:
+Same shape as hermes-mcp/proton-mcp (one process, two ports, both on 127.0.0.1), hardened:
 
-- Puerto público (server.port, 18799): MCP por streamable HTTP + OAuth 2.1 (remote/oauth.py) + /pending + /health.
-  Lo publica Tailscale Funnel en un nodo propio (TLS termina en ese nodo). Nada más es accesible sin token.
-- Puerto de aprobaciones (consent.port, 18798): remote/consent.py, publicado SOLO con `tailscale serve` (tailnet).
-  Las solicitudes pendientes viven en memoria: los dos puertos tienen que estar en el mismo proceso.
+- Public port (server.port, 18799): MCP over streamable HTTP + OAuth 2.1 (remote/oauth.py) + /pending + /health.
+  Published by Tailscale Funnel on its own node (TLS terminates on that node). Nothing else is reachable without a
+  token.
+- Approval port (consent.port, 18798): remote/consent.py, published ONLY with `tailscale serve` (tailnet).
+  Pending requests live in memory: both ports must be in the same process.
 
-Herramientas: las 8 nativas (rol dos_reader, solo lectura) y el gateway filtrado por la allowlist de namespaces de
-deploy/remote.toml, publicado como <namespace>__<herramienta> (claude.ai no acepta puntos). Ninguna escritura
-existe por aquí: la regla de publicación del gateway sigue igual.
+Tools: the 8 native ones (dos_reader role, read-only) and the gateway filtered by the namespace allowlist in
+deploy/remote.toml, published as <namespace>__<tool> (claude.ai does not accept dots). No write exists here: the
+gateway's publication rule stays the same.
 
-Registros que nadie más puede leer:
-- Una sola bitácora SELLADA con age (<state_dir>/remote-audit.sealed) hacia llaves públicas cuya privada no está
-  en este servidor, FIJADAS por huella (server.audit_recipient_sha256): eventos OAuth (registro, aprobación,
-  emisión, reuso, revocación), cada llamada a herramienta (herramienta, resultado, duración, prefijo de 8
-  caracteres del client_id) y los límites alcanzados. Nunca argumentos, resultados, tokens, códigos ni query
-  strings. Sin destinatarios válidos y fijados NO arranca.
-- AuditSink coalesce lo que genera el tráfico sin autenticar (COALESCED_EVENTS: el primero por evento, motivo y,
-  si aplica, cliente autenticado, por ventana de 60 s, más UN registro audit.coalesced con la cuenta): nadie de
-  internet multiplica los sellos. Lo que cambia la seguridad de un cliente aprobado o autenticado (emitir,
-  refrescar, revocar, aprobar, rechazar, reuso) se sella uno por uno y dentro de la transacción del almacén.
-- Ningún `age` corre en el loop de eventos: el proveedor OAuth corre almacén + sello en hilos, igual que la página
-  de aprobación, /pending, los límites y la revisión de la bitácora antes de cada llamada.
-- Ningún log en claro con datos: access log apagado; nada de mcp/uvicorn por debajo de WARNING; y de terceros solo
-  sale nivel, logger, función:línea y la clase de la excepción (sus mensajes y tracebacks podrían traer argumentos,
-  resultados o query strings). El almacén OAuth guarda solo hashes de códigos y tokens.
+Records nobody else can read:
+- One audit log SEALED with age (<state_dir>/remote-audit.sealed) to public keys whose private key is not on this
+  server, PINNED by fingerprint (server.audit_recipient_sha256): OAuth events (registration, approval, issuance,
+  reuse, revocation), every tool call (tool, result, duration, 8-character client_id prefix) and the limits hit.
+  Never arguments, results, tokens, codes or query strings. Without valid, pinned recipients it does NOT start.
+- AuditSink coalesces what unauthenticated traffic generates (COALESCED_EVENTS: the first per event, reason and,
+  when it applies, authenticated client, per 60 s window, plus ONE audit.coalesced record with the count): nobody
+  on the internet can multiply the seals. What changes the security of an approved or authenticated client (issue,
+  refresh, revoke, approve, deny, reuse) is sealed one by one and inside the store transaction.
+- No `age` runs on the event loop: the OAuth provider runs store + seal in threads, as do the approval page,
+  /pending, the limits and the audit log check before every call.
+- No clear-text log with data: access log off; nothing from mcp/uvicorn below WARNING; and from third parties only
+  level, logger, function:line and the exception class come out (their messages and tracebacks could carry
+  arguments, results or query strings). The OAuth store keeps only hashes of codes and tokens.
 
-Puerto público, además del SDK:
-- cabeceras de seguridad en toda respuesta; Host exacto (421);
-- cuerpo solo en POST a las rutas que lo usan (el resto se rechaza sin leerlo), máximo 256 KiB también en chunked
-  (413) y entero en BODY_TIMEOUT_SECONDS (408). Toda respuesta de rechazo cierra la conexión (Connection: close):
-  un cliente lento no retiene un lugar de limit_concurrency;
-- límites (429): /register global; /authorize, /token y /revoke por cliente registrado (y autenticado en /token y
-  /revoke) más UNA ventana compartida para los anónimos o desconocidos; /pending por navegador que espera (su
-  cookie) más una compartida. Así nadie de internet puede agotar el refresh del conector ya conectado;
-- límite de llamadas por cliente OAuth (error JSON-RPC);
-- plazo para las cabeceras (HEADER_TIMEOUT_SECONDS) en los dos puertos: una conexión que no completa las cabeceras
-  de su petición en 10 s se cierra (al abrirla y en cada reuso keep-alive). Sin esto, uvicorn esperaba para
-  siempre a quien manda las cabeceras byte por byte (o nada);
-- sesiones MCP acotadas (SessionGuard): solo un `initialize` crea sesión, a lo más MAX_SESSIONS_PER_CLIENT por
-  cliente y MAX_SESSIONS en total (se cierra la más vieja) y expiran tras SESSION_IDLE_SECONDS sin uso;
-- protección DNS-rebinding del SDK con el host público y 127.0.0.1/localhost:<puerto>.
+Public port, on top of the SDK:
+- security headers on every response; exact Host (421);
+- a body only on POST to the routes that use one (the rest is refused without reading it), at most 256 KiB, also
+  when chunked (413), and complete within BODY_TIMEOUT_SECONDS (408). Every refusal closes the connection
+  (Connection: close): a slow client does not hold a limit_concurrency slot;
+- limits (429): /register global; /authorize, /token and /revoke per registered client (and authenticated on
+  /token and /revoke) plus ONE shared window for anonymous or unknown callers; /pending per waiting browser (its
+  cookie) plus a shared one. This way nobody on the internet can exhaust the refresh of the connected connector;
+- per-OAuth-client call limit (JSON-RPC error);
+- header deadline (HEADER_TIMEOUT_SECONDS) on both ports: a connection that does not complete its request headers
+  in 10 s is closed (when opened and on every keep-alive reuse). Without this, uvicorn waited forever for anyone
+  sending headers byte by byte (or nothing);
+- bounded MCP sessions (SessionGuard): only an `initialize` creates a session, at most MAX_SESSIONS_PER_CLIENT per
+  client and MAX_SESSIONS in total (the oldest is closed), and they expire after SESSION_IDLE_SECONDS unused;
+- the SDK's DNS-rebinding protection with the public host and 127.0.0.1/localhost:<port>.
 """
 
 from __future__ import annotations
@@ -108,7 +108,7 @@ from .settings import RemoteConfig, RemoteConfigError
 
 LOG = logging.getLogger("diego_os.remote")
 PRODUCT = "Diego OS MCP"
-EXIT_CONFIG = 78  # EX_CONFIG: el unit no reintenta (RestartPreventExitStatus=78)
+EXIT_CONFIG = 78  # EX_CONFIG: the unit does not retry (RestartPreventExitStatus=78)
 PUBLIC_HEADERS = {
     "Strict-Transport-Security": "max-age=31536000",
     "X-Content-Type-Options": "nosniff",
@@ -116,66 +116,67 @@ PUBLIC_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
 }
-# Endpoints sin autenticación con límite propio (cada uno su ventana; adentro, una llave por cliente).
+# Unauthenticated endpoints with their own limit (each its own window; inside, one key per client).
 OAUTH_LIMITED = {"/register": "register", "/authorize": "authorize", "/token": "token", "/revoke": "revoke"}
 PENDING_PATH = "/pending"
-# Únicas rutas del puerto público que aceptan cuerpo (POST). Cualquier otro cuerpo se rechaza sin leerlo.
+# The only public-port routes that accept a body (POST). Any other body is refused without reading it.
 PUBLIC_BODY_PATHS = frozenset({"/register", "/authorize", "/token", "/revoke", "/mcp"})
 CONSENT_BODY_PATHS = frozenset({"/decide"})
 CONSENT_MAX_BODY = 8 * 1024
 BODYLESS_METHODS = frozenset({"GET", "HEAD", "DELETE", "OPTIONS"})
-# Todo el cuerpo (≤ 256 KiB) en 5 s: claude.ai manda unos pocos KiB; quien gotea no retiene la conexión.
+# The whole body (<= 256 KiB) within 5 s: claude.ai sends a few KiB; a trickling client does not hold the connection.
 BODY_TIMEOUT_SECONDS = 5.0
 CLOSE = {"Connection": "close"}
-# Sesiones MCP (streamable HTTP con estado, como hermes-mcp/proton-mcp con claude.ai).
+# MCP sessions (stateful streamable HTTP, like hermes-mcp/proton-mcp with claude.ai).
 SESSION_IDLE_SECONDS = 1800
 MAX_SESSIONS_PER_CLIENT = 8
 MAX_SESSIONS = 64
-# Conexiones simultáneas por puerto (uvicorn cuenta también las que siguen mandando cuerpo). MemoryMax acota el resto.
+# Concurrent connections per port (uvicorn also counts those still sending a body). MemoryMax bounds the rest.
 PUBLIC_CONCURRENCY = 512
 CONSENT_CONCURRENCY = 32
 PREWARM_DELAY_SECONDS = 1.0
-# Cabeceras completas de cada petición en 10 s (al abrir la conexión y en cada reuso keep-alive).
+# Each request's complete headers within 10 s (when the connection opens and on every keep-alive reuse).
 HEADER_TIMEOUT_SECONDS = 10.0
-# Eventos sin autenticación que se coalescen (ver AuditSink). Lo demás se sella uno por uno.
+# Unauthenticated events that get coalesced (see AuditSink). Everything else is sealed one by one.
 COALESCED_EVENTS = frozenset({
     "oauth.consent_pending", "oauth.consent_superseded", "oauth.consent_expired", "oauth.register",
     "oauth.register_rejected", "oauth.client_evicted", "oauth.authorize_rejected", "oauth.consent_refused",
     "remote.rate_limited"})
-# De estos, los que llevan el cliente en la llave (solo clientes registrados o autenticados: tool_calls, /token y
-# /revoke con secreto, /authorize de un cliente registrado). El resto, una llave "anónima" por evento y motivo.
+# Of these, the ones that carry the client in the key (only registered or authenticated clients: tool_calls, /token
+# and /revoke with a secret, /authorize from a registered client). The rest get one "anonymous" key per event and
+# reason.
 CLIENT_KEYED_EVENTS = frozenset({"remote.rate_limited"})
 COALESCE_WINDOW_SECONDS = 60.0
 AUDIT_SWEEP_SECONDS = 15.0
 
 
 class StartupError(RuntimeError):
-    """El servicio no debe arrancar. El mensaje trae motivos cortos, nunca secretos."""
+    """The service must not start. The message carries short reasons, never secrets."""
 
 
 class AuditUnavailable(RuntimeError):
-    """Un evento OAuth no se pudo sellar: la operación falla (fail closed)."""
+    """An OAuth event could not be sealed: the operation fails (fail closed)."""
 
 
 # ------------------------------------------------------------------------------------------------ logging
 
 class RedactingFormatter(logging.Formatter):
-    """Una línea por registro. De terceros (mcp, uvicorn, starlette…) NUNCA el mensaje ni el traceback: podrían
-    traer argumentos, resultados, encabezados o query strings. Solo nivel, logger, función:línea y la clase de la
-    excepción. Los mensajes propios (diego_os.remote) son textos fijos con motivos cortos."""
+    """One line per record. From third parties (mcp, uvicorn, starlette…) NEVER the message or the traceback: they
+    could carry arguments, results, headers or query strings. Only level, logger, function:line and the exception
+    class. Own messages (diego_os.remote) are fixed texts with short reasons."""
 
     def format(self, record: logging.LogRecord) -> str:
         own = record.name == LOG.name or record.name.startswith(LOG.name + ".")
         text = record.getMessage() if own else "(message withheld)"
-        text = " ".join(text.split())  # una sola línea en el journal
+        text = " ".join(text.split())  # a single line in the journal
         exc = record.exc_info[0].__name__ if record.exc_info and record.exc_info[0] else ""
         return (f"{record.levelname} {record.name} {record.funcName}:{record.lineno} {text}"
                 + (f" [{exc}]" if exc else ""))
 
 
 def configure_logging(stream: Any = None) -> logging.Handler:
-    """Raíz en WARNING con el formateador que omite mensajes de terceros; access log de uvicorn apagado; los
-    avisos de Python pasan por el mismo filtro. Devuelve el handler (los tests lo usan)."""
+    """Root at WARNING with the formatter that withholds third-party messages; uvicorn access log off; Python
+    warnings go through the same filter. Returns the handler (the tests use it)."""
     root = logging.getLogger()
     for handler in list(root.handlers):
         root.removeHandler(handler)
@@ -196,15 +197,15 @@ def configure_logging(stream: Any = None) -> logging.Handler:
     return handler
 
 
-# ------------------------------------------------------------------------------------------------ bitácora
+# ------------------------------------------------------------------------------------------------ audit log
 
 def _now() -> str:
     return datetime.now(dos_config.TZ).isoformat(timespec="milliseconds")
 
 
 def remote_event(log: SealedLog, event: str, client_id: str | None = None, *, reason: str | None = None) -> bool:
-    """Evento propio del remoto, sellado sin coalescer (arranque, parada, acciones de la CLI). Nunca levanta.
-    Bloquea (age): fuera del loop."""
+    """The remote's own event, sealed without coalescing (start, stop, CLI actions). Never raises.
+    Blocks (age): off the loop."""
     record: dict[str, Any] = {"ts": _now(), "event": event}
     if client_id:
         record["client"] = client_id[:8]
@@ -214,30 +215,30 @@ def remote_event(log: SealedLog, event: str, client_id: str | None = None, *, re
 
 
 class AuditSink:
-    """La salida del servicio a la bitácora sellada. Todo bloquea (age): se llama desde hilos de trabajo.
+    """The service's output to the sealed audit log. Everything blocks (age): called from worker threads.
 
-    - Eventos que cambian la seguridad de un cliente aprobado o autenticado (emitir, refrescar, revocar, aprobar,
-      rechazar, reuso…): uno por uno. Desde el proveedor OAuth, dentro de la transacción del almacén (fail closed).
-    - COALESCED_EVENTS (lo que provoca cualquiera sin autenticarse): el primero por llave (evento, motivo y, para
-      CLIENT_KEYED_EVENTS, cliente) y ventana de 60 s se sella; los demás solo se cuentan y salen como UN registro
-      {"event": "audit.coalesced", "reason": "<evento>[:<motivo>]", "count": n[, "client"]} al cerrar la ventana:
-      cuando la llave vuelve a aparecer, en el barrido periódico de serve() o al detenerse. Uno contado también
-      falla cerrado si la bitácora no está disponible (un registro de cliente no pasa sin bitácora)."""
+    - Events that change the security of an approved or authenticated client (issue, refresh, revoke, approve,
+      deny, reuse…): one by one. From the OAuth provider, inside the store transaction (fail closed).
+    - COALESCED_EVENTS (what anyone can trigger without authenticating): the first per key (event, reason and, for
+      CLIENT_KEYED_EVENTS, client) and 60 s window is sealed; the rest are only counted and come out as ONE record
+      {"event": "audit.coalesced", "reason": "<event>[:<reason>]", "count": n[, "client"]} when the window closes:
+      when the key shows up again, in serve()'s periodic sweep, or on shutdown. A counted one also fails closed if
+      the audit log is unavailable (a client registration does not go through without the audit log)."""
 
     def __init__(self, log: SealedLog, coalescer: AuditCoalescer | None = None):
         self.log = log
         self.coalescer = coalescer or AuditCoalescer(COALESCE_WINDOW_SECONDS)
 
     def oauth_hook(self, **fields: Any) -> None:
-        """Hook del OAuthProvider: {ts, event, client, ref, by, reason}. Si no queda sellado (o, coalescido, si la
-        bitácora no está disponible), AuditUnavailable: la operación OAuth falla (registro, aprobación, emisión…)."""
+        """OAuthProvider hook: {ts, event, client, ref, by, reason}. If it is not sealed (or, when coalesced, if the
+        audit log is unavailable), AuditUnavailable: the OAuth operation fails (registration, approval, issuance…)."""
         record: dict[str, Any] = {"ts": _now()}
         record.update({k: str(v) for k, v in fields.items() if k in AUDIT_FIELDS and v is not None})
         if not self._emit(record):
             raise AuditUnavailable("oauth audit record could not be sealed")
 
     def event(self, event: str, client_id: str | None = None, *, reason: str | None = None) -> bool:
-        """Evento propio (límite alcanzado…), coalescido si toca. Nunca levanta."""
+        """Own event (limit hit…), coalesced when it applies. Never raises."""
         record: dict[str, Any] = {"ts": _now(), "event": event}
         if client_id:
             record["client"] = client_id[:8]
@@ -245,11 +246,11 @@ class AuditSink:
             record["reason"] = reason
         try:
             return self._emit(record)
-        except Exception:  # noqa: BLE001 - un evento informativo nunca rompe la petición
+        except Exception:  # noqa: BLE001 - an informational event never breaks the request
             return False
 
     def flush(self, *, everything: bool = False) -> bool:
-        """Sella los resúmenes de las ventanas cerradas (todas, con everything=True, al detenerse)."""
+        """Seals the summaries of closed windows (all of them, with everything=True, on shutdown)."""
         return self._summaries(self.coalescer.due(everything=everything))
 
     def _emit(self, record: dict[str, Any]) -> bool:
@@ -278,12 +279,12 @@ class AuditSink:
 # ------------------------------------------------------------------------------------------------ middlewares
 
 def _refuse(text: str, status: int, headers: Mapping[str, str] | None = None) -> Response:
-    """Rechazo que además cierra la conexión: el cliente no conserva un lugar de limit_concurrency."""
+    """Refusal that also closes the connection: the client does not keep a limit_concurrency slot."""
     return PlainTextResponse(text, status_code=status, headers={**CLOSE, **(headers or {})})
 
 
 class HostGuard:
-    """Solo los Host esperados (el público y loopback:<puerto>); cualquier otro → 421 sin tocar la app."""
+    """Only the expected Hosts (the public one and loopback:<port>); any other -> 421 without touching the app."""
 
     def __init__(self, app: ASGIApp, allowed: list[str]):
         self.app, self.allowed = app, frozenset(h.lower() for h in allowed)
@@ -296,12 +297,13 @@ class HostGuard:
 
 
 class BodyLimit:
-    """Antes de la app:
-    - GET/HEAD/DELETE/OPTIONS pasan sin leer nada; si declaran cuerpo → 400;
-    - solo POST a una de `paths` puede traer cuerpo (otro método → 405, otra ruta → 404, sin leerlo);
-    - el cuerpo se lee completo: más de max_bytes (declarado o en chunked) → 413; si no llega entero en `timeout`
-      → 408. La app recibe el cuerpo ya leído.
-    Todo rechazo lleva Connection: close (uvicorn cierra la conexión aunque falte cuerpo por llegar)."""
+    """Before the app:
+    - GET/HEAD/DELETE/OPTIONS pass without reading anything; if they declare a body -> 400;
+    - only POST to one of `paths` may carry a body (another method -> 405, another route -> 404, without reading
+      it);
+    - the body is read in full: more than max_bytes (declared or chunked) -> 413; if it does not arrive whole
+      within `timeout` -> 408. The app receives the body already read.
+    Every refusal carries Connection: close (uvicorn closes the connection even if body is still pending)."""
 
     def __init__(self, app: ASGIApp, max_bytes: int, paths: frozenset[str] = PUBLIC_BODY_PATHS,
                  timeout: float = BODY_TIMEOUT_SECONDS):
@@ -339,7 +341,7 @@ class BodyLimit:
                 while True:
                     message = await receive()
                     if message["type"] != "http.request":
-                        return  # el cliente se fue antes de terminar de mandar
+                        return  # the client left before it finished sending
                     body += message.get("body", b"")
                     if len(body) > self.max_bytes:
                         await _refuse("request body too large", 413)(scope, receive, send)
@@ -353,7 +355,7 @@ class BodyLimit:
 
 
 def _replay(body: bytes, receive: Receive) -> Receive:
-    """receive que entrega primero el cuerpo ya leído (una vez) y luego sigue con el original (desconexión)."""
+    """receive that first delivers the already-read body (once) and then falls through to the original (disconnect)."""
     sent = False
 
     async def replay() -> Message:
@@ -367,21 +369,21 @@ def _replay(body: bytes, receive: Receive) -> Receive:
 
 
 def _pending_limited() -> Response:
-    """429 para /pending que se vuelve a intentar sola (sin esto el navegador dejaría de esperar la aprobación)."""
-    body = ("<!doctype html><html lang=es><meta charset=utf-8><meta http-equiv=refresh content=10>"
-            f"<title>{PRODUCT}</title><p>Demasiadas solicitudes; reintento en 10 s. Too many requests; retrying.")
+    """429 for /pending that retries by itself (without this the browser would stop waiting for the approval)."""
+    body = ("<!doctype html><html lang=en><meta charset=utf-8><meta http-equiv=refresh content=10>"
+            f"<title>{PRODUCT}</title><p>Too many requests; retrying in 10 s.")
     return HTMLResponse(body, status_code=429, headers={**PENDING_HEADERS, **CLOSE, "Retry-After": "10"})
 
 
-# (llave de la ventana, client_id si la llave es de un cliente). La llave anónima se comparte entre todos los demás.
+# (window key, client_id if the key belongs to a client). The anonymous key is shared by everyone else.
 Bucket = tuple[str, str | None]
 
 
 class RateLimit:
-    """Una ventana por endpoint OAuth sin autenticación y otra para /pending; adentro, una llave por cliente
-    (`bucket(endpoint, scope, body)`). Pasado el límite → 429 (y Connection: close). Va DESPUÉS de BodyLimit: el
-    cuerpo ya está leído y acotado, así que la llave puede salir del formulario (client_id). bucket (lee el
-    almacén, con flock) y on_refuse (sella) corren en hilos de trabajo."""
+    """One window per unauthenticated OAuth endpoint and another for /pending; inside, one key per client
+    (`bucket(endpoint, scope, body)`). Past the limit -> 429 (and Connection: close). Runs AFTER BodyLimit: the body
+    is already read and bounded, so the key can come from the form (client_id). bucket (reads the store, with
+    flock) and on_refuse (seals) run in worker threads."""
 
     def __init__(self, app: ASGIApp, limits: Mapping[str, tuple[str, SlidingWindow]],
                  bucket: Callable[[str, Scope, bytes], Bucket], on_refuse: Callable[[str, str | None], Any]):
@@ -400,7 +402,7 @@ class RateLimit:
             receive = _replay(body, receive) if message["type"] == "http.request" else receive
         try:
             key, client_id = await anyio.to_thread.run_sync(self.bucket, endpoint, scope, body)
-        except Exception:  # noqa: BLE001 - una llave que no se pudo calcular va a la ventana anónima
+        except Exception:  # noqa: BLE001 - a key that could not be computed goes to the anonymous window
             key, client_id = f"{endpoint}:-", None
         allowed, first = window.hit(key)
         if not allowed:
@@ -415,7 +417,7 @@ class RateLimit:
 
 
 def _form(scope: Scope, body: bytes) -> dict[str, str]:
-    """Campos del formulario (POST urlencoded) o de la query (GET). Repetidos: el primero. Nunca levanta."""
+    """Form fields (POST urlencoded) or query fields (GET). Repeated: the first one. Never raises."""
     text = body.decode("latin-1") if scope.get("method") == "POST" else scope.get("query_string", b"").decode(
         "latin-1")
     out: dict[str, str] = {}
@@ -437,12 +439,12 @@ def _basic_credentials(scope: Scope) -> tuple[str, str] | None:
 
 
 def rate_bucket(provider: OAuthProvider) -> Callable[[str, Scope, bytes], Bucket]:
-    """Llave de la ventana de cada petición limitada:
-    - /register: una sola (no hay nada que identifique al que llega por Funnel);
-    - /authorize: el client_id si está registrado; si no, la anónima;
-    - /token y /revoke: el client_id solo si además se autentica (secreto correcto, o método none); un atacante
-      que conozca el client_id pero no el secreto cae en la anónima y no agota la del conector;
-    - /pending: el hash del token de espera de su cookie si está vivo; si no, la anónima."""
+    """Window key for each limited request:
+    - /register: a single one (nothing identifies whoever arrives through Funnel);
+    - /authorize: the client_id if registered; otherwise the anonymous one;
+    - /token and /revoke: the client_id only if it also authenticates (correct secret, or method none); an attacker
+      who knows the client_id but not the secret falls into the anonymous one and cannot exhaust the connector's;
+    - /pending: the hash of its cookie's wait token if it is live; otherwise the anonymous one."""
 
     def bucket(endpoint: str, scope: Scope, body: bytes) -> Bucket:
         anonymous: Bucket = (f"{endpoint}:-", None)
@@ -471,15 +473,15 @@ def rate_bucket(provider: OAuthProvider) -> Callable[[str, Scope, bytes], Bucket
 
 
 class SessionGuard:
-    """Delante del gestor de sesiones del SDK (mcp 2.0.0 crea y registra la sesión ANTES de validar la petición y,
-    sin session_idle_timeout, nunca la borra):
-    - primero la revisión de Host/Origin/Content-Type del SDK (DNS rebinding): el SDK la hace DESPUÉS de crear la
-      sesión, así que una petición rechazada también dejaba una sesión viva;
-    - una petición sin Mcp-Session-Id solo pasa si es POST con un `initialize` (cualquier otra → 400 sin crear
-      nada); las de la era moderna del protocolo (sin sesiones) pasan tal cual;
-    - antes de crear una sesión: se quitan las ya terminadas (DELETE) que el SDK deja registradas, y si el cliente
-      ya tiene MAX_SESSIONS_PER_CLIENT (o hay MAX_SESSIONS en total) se cierra la más vieja (el cliente recibe 404
-      en ella y, como dice el protocolo, abre otra)."""
+    """In front of the SDK's session manager (mcp 2.0.0 creates and registers the session BEFORE validating the
+    request and, without session_idle_timeout, never deletes it):
+    - first the SDK's Host/Origin/Content-Type check (DNS rebinding): the SDK runs it AFTER creating the session, so
+      a refused request also left a live session behind;
+    - a request without Mcp-Session-Id only passes if it is a POST with an `initialize` (anything else -> 400
+      without creating anything); those from the protocol's modern era (no sessions) pass as they are;
+    - before creating a session: terminated ones (DELETE) that the SDK leaves registered are removed, and if the
+      client already has MAX_SESSIONS_PER_CLIENT (or there are MAX_SESSIONS in total) the oldest is closed (the
+      client gets 404 on it and, as the protocol says, opens another)."""
 
     def __init__(self, app: ASGIApp, manager: Any, *, per_client: int = MAX_SESSIONS_PER_CLIENT,
                  total: int = MAX_SESSIONS):
@@ -541,7 +543,7 @@ def _is_initialize(body: bytes) -> bool:
 
 
 def public_hosts(cfg: RemoteConfig) -> list[str]:
-    """Host aceptados en el puerto público: el de public_url (con y sin puerto) y loopback:<puerto>."""
+    """Hosts accepted on the public port: public_url's (with and without port) and loopback:<port>."""
     parts = urlsplit(cfg.public_url)
     host = (parts.hostname or "").lower()
     return [host, f"{host}:{parts.port or 443}", f"127.0.0.1:{cfg.port}", f"localhost:{cfg.port}"]
@@ -555,7 +557,7 @@ def public_origins(cfg: RemoteConfig) -> list[str]:
 
 
 class PublicApp:
-    """ASGI del puerto público: SecurityHeaders → HostGuard → BodyLimit → RateLimit → WaitCookie → app del SDK
+    """Public port ASGI: SecurityHeaders -> HostGuard -> BodyLimit -> RateLimit -> WaitCookie -> SDK app
     (MCP + OAuth)."""
 
     def __init__(self, inner: ASGIApp, *, cfg: RemoteConfig, server: DiegoOSServer, gateway: Gateway | None,
@@ -577,14 +579,14 @@ class PublicApp:
         await self._app(scope, receive, send)
 
 
-# ------------------------------------------------------------------------------------------------ arranque
+# ------------------------------------------------------------------------------------------------ startup
 
 def _owner_ok(st: os.stat_result) -> bool:
     return st.st_uid in (os.geteuid(), 0)
 
 
 def path_problem(path: Path, *, private_dir: bool = False) -> str | None:
-    """None si solo diego (o root) puede cambiar `path` y su carpeta. private_dir: además, nadie más la lee."""
+    """None if only diego (or root) can change `path` and its folder. private_dir: also, nobody else can read it."""
     try:
         st = os.lstat(path)
         parent = os.stat(path.parent)
@@ -610,7 +612,7 @@ def _nearest_existing(path: Path) -> Path:
 
 
 def startup_problems(cfg: RemoteConfig) -> list[str]:
-    """Todo lo que impide arrancar (fail closed). Lista vacía = puede arrancar. Sin secretos en los motivos."""
+    """Everything that prevents startup (fail closed). Empty list = may start. No secrets in the reasons."""
     problems: list[str] = []
     if cfg.host != settings.LOOPBACK or cfg.consent_host != settings.LOOPBACK:
         problems.append("bind: host and consent.host must be 127.0.0.1")
@@ -648,22 +650,22 @@ def startup_problems(cfg: RemoteConfig) -> list[str]:
 
 
 class RemoteApps(NamedTuple):
-    app: PublicApp           # puerto público; .server, .gateway, .audit, .tool_audit y .sink para serve() y la CLI
-    consent_app: ASGIApp     # puerto de aprobaciones (tailnet)
+    app: PublicApp           # public port; .server, .gateway, .audit, .tool_audit and .sink for serve() and the CLI
+    consent_app: ASGIApp     # approval port (tailnet)
     provider: OAuthProvider
 
 
 def build(cfg: RemoteConfig, *, conninfo: str | None = None, clock: Callable[[], float] = time.time,
           monotonic: Callable[[], float] = time.monotonic, consent_peer_uid: PeerUid | None = None,
           consent_host_tables: HostTables | None = None) -> RemoteApps:
-    """Arma las dos apps ASGI y el proveedor OAuth. StartupError si algo de startup_problems() falla;
-    ConfigError si la config del gateway es inválida; ValueError si el puerto de aprobaciones no puede distinguir a
-    root (en el unit, sin la vista del sistema de /proc/net/tcp). conninfo: DSN de dos_reader (por omisión,
-    1Password). consent_host_tables: los descriptores de OpenFile= (serve()). consent_peer_uid: solo pruebas."""
+    """Builds both ASGI apps and the OAuth provider. StartupError if anything in startup_problems() fails;
+    ConfigError if the gateway config is invalid; ValueError if the approval port cannot tell root apart (in the
+    unit, without the system view of /proc/net/tcp). conninfo: dos_reader DSN (default: 1Password).
+    consent_host_tables: the OpenFile= descriptors (serve()). consent_peer_uid: tests only."""
     problems = startup_problems(cfg)
     if problems:
         raise StartupError("; ".join(problems))
-    # UNA instancia para todo (OAuth, límites y cada llamada): un candado, un caché y las mismas huellas fijadas.
+    # ONE instance for everything (OAuth, limits and every call): one lock, one cache and the same pinned fingerprints.
     audit = SealedLog(cfg.audit_path, cfg.audit_recipients, pinned=cfg.audit_recipient_sha256)
     sink = AuditSink(audit, AuditCoalescer(COALESCE_WINDOW_SECONDS, monotonic))
     provider = OAuthProvider(
@@ -671,8 +673,8 @@ def build(cfg: RemoteConfig, *, conninfo: str | None = None, clock: Callable[[],
         allowed_redirect_uris=cfg.allowed_redirect_uris, access_ttl=cfg.access_ttl, refresh_ttl=cfg.refresh_ttl,
         pending_ttl=cfg.pending_ttl, max_clients=cfg.max_clients, max_pending=cfg.max_pending,
         client_idle_ttl=cfg.client_idle_ttl, audit=sink.oauth_hook, clock=clock)
-    # Cada llamada a herramienta va a la MISMA bitácora sellada (via=remote, prefijo del cliente), por la misma
-    # instancia de SealedLog (fijada).
+    # Every tool call goes to the SAME sealed audit log (via=remote, client prefix), through the same (pinned)
+    # SealedLog instance.
     tool_audit = AuditLog(cfg.audit_path, via="remote", recipients_path=cfg.audit_recipients)
     tool_audit._log = audit
     gateway = load_gateway(cfg.gateway_config, audit_path=cfg.audit_path, cache_path=cfg.cache_path, via="remote",
@@ -683,8 +685,8 @@ def build(cfg: RemoteConfig, *, conninfo: str | None = None, clock: Callable[[],
         calls = SlidingWindow(cfg.limits.tool_calls_per_minute, monotonic)
 
         async def call_guard(client_id: str | None) -> None:
-            # Fail closed: si la bitácora dejó de poder sellarse (destinatarios borrados, inseguros o no fijados),
-            # no hay llamadas sin registro. La revisión (y su sello de prueba) corre en un hilo, nunca en el loop.
+            # Fail closed: if the audit log can no longer be sealed (recipients deleted, unsafe or not pinned),
+            # there are no unrecorded calls. The check (and its test seal) runs in a thread, never on the loop.
             if not await anyio.to_thread.run_sync(lambda: tool_audit.sealed):
                 raise MCPError(AUDIT_UNAVAILABLE, "audit_unavailable: tool calls are refused until the sealed "
                                                   "audit log works again")
@@ -705,8 +707,8 @@ def build(cfg: RemoteConfig, *, conninfo: str | None = None, clock: Callable[[],
                                name_separator="__", audit=tool_audit, call_guard=call_guard, require_audit=True,
                                auth_server_provider=provider, auth=auth, log_level="WARNING")
 
-        # Puerto público: la página de espera NO aprueba nada (no tiene formulario). El token de espera sale de la
-        # cookie de este navegador, nunca de la URL.
+        # Public port: the wait page approves NOTHING (it has no form). The wait token comes from this browser's
+        # cookie, never from the URL.
         @server.custom_route(PENDING_PATH, methods=["GET"])
         async def pending(request: Request) -> Response:
             ref, wait = wait_from_headers(request.headers, request.scope.get("query_string", b""))
@@ -721,7 +723,7 @@ def build(cfg: RemoteConfig, *, conninfo: str | None = None, clock: Callable[[],
             transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,
                                                          allowed_hosts=public_hosts(cfg),
                                                          allowed_origins=public_origins(cfg)))
-        # Sesiones acotadas: expiran sin uso y solo un initialize crea una (ver SessionGuard).
+        # Bounded sessions: they expire when unused and only an initialize creates one (see SessionGuard).
         manager = server._lowlevel_server.session_manager
         manager.session_idle_timeout = SESSION_IDLE_SECONDS
         manager.max_sessions = MAX_SESSIONS
@@ -736,9 +738,9 @@ def build(cfg: RemoteConfig, *, conninfo: str | None = None, clock: Callable[[],
     try:
         consent_inner = build_consent_app(
             provider, cfg.tailnet_login, allowed_peers=cfg.allowed_peers, allowed_hosts=cfg.approval_hosts,
-            title=f"{PRODUCT}: aprobaciones",
-            description="Acceso de solo lectura a Diego OS desde claude.ai: eventos, fuentes y las herramientas del "
-                        "gateway (Diego Money, Oral-B, Proton, Alexa, Kasa y Hermes).",
+            title=f"{PRODUCT}: approvals",
+            description="Read-only access to Diego OS from claude.ai: events, sources and the gateway tools "
+                        "(Diego Money, Oral-B, Proton, Alexa, Kasa and Hermes).",
             host_tables=consent_host_tables, clock=monotonic, **peer_check)
     except BaseException:
         if gateway is not None:
@@ -750,15 +752,15 @@ def build(cfg: RemoteConfig, *, conninfo: str | None = None, clock: Callable[[],
     return RemoteApps(app, consent_app, provider)
 
 
-# ------------------------------------------------------------------------------------------------ servicio
+# ------------------------------------------------------------------------------------------------ service
 
 @functools.cache
 def header_deadline_protocol(seconds: float = HEADER_TIMEOUT_SECONDS) -> type[asyncio.Protocol]:
-    """Protocolo h11 de uvicorn (se pasa como `http=`) que cierra la conexión si las cabeceras de una petición no
-    llegan completas en `seconds`. Se arma al abrir la conexión y cada vez que vuelve a esperar una petición
-    (reuso keep-alive, o restos del cliente tras la respuesta); se desarma mientras la app atiende (el cuerpo lo
-    acota BodyLimit). uvicorn solo tiene timeout_keep_alive, que el primer byte cancela: alguien que manda las
-    cabeceras byte por byte (o que no manda nada) retenía la conexión para siempre."""
+    """uvicorn h11 protocol (passed as `http=`) that closes the connection if a request's headers do not arrive
+    complete within `seconds`. Armed when the connection opens and every time it waits for a request again
+    (keep-alive reuse, or client leftovers after the response); disarmed while the app is handling (BodyLimit bounds
+    the body). uvicorn only has timeout_keep_alive, which the first byte cancels: anyone sending headers byte by
+    byte (or sending nothing) held the connection forever."""
     import h11
     from uvicorn.protocols.http.h11_impl import H11Protocol
 
@@ -783,7 +785,7 @@ def header_deadline_protocol(seconds: float = HEADER_TIMEOUT_SECONDS) -> type[as
             super().connection_lost(exc)
 
         def _waiting(self) -> bool:
-            """¿Esperando cabeceras (o restos tras responder), sin que la app esté atendiendo?"""
+            """Waiting for headers (or leftovers after responding), with the app not handling anything?"""
             if self.transport is None or self.transport.is_closing():
                 return False
             if self.conn.their_state is h11.IDLE:
@@ -792,7 +794,7 @@ def header_deadline_protocol(seconds: float = HEADER_TIMEOUT_SECONDS) -> type[as
 
         def _sync_deadline(self) -> None:
             if self._waiting():
-                if self._deadline is None:  # no se reinicia con cada byte: el plazo es para TODAS las cabeceras
+                if self._deadline is None:  # not reset on every byte: the deadline is for ALL the headers
                     self._deadline = self.loop.call_later(self.header_timeout, self._on_deadline)
             else:
                 self._cancel_deadline()
@@ -813,19 +815,19 @@ def header_deadline_protocol(seconds: float = HEADER_TIMEOUT_SECONDS) -> type[as
 
 
 class ListeningSocket(socket.socket):
-    """Un listener abierto (bind + listen) ANTES de confine(): la capa de confine() niega bind() y listen() a todo el
-    árbol. asyncio vuelve a llamar listen() al empezar a atender (Server._start_serving); en este socket, que ya
-    escucha, esa llamada no hace nada."""
+    """A listener opened (bind + listen) BEFORE confine(): confine()'s layer denies bind() and listen() to the whole
+    tree. asyncio calls listen() again when it starts serving (Server._start_serving); on this socket, already
+    listening, that call does nothing."""
 
     def listen(self, backlog: int = 0, /) -> None:
         return None
 
 
-LISTEN_BACKLOG = 2048  # el de uvicorn
+LISTEN_BACKLOG = 2048  # uvicorn's
 
 
 def open_listener(host: str, port: int) -> ListeningSocket:
-    """bind + listen de verdad (antes de confine()); OSError si el puerto está ocupado."""
+    """Real bind + listen (before confine()); OSError if the port is taken."""
     sock = ListeningSocket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -839,9 +841,9 @@ def open_listener(host: str, port: int) -> ListeningSocket:
 
 
 def _uvicorn_server(app: ASGIApp, host: str, port: int, *, sock: socket.socket | None = None, **extra: Any) -> Any:
-    """uvicorn.Server sin manejo propio de señales (lo hace _run para los dos), sin logs de solicitudes y con plazo
-    para las cabeceras (header_deadline_protocol). sock: un listener ya abierto (open_listener): uvicorn atiende ahí
-    en vez de hacer bind/listen él (después de confine() no podría)."""
+    """uvicorn.Server without its own signal handling (_run does it for both), without request logs and with a
+    header deadline (header_deadline_protocol). sock: an already open listener (open_listener): uvicorn serves there
+    instead of doing bind/listen itself (after confine() it could not)."""
     import uvicorn
 
     extra.setdefault("http", header_deadline_protocol(HEADER_TIMEOUT_SECONDS))
@@ -849,8 +851,8 @@ def _uvicorn_server(app: ASGIApp, host: str, port: int, *, sock: socket.socket |
     class Server(uvicorn.Server):
         @contextlib.contextmanager
         def capture_signals(self) -> Iterator[None]:
-            # uvicorn instala sus manejadores y al final RE-LANZA la señal con el manejador por omisión: el proceso
-            # moriría antes de cerrar el gateway (hijos stdio) y de sellar remote.stop.
+            # uvicorn installs its handlers and at the end RE-RAISES the signal with the default handler: the process
+            # would die before closing the gateway (stdio children) and sealing remote.stop.
             yield
 
         async def serve(self, sockets: list[socket.socket] | None = None) -> None:
@@ -862,23 +864,23 @@ def _uvicorn_server(app: ASGIApp, host: str, port: int, *, sock: socket.socket |
 
 
 async def _run(servers: list[Any], gateway: Gateway | None, sweep: Callable[[], Any] | None = None) -> bool:
-    """Corre los servidores hasta SIGTERM/SIGINT (True) o hasta que uno se detenga solo (False: se detienen
-    todos y el proceso sale con error para que systemd lo reinicie). sweep: cada AUDIT_SWEEP_SECONDS, en un hilo
-    (sella los resúmenes de la bitácora coalescida)."""
+    """Runs the servers until SIGTERM/SIGINT (True) or until one stops by itself (False: all of them stop and the
+    process exits with an error so systemd restarts it). sweep: every AUDIT_SWEEP_SECONDS, in a thread (seals the
+    coalesced audit summaries)."""
     loop = asyncio.get_running_loop()
     signalled = False
 
     def on_signal() -> None:
         nonlocal signalled
-        force = signalled  # segunda señal: sin esperar conexiones abiertas
+        force = signalled  # second signal: do not wait for open connections
         signalled = True
         for server in servers:
             server.should_exit = True
             server.force_exit = server.force_exit or force
 
     async def prewarm() -> None:
-        # Descubre los remotos en segundo plano: el primer tools/list de claude.ai ya no espera el arranque de
-        # proton/hermes/oralb. Falla sola (el listado reintenta).
+        # Discovers the remotes in the background: claude.ai's first tools/list no longer waits for
+        # proton/hermes/oralb to start. Fails quietly (the listing retries).
         await asyncio.sleep(PREWARM_DELAY_SECONDS)
         try:
             await gateway.ensure_discovered()  # type: ignore[union-attr]
@@ -900,7 +902,7 @@ async def _run(servers: list[Any], gateway: Gateway | None, sweep: Callable[[], 
     tasks = [asyncio.create_task(server.serve()) for server in servers]
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for server in servers:  # si uno se detuvo solo, se detienen todos
+        for server in servers:  # if one stopped by itself, stop them all
             server.should_exit = True
         await asyncio.gather(*tasks)
     finally:
@@ -912,11 +914,11 @@ async def _run(servers: list[Any], gateway: Gateway | None, sweep: Callable[[], 
     return signalled
 
 
-# Lo que el sandbox del unit (ProtectHome=tmpfs + lista de BindReadOnlyPaths + InaccessiblePaths) debe esconder. Si
-# con systemd algo de esto se ve, el unit no es el endurecido (o se le quitó algo): no arranca.
+# What the unit's sandbox (ProtectHome=tmpfs + BindReadOnlyPaths list + InaccessiblePaths) must hide. If under
+# systemd any of this is visible, the unit is not the hardened one (or something was removed from it): no start.
 SANDBOX_HIDDEN_SOCKETS = ("bus", "systemd/private")
-# Sockets con ruta de servicios de root (Landlock no restringe connect() a sockets UNIX con ruta): la LocalAPI del
-# tailscaled principal (serve/funnel) y el bus del sistema.
+# Path sockets of root services (Landlock does not restrict connect() to path UNIX sockets): the main tailscaled's
+# LocalAPI (serve/funnel) and the system bus.
 SANDBOX_HIDDEN_SYSTEM_SOCKETS = ("/run/tailscale/tailscaled.sock", "/run/dbus/system_bus_socket")
 SANDBOX_HIDDEN_PATHS = (".ssh", ".gnupg", ".hermes/.env", ".config/gh", ".local/share/keyrings",
                         ".config/diego-os/tenaz-sshd/ssh_host_ed25519_key", ".local/share/oralb-kpis/session.json",
@@ -935,9 +937,9 @@ def _socket_reachable(path: Path) -> bool:
 
 def sandbox_problems(runtime_dir: Path | None = None, home: Path | None = None,
                      system_sockets: tuple[str, ...] = SANDBOX_HIDDEN_SYSTEM_SOCKETS) -> list[str]:
-    """Bajo systemd: el bus de sesión real y el socket privado del gestor de usuario (StartTransientUnit = salir
-    del sandbox), la LocalAPI de tailscaled y el bus del sistema no deben aceptar conexiones, y los secretos de $HOME
-    no deben verse."""
+    """Under systemd: the real session bus and the user manager's private socket (StartTransientUnit = escaping the
+    sandbox), tailscaled's LocalAPI and the system bus must not accept connections, and the $HOME secrets must not
+    be visible."""
     runtime = runtime_dir or Path(f"/run/user/{os.getuid()}")
     problems = [f"sandbox: {runtime / name} is reachable" for name in SANDBOX_HIDDEN_SOCKETS
                 if _socket_reachable(runtime / name)]
@@ -947,21 +949,25 @@ def sandbox_problems(runtime_dir: Path | None = None, home: Path | None = None,
     return problems
 
 
-# ------------------------------------------------------------------------------------------------ red (Landlock)
+# ------------------------------------------------------------------------------------------------ network (Landlock)
 
-# Puertos TCP que solo `op read` usa, y solo al arrancar: HTTPS a 1Password y DNS por TCP (op es Go estático y resuelve
-# con los servidores de /etc/resolv.conf; pasa a TCP si la respuesta UDP llega truncada). El ExecStart del unit los
-# permite; la capa que confine() agrega, nunca (aunque un remoto los pida: ese remoto queda sin red, falla cerrado).
+# TCP ports only `op read` uses, and only at startup: HTTPS to 1Password and DNS over TCP (op is static Go and resolves
+# with the /etc/resolv.conf servers; it falls back to TCP if the UDP answer is truncated). The unit's ExecStart allows
+# them; the layer confine() adds never does (even if a remote asks for them: that remote has no network, fails closed).
 STARTUP_ONLY_TCP = frozenset({53, 443})
-# Tras la capa: un connect() a 127.0.0.1:443 debe fallar con EACCES (Landlock), no con ECONNREFUSED; y bind(),
-# listen(), TCP Fast Open, MPTCP, io_uring, UDP y leer el token de la service account, también.
+# 1Password Connect on loopback (op-connect-pod, since 2026-12-18). A unit that mounts its token (diego-os-api,
+# diego-os-location) allows it in its outer layer, ONLY to read secrets at startup; no inner layer ever allows it
+# (runtime_tcp_ports removes it, like 443/53).
+OP_CONNECT_TCP = 18890
+# After the layer: a connect() to 127.0.0.1:443 must fail with EACCES (Landlock), not ECONNREFUSED; and so must
+# bind(), listen(), TCP Fast Open, MPTCP, io_uring, UDP and reading the service account token.
 CONFINE_PROBE_PORT = 443
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 STRAY_KILL_SECONDS = 3.0
 
 
 def remote_gateway_config(cfg: RemoteConfig) -> Any:
-    """La config del gateway tal como la usará build(): solo los namespaces de remote.toml."""
+    """The gateway config as build() will use it: only the remote.toml namespaces."""
     from ..gateway.config import load as load_gateway_config
     from ..gateway.config import restrict
 
@@ -970,7 +976,7 @@ def remote_gateway_config(cfg: RemoteConfig) -> Any:
 
 
 def bearer_refs(gcfg: Any) -> dict[str, tuple[str, ...]]:
-    """op:// de cada remoto HTTP encendido de los namespaces publicados → los namespaces que lo usan."""
+    """op:// of every enabled HTTP remote in the published namespaces -> the namespaces that use it."""
     out: dict[str, tuple[str, ...]] = {}
     for s in gcfg.servers:
         if s.enabled and s.transport == "http" and s.bearer_op_ref:
@@ -979,40 +985,43 @@ def bearer_refs(gcfg: Any) -> dict[str, tuple[str, ...]]:
 
 
 def startup_secret_refs(gcfg: Any) -> list[str]:
-    """Toda referencia op:// que este proceso va a leer: la contraseña de dos_reader (salvo DSN explícito, como
-    db.conninfo) y el bearer de cada remoto HTTP encendido de los namespaces publicados."""
+    """Every op:// reference this process will read: the dos_reader password (unless an explicit DSN is set, like
+    db.conninfo) and the bearer of every enabled HTTP remote in the published namespaces."""
     refs = [] if os.environ.get("DIEGO_OS_DSN_DOS_READER") else [dos_config.OP_REF_DB_PASSWORD["dos_reader"]]
     refs += list(bearer_refs(gcfg))
     return list(dict.fromkeys(refs))
 
 
 def runtime_tcp_ports(gcfg: Any) -> frozenset[int]:
-    """connect() TCP que el árbol necesita DESPUÉS de arrancar: Postgres (misma función que gateway/core.py), cada
-    remoto HTTP encendido (puerto de su URL), lo que cada hijo stdio declara en su propio --connect-tcp y --http-get
-    (deploy/launchers; los de --http-get los usa el ayudante de readonly_stdio.py, no el hijo: hermes) y el upstream
-    de cada imap_proxy (el Bridge: con "imap-proxy" el hijo proton no tiene TCP, se conecta el proxy, que vive en
-    ESTE proceso). Nunca STARTUP_ONLY_TCP."""
-    ports: set[int] = set(attest.known_tcp_ports(gcfg.servers, strict=True))   # la misma de los puertos de prueba
+    """TCP connect() the tree needs AFTER startup: Postgres (same function as gateway/core.py), every enabled HTTP
+    remote (its URL's port), what each stdio child declares in its own --connect-tcp and --http-get
+    (deploy/launchers; the --http-get ones are used by the readonly_stdio.py helper, not the child: hermes) and each
+    imap_proxy's upstream (the Bridge: with "imap-proxy" the proton child has no TCP, the proxy connects, and it
+    lives in THIS process). Never STARTUP_ONLY_TCP."""
+    ports: set[int] = set(attest.known_tcp_ports(gcfg.servers, strict=True))   # the same one as the probe ports
     if (db_port := db.tcp_port("dos_reader")) is not None:
         ports.add(db_port)
-    return frozenset(ports - STARTUP_ONLY_TCP)
+    return frozenset(ports - STARTUP_ONLY_TCP - {OP_CONNECT_TCP})
 
 
 def hidden_after_startup() -> tuple[str, ...]:
-    """Lo que el árbol ya no puede leer después de confine(): el token de la service account de 1Password (todos los
-    secretos ya están en memoria; con él se lee la bóveda entera) y la config de op."""
-    return (str(dos_config.OP_TOKEN_FILE), str(dos_config.HOME / ".config" / "op"))
+    """What the tree can no longer read after confine(): the 1Password service account token (every secret is
+    already in memory; with it the whole vault can be read) and the op config."""
+    hidden = [str(dos_config.OP_TOKEN_FILE), str(dos_config.HOME / ".config" / "op")]
+    if dos_config.OP_CONNECT_TOKEN_FILE.exists():  # only if the unit mounts it (api, location): just as powerful
+        hidden.append(str(dos_config.OP_CONNECT_TOKEN_FILE))
+    return tuple(hidden)
 
 
 def confine_policy(connect: frozenset[int]) -> Any:
-    """La capa de confine(): connect() TCP solo a `connect`, ningún bind() ni listen() (los dos listeners ya están
-    abiertos), ningún UDP, --scope y el token escondido."""
+    """confine()'s layer: TCP connect() only to `connect`, no bind() or listen() (both listeners are already open),
+    no UDP, --scope and the token hidden."""
     ll = landlock.impl()
     return ll.Policy(connect=connect, bind=frozenset(), scope=True, no_udp=True, hide=hidden_after_startup())
 
 
 def _network_confined(policy: Any) -> bool:
-    """¿La capa está puesta? Todo lo que la política niega tiene que fallar aquí, con connect() a 127.0.0.1:443."""
+    """Is the layer in effect? Everything the policy denies must fail here, with connect() to 127.0.0.1:443."""
     ll = landlock.impl()
     try:
         ll.verify(policy, probe_port=CONFINE_PROBE_PORT)
@@ -1023,13 +1032,13 @@ def _network_confined(policy: Any) -> bool:
 
 
 class NotAlone(RuntimeError):
-    """Queda otro proceso en el cgroup del unit (p. ej. un `op daemon`) y no se pudo detener."""
+    """Another process remains in the unit's cgroup (e.g. an `op daemon`) and could not be stopped."""
 
 
 def _unit_main_process() -> bool:
-    """¿Somos el proceso principal de un unit de systemd (INVOCATION_ID y el padre es el gestor)? Solo entonces todo
-    el cgroup es nuestro (y matar lo demás es correcto). Un `serve` lanzado a mano desde la shell de otro servicio
-    hereda su INVOCATION_ID, pero su padre es la shell."""
+    """Are we the main process of a systemd unit (INVOCATION_ID and the parent is the manager)? Only then is the
+    whole cgroup ours (and killing everything else correct). A `serve` started by hand from another service's shell
+    inherits its INVOCATION_ID, but its parent is the shell."""
     if not os.environ.get("INVOCATION_ID"):
         return False
     try:
@@ -1039,8 +1048,8 @@ def _unit_main_process() -> bool:
 
 
 def cgroup_others(proc: Path = Path("/proc"), root: Path = CGROUP_ROOT) -> list[int]:
-    """PIDs vivos de NUESTRO cgroup (v2) que no son este proceso: de su cgroup.procs o, si /sys/fs/cgroup no se ve
-    desde aquí, recorriendo /proc/*/cgroup. OSError/ValueError/StopIteration si no se puede saber."""
+    """Live PIDs in OUR cgroup (v2) other than this process: from its cgroup.procs or, if /sys/fs/cgroup is not
+    visible from here, by walking /proc/*/cgroup. OSError/ValueError/StopIteration if it cannot be determined."""
     mine = (proc / "self" / "cgroup").read_text()
     line = next(line for line in mine.splitlines() if line.startswith("0::"))
     me = os.getpid()
@@ -1068,9 +1077,9 @@ def _alive(pid: int, proc: Path = Path("/proc")) -> bool:
 
 
 def ensure_alone(*, others: Callable[[], list[int]] = cgroup_others, wait: float = STRAY_KILL_SECONDS) -> int:
-    """Antes de la capa (después, --scope no deja mandar señales): todo otro proceso del cgroup del unit (el `op
-    daemon` que op deja, con red hacia 1Password y un socket en $XDG_RUNTIME_DIR, aunque stop_op_daemon no lo haya
-    reconocido) recibe SIGKILL. NotAlone si alguno sigue. Devuelve cuántos se mataron."""
+    """Before the layer (afterwards, --scope does not allow sending signals): every other process in the unit's
+    cgroup (the `op daemon` op leaves behind, with network to 1Password and a socket in $XDG_RUNTIME_DIR, even if
+    stop_op_daemon did not recognize it) gets SIGKILL. NotAlone if any remains. Returns how many were killed."""
     killed = 0
     for pid in others():
         with contextlib.suppress(ProcessLookupError):
@@ -1085,17 +1094,17 @@ def ensure_alone(*, others: Callable[[], list[int]] = cgroup_others, wait: float
 
 
 def confine(cfg: RemoteConfig, *, alone: bool | None = None) -> frozenset[int]:
-    """Antes de build(), de cualquier hilo o hijo, y con los dos listeners ya abiertos: lee de 1Password TODO secreto
-    que el proceso usará (caché en memoria de secrets.py), deja a op_read sin 1Password (go_offline), detiene el `op
-    daemon` que op deja corriendo y, bajo systemd, mata todo otro proceso del cgroup del unit; y agrega una capa de
-    Landlock + seccomp (confine_policy): connect() TCP solo a runtime_tcp_ports (sin 443/53), ni bind() ni listen(),
-    ni UDP, --scope y el token de la service account escondido. Desde aquí nada del árbol habla con 1Password ni
-    con internet. Devuelve los puertos de connect.
-    - La contraseña de dos_reader es obligatoria: SecretUnavailable (systemd reintenta, con espera creciente).
-    - El bearer de un remoto HTTP, no: si falla DESPUÉS de leer la contraseña (la red a 1Password funciona, así que
-      el problema es ese ítem), solo ese namespace queda sin token hasta el siguiente arranque; los demás atienden.
-    - StartupError si la capa no quedó puesta; NotAlone si queda otro proceso en el cgroup.
-    alone: matar lo que quede en el cgroup (por omisión, solo si somos el proceso principal de un unit)."""
+    """Before build(), before any thread or child, and with both listeners already open: reads from 1Password EVERY
+    secret the process will use (secrets.py in-memory cache), cuts op_read off from 1Password (go_offline), stops
+    the `op daemon` op leaves running and, under systemd, kills every other process in the unit's cgroup; then adds
+    a Landlock + seccomp layer (confine_policy): TCP connect() only to runtime_tcp_ports (no 443/53), no bind() or
+    listen(), no UDP, --scope and the service account token hidden. From here on nothing in the tree talks to
+    1Password or the internet. Returns the connect ports.
+    - The dos_reader password is required: SecretUnavailable (systemd retries, with growing backoff).
+    - An HTTP remote's bearer is not: if it fails AFTER the password was read (the network to 1Password works, so
+      the problem is that item), only that namespace stays without a token until the next start; the rest serve.
+    - StartupError if the layer is not in effect; NotAlone if another process remains in the cgroup.
+    alone: kill whatever remains in the cgroup (default: only if we are a unit's main process)."""
     gcfg = remote_gateway_config(cfg)
     bearers = bearer_refs(gcfg)
     refs = startup_secret_refs(gcfg)
@@ -1108,7 +1117,7 @@ def confine(cfg: RemoteConfig, *, alone: bool | None = None) -> frozenset[int]:
         except SecretUnavailable:
             missing += namespaces
     go_offline()
-    stop_op_daemon()  # antes de la capa: después, --scope ya no deja mandarle señales
+    stop_op_daemon()  # before the layer: afterwards, --scope no longer allows signalling it
     if alone is None:
         alone = _unit_main_process()
     if alone:
@@ -1135,12 +1144,12 @@ def confine(cfg: RemoteConfig, *, alone: bool | None = None) -> frozenset[int]:
 
 
 def serve(config_path: Path | str | None = None) -> int:
-    """Corre los dos puertos en un proceso. 0 al detenerse por señal; EXIT_CONFIG si no debe arrancar (config, sin
-    poder sellar, sandbox incompleto bajo systemd, Landlock sin aplicar, sin la vista del sistema de /proc/net/tcp
-    para el puerto de aprobaciones); 1 si falta la contraseña de la base (1Password caído), si queda otro proceso en
-    el cgroup, o si un puerto no pudo abrirse o se cayó: systemd reintenta."""
+    """Runs both ports in one process. 0 when stopped by a signal; EXIT_CONFIG if it must not start (config, cannot
+    seal, incomplete sandbox under systemd, Landlock not applied, no system view of /proc/net/tcp for the approval
+    port); 1 if the database password is missing (1Password down), if another process remains in the cgroup, or if
+    a port could not open or went down: systemd retries."""
     configure_logging()
-    # Los descriptores de OpenFile= (/proc/net/tcp{,6} abiertos FUERA del user namespace del unit), antes que nada.
+    # The OpenFile= descriptors (/proc/net/tcp{,6} opened OUTSIDE the unit's user namespace), before anything else.
     host_tables = host_tables_from_env()
     if host_tables is not None and not host_tables.sees_root():
         LOG.warning("the host view of /proc/net/tcp shows no root-owned socket: approvals will be refused")
@@ -1149,14 +1158,14 @@ def serve(config_path: Path | str | None = None) -> int:
         return EXIT_CONFIG
     try:
         cfg = settings.load(config_path)
-        # Las carpetas escribibles existen ANTES de la capa: lo que se crea después en una carpeta que contiene el
-        # token escondido (aquí, $HOME) ya no se puede leer (ver landlock_exec --hide). Bajo systemd ya existen.
+        # The writable folders exist BEFORE the layer: whatever is created later in a folder that contains the
+        # hidden token (here, $HOME) can no longer be read (see landlock_exec --hide). Under systemd they already exist.
         private_dir(cfg.state_dir)
         private_dir(cfg.cache_path.parent)
     except (RemoteConfigError, ValueError, OSError) as exc:
         LOG.error("refusing to start: %s", exc)
         return EXIT_CONFIG
-    # Los dos listeners se abren ANTES de la capa de confine(), que niega bind() y listen() a todo el árbol.
+    # Both listeners open BEFORE confine()'s layer, which denies bind() and listen() to the whole tree.
     listeners: list[socket.socket] = []
     try:
         for host, port in ((cfg.host, cfg.port), (cfg.consent_host, cfg.consent_port)):
@@ -1181,7 +1190,7 @@ def serve(config_path: Path | str | None = None) -> int:
             sock.close()
         return 1
     gateway = apps.app.gateway
-    # Un sello REAL antes de atender: si age no puede sellar aquí (sandbox, recursos…), no arranca.
+    # A REAL seal before serving: if age cannot seal here (sandbox, resources…), it does not start.
     if not remote_event(apps.app.audit, "remote.start"):
         LOG.error("refusing to start: the sealed audit log cannot be written")
         if gateway is not None:
@@ -1191,8 +1200,8 @@ def serve(config_path: Path | str | None = None) -> int:
         return EXIT_CONFIG
     public = _uvicorn_server(apps.app, cfg.host, cfg.port, sock=listeners[0], proxy_headers=False,
                              limit_concurrency=PUBLIC_CONCURRENCY, lifespan="on")
-    # Aprobaciones: el client del scope tiene que ser el par TCP REAL (consent.py busca en /proc el dueño de su
-    # socket: solo el tailscaled de root). X-Forwarded-For lo lee consent.py, y solo después de esa revisión.
+    # Approvals: the scope's client must be the REAL TCP peer (consent.py looks up its socket's owner in /proc: only
+    # root's tailscaled). consent.py reads X-Forwarded-For, and only after that check.
     consent = _uvicorn_server(apps.consent_app, cfg.consent_host, cfg.consent_port, sock=listeners[1],
                               proxy_headers=False, limit_concurrency=CONSENT_CONCURRENCY, lifespan="off")
     LOG.info("starting on %s:%d (public, via Funnel) and %s:%d (approvals, tailnet only; peer sockets via %s); "
@@ -1201,14 +1210,14 @@ def serve(config_path: Path | str | None = None) -> int:
     clean = False
     try:
         clean = asyncio.run(_run([public, consent], gateway, apps.app.sink.flush))
-    except SystemExit:  # uvicorn sale así si un puerto falla al arrancar
+    except SystemExit:  # uvicorn exits this way if a port fails to start
         LOG.error("a listener failed to start or stopped")
     finally:
         if gateway is not None:
             gateway.close()
         for sock in listeners:
             sock.close()
-        apps.app.sink.flush(everything=True)  # las cuentas de las ventanas abiertas
+        apps.app.sink.flush(everything=True)  # the counts of the open windows
         remote_event(apps.app.audit, "remote.stop", reason="signal" if clean else "error")
     if not clean:
         LOG.error("stopped without a signal; exiting with an error so systemd restarts it")
@@ -1218,9 +1227,9 @@ def serve(config_path: Path | str | None = None) -> int:
 # ------------------------------------------------------------------------------------------------ check-config
 
 def describe(cfg: RemoteConfig) -> dict[str, Any]:
-    """Lo que se publicaría, sin arrancar nada ni leer secretos: namespaces, nombres publicados (de la allowlist;
-    en vivo solo pasan los que el remoto anote como lectura), puertos y URLs. Nunca refs op://, comandos ni
-    tokens."""
+    """What would be published, without starting anything or reading secrets: namespaces, published names (from
+    the allowlist; live, only those the remote annotates as read-only get through), ports and URLs. Never op://
+    refs, commands or tokens."""
     out: dict[str, Any] = {
         "config": str(cfg.path), "public_url": cfg.public_url, "connector_url": cfg.resource_url,
         "listen": f"{cfg.host}:{cfg.port}", "approvals_listen": f"{cfg.consent_host}:{cfg.consent_port}",
@@ -1240,7 +1249,7 @@ def describe(cfg: RemoteConfig) -> dict[str, Any]:
 
     gcfg = restrict(load_gateway_config(cfg.gateway_config), namespaces=cfg.namespaces,
                     audit_path=cfg.audit_path, cache_path=cfg.cache_path)
-    gateway = Gateway(gcfg, via="remote", secret_reader=lambda ref: "")  # nada se conecta ni se lee aquí
+    gateway = Gateway(gcfg, via="remote", secret_reader=lambda ref: "")  # nothing connects or is read here
     try:
         server = DiegoOSServer(gateway, TOOL_NAMES, name_separator="__", name="diego-os", log_level="WARNING")
         published: dict[str, list[str]] = {}

@@ -1,4 +1,4 @@
-"""MCP por stdio, de punta a punta: lanzo `diego-os-mcp` y hablo JSON-RPC con él."""
+"""MCP over stdio, end to end: spawn `diego-os-mcp` and talk JSON-RPC with it."""
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ class Session:
 @pytest.fixture()
 def session(dsns):
     seed()
-    # Gateway apagado: estas pruebas no tocan los MCP reales (test_gateway_e2e.py prueba el gateway).
+    # Gateway off: these tests do not touch the real MCP servers (test_gateway_e2e.py tests the gateway).
     env = {**os.environ, "DIEGO_OS_GATEWAY_CONFIG": ""}
     s = Session(env)
     init = s.send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -70,7 +70,8 @@ def session(dsns):
 
 def test_only_read_only_tools_are_exposed(session):
     tools = session.send("tools/list", {})["result"]["tools"]
-    assert sorted(t["name"] for t in tools) == sorted(mcp_server.TOOL_NAMES)
+    # stdio (Hermes) = native tools + local-only ones (get_presence; the remote does not have them: test_presence.py).
+    assert sorted(t["name"] for t in tools) == sorted(mcp_server.TOOL_NAMES + mcp_server.LOCAL_ONLY_TOOL_NAMES)
     for t in tools:
         assert t["annotations"]["readOnlyHint"] is True and t["annotations"]["destructiveHint"] is False
         assert not any(word in t["name"] for word in ("create", "update", "delete", "write", "set"))
@@ -97,7 +98,7 @@ def test_bad_arguments_are_tool_errors_not_crashes(session):
     assert result["isError"] is True and "YYYY-MM-DD" in message
     result, _ = session.call("query_events", {"limit": 10_000})
     assert result["isError"] is True
-    _, data = session.call("get_source_status", {})          # el proceso sigue vivo
+    _, data = session.call("get_source_status", {})          # the process is still alive
     assert data["sources"]
 
 
@@ -111,7 +112,7 @@ def test_binary_is_installed():
 
 
 def _seed_desk_power():
-    """Una hora medida (sintética) el 2026-11-15 a las 10:00; el resto del rango no tiene eventos."""
+    """One measured (synthetic) hour on 2026-11-15 at 10:00; the rest of the range has no events."""
     hour = datetime(2026, 11, 15, 10, tzinfo=config.TZ)
     data = {"desk_wh": {"Mac": 18, "Monitor": 22}, "desk_total_wh": 40, "echo_wh": 2, "samples": 4,
             "expected_samples": 4, "from": "2026-11-15T10:00:31-06:00", "to": "2026-11-15T11:00:31-06:00",
@@ -129,7 +130,7 @@ def test_get_desk_energy_over_stdio(session):
     assert "echo" in tools["get_desk_energy"]["description"].lower()
     _seed_desk_power()
     _, data = session.call("get_desk_energy", {"since": "2026-11-15T09:00", "until": "2026-11-15T12:00"})
-    # El adaptador nunca corrió en esta base: lo que no tiene evento es pending, no hueco ni cero.
+    # The adapter never ran on this database: what has no event is pending, not a gap and not zero.
     assert [(r["start"], r["status"]) for r in data["rows"]] == [
         ("2026-11-15T09:00-06:00", "pending"), ("2026-11-15T10:00-06:00", "ok"), ("2026-11-15T11:00-06:00", "pending")]
     assert data["rows"][1]["desk_total_wh"] == 40 and data["rows"][1]["echo_wh"] == 2
@@ -148,12 +149,12 @@ def test_get_desk_energy_errors_are_clear(session):
     assert result["isError"] is True and "since must be before until" in message
     result, message = session.call("get_desk_energy", {"since": "2026-10-01", "until": "2026-11-15"})
     assert result["isError"] is True and "31 days" in message
-    _, data = session.call("get_source_status", {})                 # el proceso sigue vivo
+    _, data = session.call("get_source_status", {})                 # the process is still alive
     assert data["sources"]
 
 def test_charge_date_coverage_over_stdio(session):
     _, data = session.call("get_charged_at_coverage", {"since": "2026-11-01", "until": "2026-11-30"})
-    # La semilla trae una transacción viva de antes de v0.3.0: sin charge_match → not_evaluated, solo conteos.
+    # The seed has a live transaction from before v0.3.0: no charge_match → not_evaluated, counts only.
     assert data["totals"] == {"total": 1, "matched": 0, "ambiguous": 0, "no_candidate": 0, "not_covered": 0,
                               "not_evaluated": 1}
     assert "IGNORE" not in json.dumps(data) and "53350" not in json.dumps(data)
@@ -171,3 +172,34 @@ def test_get_uag_activities_over_stdio(session):
     result, message = session.call("get_uag_activities", {"days_ahead": 7, "until": "2026-12-31"})
     assert result["isError"] is True and "days_ahead" in message
 
+
+
+def test_http_transport_never_follows_redirects_or_proxies(monkeypatch):
+    """Adversarial review 2026-12-19 (S1): a 3xx does not resend the bearer elsewhere and http_proxy does not count."""
+    import http.server
+    import threading
+
+    from diego_os import mcp_client
+
+    hits: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            hits.append(self.path)
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:9/steal")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    try:
+        send = mcp_client._http_transport(f"http://127.0.0.1:{server.server_port}/mcp", timeout=5)
+        with pytest.raises(mcp_client.McpError) as caught:
+            send({"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"Authorization": "Bearer x"})
+        assert caught.value.status == 302 and hits == ["/mcp"]     # arrived directly (no proxy) and did not follow
+    finally:
+        server.shutdown()

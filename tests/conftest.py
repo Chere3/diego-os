@@ -1,11 +1,11 @@
-"""Postgres efímero para tests: contenedor podman en tmpfs, puerto aleatorio en 127.0.0.1.
+"""Throwaway Postgres for tests: podman container on tmpfs, random port on 127.0.0.1.
 
-Las contraseñas se generan en cada corrida y mueren con el contenedor (no son secretos reales).
-Si DIEGO_OS_TEST_ADMIN_DSN está definido, se usa ese servidor en lugar de levantar uno.
+Passwords are generated on every run and die with the container (they are not real secrets).
+If DIEGO_OS_TEST_ADMIN_DSN is set, that server is used instead of starting one.
 
-Bitácoras selladas: `audit_keys` (de sesión, automático) crea una identidad age desechable en una carpeta
-temporal y apunta DIEGO_OS_AUDIT_RECIPIENTS (y config.AUDIT_RECIPIENTS) a su pública. Ningún test usa nunca la
-llave real de Diego. `audit_keys.records(ruta)` descifra una bitácora sellada para revisarla.
+Sealed logs: `audit_keys` (session-scoped, automatic) creates a disposable age identity in a temporary
+folder and points DIEGO_OS_AUDIT_RECIPIENTS (and config.AUDIT_RECIPIENTS) at its public key. No test ever uses
+Diego's real key. `audit_keys.records(path)` decrypts a sealed log to inspect it.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ AGE_KEYGEN = "/usr/bin/age-keygen"
 
 @dataclass(frozen=True)
 class AuditKeys:
-    """Identidad age desechable de la sesión. identity es None si age no está instalado."""
+    """Disposable age identity for the session. identity is None if age is not installed."""
 
     folder: Path
     recipients: Path
@@ -44,7 +44,7 @@ class AuditKeys:
         return self.identity
 
     def records(self, path: Path | str) -> list[dict[str, Any]]:
-        """Registros descifrados (en orden). Falla si alguna línea está dañada."""
+        """Decrypted records (in order). Fails if any line is damaged."""
         from diego_os.sealed_log import read_sealed
 
         records = list(read_sealed(path, self.require()))
@@ -64,21 +64,59 @@ def audit_keys(tmp_path_factory) -> Iterator[AuditKeys]:
         subprocess.run([AGE_KEYGEN, "-o", str(identity)], check=True, capture_output=True)
         recipient = subprocess.run([AGE_KEYGEN, "-y", str(identity)], check=True, capture_output=True,
                                    text=True).stdout.strip()
-        recipients.write_text(f"# desechable, solo para tests\n{recipient}\n", encoding="utf-8")
+        recipients.write_text(f"# disposable, tests only\n{recipient}\n", encoding="utf-8")
         recipients.chmod(0o600)
     mp = pytest.MonkeyPatch()
-    mp.setenv("DIEGO_OS_AUDIT_RECIPIENTS", str(recipients))  # hijos (diego-os-mcp de punta a punta)
-    mp.setattr(config, "AUDIT_RECIPIENTS", recipients)        # este proceso (config ya se importó)
+    mp.setenv("DIEGO_OS_AUDIT_RECIPIENTS", str(recipients))  # children (diego-os-mcp end to end)
+    mp.setattr(config, "AUDIT_RECIPIENTS", recipients)        # this process (config was already imported)
     try:
         yield AuditKeys(folder, recipients, identity, recipient)
     finally:
         mp.undo()
 
+@pytest.fixture(scope="session", autouse=True)
+def no_real_1password_connect(tmp_path_factory) -> Iterator[None]:
+    """No test (nor its children) uses the real 1Password Connect token (it points to a file that does not exist) or
+    the real shared secret cache."""
+    missing = tmp_path_factory.mktemp("no-op-connect") / "op-connect-token"
+    mp = pytest.MonkeyPatch()
+    mp.setenv("DIEGO_OS_OP_CONNECT_TOKEN_FILE", str(missing))
+    # Nor the real shared secret cache ($XDG_RUNTIME_DIR/diego-os/secret-cache): cli.main() and diego-os-mcp turn it
+    # on; the cache tests turn it on by hand in their own folder.
+    mp.setenv("DIEGO_OS_SECRET_CACHE", "off")
+    # Nor the real `op service-account ratelimit` (get_source_status and gateway_status query it): the visibility
+    # tests turn it on with the fake `op`.
+    mp.setenv("DIEGO_OS_OP_RATELIMIT", "off")
+    mp.setattr(config, "OP_CONNECT_TOKEN_FILE", missing)
+    try:
+        yield
+    finally:
+        mp.undo()
+
+
 IMAGE = "docker.io/library/postgres:16"
 
 
-# Carpeta de producción de los lanzadores (la que nombra deploy/gateway.toml).
+# Production launcher folder (the one deploy/gateway.toml names).
 DEPLOY_LAUNCHERS = "/home/user/proyectos/diego-os/deploy/launchers"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def deploy_launchers_from_another_copy() -> Iterator[None]:
+    """The gateway only attests launchers from ITS folder (attest.trusted_launcher_dirs: the one of the code under
+    test). From another copy of the repo (a worktree) deploy/gateway.toml still names the production one: only then
+    is that one added (from the production copy nothing changes). The pin tests use paths outside both."""
+    from diego_os.gateway import attest
+
+    own = attest.trusted_launcher_dirs()
+    extra = os.path.realpath(DEPLOY_LAUNCHERS)
+    if extra in own or not os.path.isdir(extra):
+        yield
+        return
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(attest, "trusted_launcher_dirs", lambda: own | {extra})
+        yield
+
 
 # Tests that verify the reference deployment itself (deploy/*.toml names sibling repos, venvs and launchers under
 # /home/user/proyectos). Elsewhere (a fork, CI) that layout does not exist, so they skip with a clear reason.
@@ -102,23 +140,6 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         if item.nodeid.split("[", 1)[0] in listed:
             item.add_marker(skip)
-
-
-@pytest.fixture(scope="session", autouse=True)
-def deploy_launchers_from_another_copy() -> Iterator[None]:
-    """El gateway solo atestigua lanzadores de SU carpeta (attest.trusted_launcher_dirs: la del código bajo prueba).
-    Desde otra copia del repo (un worktree) deploy/gateway.toml sigue nombrando la de producción: solo entonces se
-    agrega esa (desde la copia de producción no cambia nada). Las pruebas del pin usan rutas fuera de las dos."""
-    from diego_os.gateway import attest
-
-    own = attest.trusted_launcher_dirs()
-    extra = os.path.realpath(DEPLOY_LAUNCHERS)
-    if extra in own or not os.path.isdir(extra):
-        yield
-        return
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(attest, "trusted_launcher_dirs", lambda: own | {extra})
-        yield
 
 
 def _free_port() -> int:
@@ -194,3 +215,14 @@ def dsns(role_dsns, monkeypatch):
         conn.execute("UPDATE sources SET last_attempt_at = NULL, last_success_at = NULL, last_event_ts = NULL, "
                      "status = 'never_run', last_error_class = NULL, adapter_version = NULL")
     return role_dsns
+
+
+@pytest.fixture(scope="session", autouse=True)
+def no_real_presence_config(tmp_path_factory) -> Iterator[None]:
+    """The Smart Life snapshot reads ~/.config/diego-os/presence.toml: no test uses the real one (nor seals with age)."""
+    from diego_os import presence
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(presence, "CONFIG", tmp_path_factory.mktemp("no-presence") / "presence.toml")
+    yield
+    mp.undo()

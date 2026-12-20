@@ -1,11 +1,11 @@
-"""Landlock para procesos de Diego OS (hoy: serve() del MCP remoto y la atestación del gateway).
+"""Landlock for Diego OS processes (today: serve() of the remote MCP and the gateway attestation).
 
-Una sola implementación: deploy/launchers/landlock_exec.py (solo biblioteca estándar, autocontenida). La usan tal
-cual tailscaled del nodo de Funnel, el ExecStart de diego-os-remote y los lanzadores de los hijos stdio; aquí solo se
-carga por ruta para que serve() aplique la MISMA política con la MISMA semántica. readonly_stdio.py se carga igual,
-solo por su parser de opciones: el gateway (gateway/attest.py) deriva de él la política que espera ver en cada hijo.
-imap_rules.py (check_command del canal IMAP de proton) también: el proxy del gateway (gateway/imap_proxy.py) y el hijo
-(imap_channel.py) usan la MISMA función.
+A single implementation: deploy/launchers/landlock_exec.py (standard library only, self-contained). It is used as is
+by tailscaled of the Funnel node, the ExecStart of diego-os-remote and the launchers of the stdio children; here it is
+only loaded by path so that serve() applies the SAME policy with the SAME semantics. readonly_stdio.py is loaded the
+same way, only for its option parser: the gateway (gateway/attest.py) derives from it the policy it expects to see in
+each child. imap_rules.py (check_command of proton's IMAP channel) too: the gateway proxy (gateway/imap_proxy.py) and
+the child (imap_channel.py) use the SAME function.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ def _load(name: str, path: Path) -> ModuleType:
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {path}")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module  # dataclasses lo busca ahí al crear Policy
+    sys.modules[spec.name] = module  # dataclasses looks it up there when creating Policy
     spec.loader.exec_module(module)
     return module
 
@@ -39,11 +39,11 @@ def impl() -> ModuleType:
 
 @functools.cache
 def readonly_impl() -> ModuleType:
-    """readonly_stdio.py (no ejecuta nada al importarse: solo define funciones)."""
+    """readonly_stdio.py (runs nothing on import: it only defines functions)."""
     return _load("diego_os._readonly_stdio", READONLY_LAUNCHER)
 
 
 @functools.cache
 def imap_rules_impl() -> ModuleType:
-    """imap_rules.py: check_command del proxy IMAP de solo lectura (la misma que revisa el hijo antes de mandar)."""
+    """imap_rules.py: check_command of the read-only IMAP proxy (the same one the child checks before sending)."""
     return _load("diego_os._imap_rules", IMAP_RULES)

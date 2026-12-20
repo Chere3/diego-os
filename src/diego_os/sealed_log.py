@@ -1,41 +1,41 @@
-"""Bitácora sellada (`dos-sealed-v1`): cada registro se cifra con age hacia llaves PÚBLICAS cuya privada NO vive
-en este servidor. Quien se lleve el archivo (o el servidor entero, con la service account incluida) no puede
-leerla: solo Diego, en su máquina, con la llave privada de su bóveda personal de 1Password (el mismo modelo de
-llave fuera de línea que docs/diego-os/02-location.md).
+"""Sealed log (`dos-sealed-v1`): every record is encrypted with age to PUBLIC keys whose private key does NOT live
+on this server. Whoever takes the file (or the whole server, service account included) cannot read it: only Diego,
+on his machine, with the private key from his personal 1Password vault (the same offline-key model as
+docs/diego-os/02-location.md).
 
-Formato: una línea por registro, `dos-sealed-v1 <base64 de un archivo age>\\n`. Antes de cifrar, el JSON
-compacto se rellena con espacios hasta un múltiplo de `pad` bytes: el largo de la línea no delata el del
-registro (qué herramienta, qué cliente, cuánto tardó).
+Format: one line per record, `dos-sealed-v1 <base64 of an age file>\\n`. Before encrypting, the compact JSON is
+padded with spaces up to a multiple of `pad` bytes: the line length does not reveal the record's length (which
+tool, which client, how long it took).
 
-Reglas:
-- El texto plano solo viaja por stdin hacia `age -r <llave> [-r <llave>…]`: nunca en argv, en el entorno ni en disco.
-  Las llaves son EXACTAMENTE las que pasaron la revisión (y el fijado): age nunca vuelve a leer el archivo de
-  destinatarios, así que cambiarlo entre la revisión y el sello (o en su lugar, con el mismo tamaño y el mtime de
-  antes) no cambia hacia quién se sella.
-- Destinatarios (por omisión config.AUDIT_RECIPIENTS): cada línea que no es comentario es `age1…`,
-  `ssh-ed25519 …` o `ssh-rsa …`. Se rechaza el archivo si:
-  - trae algo con pinta de llave privada (AGE-SECRET-KEY, PRIVATE KEY);
-  - otros pueden escribirlo (él o su carpeta): quien cambie la pública podría leer lo que venga después;
-  - alguna pública es de una llave cuya privada SÍ está en este servidor (la de respaldos, que la service account
-    lee; las llaves de host de ssh; las de ~/.ssh y las de ~/.config/diego-os con su privada al lado, p. ej.
-    tenaz-sshd/ssh_host_ed25519_key.pub): con ella cualquiera con una shell aquí leería la bitácora;
-  - con `pinned` (el remoto: server.audit_recipient_sha256), alguna llave no está fijada. Huella de una llave:
-    SHA-256 en hex de "<tipo> <base64>" (ssh, sin comentario) o de la cadena "age1…" (age). Quien logre cambiar el
-    archivo por SU pública no recibe nada: se deja de sellar;
-  - age no puede sellar hacia él (sello de prueba real: un typo en el bech32 o una llave ssh truncada pasan la
-    revisión de formato, pero age los rechaza).
-- Sin destinatarios válidos, o si age falla, el registro se DESCARTA. Nunca hay respaldo en texto plano.
-- append() nunca levanta excepción: devuelve False si el registro no quedó sellado. Tras un fallo, `available` es
-  False hasta que un sello de prueba (como mucho uno cada probe_interval segundos) o el siguiente append salen
-  bien: quien depende de la bitácora (el remoto) deja de atender en vez de atender sin registro.
-- Escritura: bajo flock del archivo (entre procesos e instancias), una línea completa o nada. Si el write falla o
-  queda corto, el archivo se recorta a su tamaño anterior; y si el último byte no es "\\n" (un proceso muerto a
-  media línea), la nueva línea empieza con uno: una línea rota nunca deja ilegible el registro siguiente.
-- age nunca corre en el hilo de un loop de eventos: ahí `reason` solo hace la revisión sin sello de prueba (y no la
-  guarda) y `available` no lanza el sello de recuperación. append() y lo demás se llaman desde hilos de trabajo.
+Rules:
+- Plaintext only travels over stdin to `age -r <key> [-r <key>…]`: never in argv, the environment or on disk.
+  The keys are EXACTLY the ones that passed the check (and the pinning): age never reads the recipients file
+  again, so changing it between the check and the seal (or in place, with the same size and the old mtime)
+  does not change who it is sealed to.
+- Recipients (default config.AUDIT_RECIPIENTS): every non-comment line is `age1…`, `ssh-ed25519 …` or
+  `ssh-rsa …`. The file is rejected if:
+  - it carries anything that looks like a private key (AGE-SECRET-KEY, PRIVATE KEY);
+  - others can write it (the file or its folder): whoever changes the public key could read what comes after;
+  - some public key belongs to a key whose private half IS on this server (the backup one, which the service
+    account reads; the ssh host keys; those in ~/.ssh and in ~/.config/diego-os with their private key next to
+    them, e.g. tenaz-sshd/ssh_host_ed25519_key.pub): with it anyone with a shell here could read the log;
+  - with `pinned` (the remote: server.audit_recipient_sha256), some key is not pinned. A key's fingerprint:
+    hex SHA-256 of "<type> <base64>" (ssh, no comment) or of the string "age1…" (age). Whoever manages to swap the
+    file for THEIR public key receives nothing: sealing stops;
+  - age cannot seal to it (a real test seal: a typo in the bech32 or a truncated ssh key pass the format check,
+    but age rejects them).
+- Without valid recipients, or if age fails, the record is DROPPED. There is never a plaintext fallback.
+- append() never raises: it returns False if the record was not sealed. After a failure, `available` is False
+  until a test seal (at most one every probe_interval seconds) or the next append succeeds: whoever depends on
+  the log (the remote) stops serving instead of serving without a record.
+- Writing: under the file's flock (across processes and instances), a whole line or nothing. If the write fails
+  or comes up short, the file is truncated back to its previous size; and if the last byte is not "\\n" (a process
+  that died mid-line), the new line starts with one: a broken line never makes the next record unreadable.
+- age never runs on an event loop thread: there `reason` only does the check without a test seal (and does not
+  store it) and `available` does not launch the recovery seal. append() and the rest are called from worker threads.
 
-Lectura (solo en la máquina de Diego): read_sealed(archivo, identidad) o `diego-os audit-read`.
-Bitácoras viejas en texto plano: seal_file() o `diego-os audit-seal` (sella y luego `shred -u`).
+Reading (only on Diego's machine): read_sealed(file, identity) or `diego-os audit-read`.
+Old plaintext logs: seal_file() or `diego-os audit-seal` (seals and then `shred -u`).
 """
 
 from __future__ import annotations
@@ -62,12 +62,12 @@ from . import config
 
 MAGIC = "dos-sealed-v1"
 AGE_HEADER = b"age-encryption.org/v1\n"
-# age no necesita nada del entorno para cifrar hacia destinatarios ni para descifrar con un archivo.
+# age needs nothing from the environment to encrypt to recipients or to decrypt with a file.
 AGE_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 AGE_TIMEOUT_SECONDS = 10.0
 SEAL_FILE_TIMEOUT_SECONDS = 600.0
 MAX_RECIPIENTS_BYTES = 64 * 1024
-MAX_IDENTITY_BYTES = 32 * 1024  # cabe de sobra en el búfer de un pipe (se escribe antes de lanzar age)
+MAX_IDENTITY_BYTES = 32 * 1024  # fits easily in a pipe buffer (written before launching age)
 MAX_LINE_BYTES = 1024 * 1024
 PROBE_INTERVAL_SECONDS = 5.0
 
@@ -75,7 +75,7 @@ _AGE_RECIPIENT = re.compile(r"^age1[0-9a-z]{50,}$")
 _SSH_RECIPIENT = re.compile(r"^(?:ssh-ed25519|ssh-rsa) AAAA[0-9A-Za-z+/]+={0,3}(?: [^\r\n]*)?$")
 _PRIVATE_MARKERS = ("AGE-SECRET-KEY", "PRIVATE KEY")
 
-# Motivos (cortos, sin rutas ni contenido): gateway_status los muestra tal cual.
+# Reasons (short, no paths or content): gateway_status shows them as is.
 RECIPIENTS_MISSING = "recipients_missing"
 RECIPIENTS_UNREADABLE = "recipients_unreadable"
 RECIPIENTS_INSECURE = "recipients_insecure_permissions"
@@ -90,12 +90,12 @@ SEAL_FAILED = "last_seal_failed"
 
 
 class SealError(RuntimeError):
-    """Error de seal_file/read_sealed. El mensaje solo trae motivos y rutas, nunca contenido."""
+    """seal_file/read_sealed error. The message only carries reasons and paths, never content."""
 
 
 def private_dir(path: Path) -> None:
-    """Crea la carpeta 0700 si no existe. Una que ya existe no se toca: puede ser compartida (p. ej.
-    ~/.local/state/diego-os) y los archivos que se escriben en ella ya son 0600."""
+    """Creates the folder 0700 if it does not exist. An existing one is left alone: it may be shared (e.g.
+    ~/.local/state/diego-os) and the files written in it are already 0600."""
     if path.is_dir():
         return
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -103,8 +103,8 @@ def private_dir(path: Path) -> None:
 
 
 def _recipients_signature(path: Path) -> tuple[int, ...] | None:
-    """Lo que cambia si alguien toca el archivo o su carpeta. ctime incluido: reescribirlo en su lugar con el mismo
-    tamaño y devolverle el mtime con utime cambia el ctime (que un proceso sin privilegios no puede fijar)."""
+    """What changes if someone touches the file or its folder. ctime included: rewriting it in place with the same
+    size and restoring the mtime with utime changes the ctime (which an unprivileged process cannot set)."""
     try:
         st = os.stat(path)
         parent = os.stat(path.parent)
@@ -115,7 +115,7 @@ def _recipients_signature(path: Path) -> tuple[int, ...] | None:
 
 
 def _key_material(line: str) -> str | None:
-    """La llave de una línea de destinatario (sin comentario), o None si la línea no es un destinatario."""
+    """The key of a recipient line (no comment), or None if the line is not a recipient."""
     if _AGE_RECIPIENT.fullmatch(line):
         return line
     if _SSH_RECIPIENT.fullmatch(line):
@@ -128,11 +128,11 @@ def _public_keys(text: str) -> set[str]:
     return {key for raw in text.splitlines() if (key := _key_material(raw.strip())) is not None}
 
 
-MAX_HELD_SCAN = 512  # tope de archivos .pub revisados bajo ~/.config/diego-os
+MAX_HELD_SCAN = 512  # cap on .pub files checked under ~/.config/diego-os
 
 
 def _on_event_loop() -> bool:
-    """True si este hilo corre un loop de asyncio (ahí nunca se lanza age: bloquearía todas las conexiones)."""
+    """True if this thread runs an asyncio loop (age is never launched there: it would block every connection)."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
@@ -141,13 +141,13 @@ def _on_event_loop() -> bool:
 
 
 def recipient_fingerprint(key: str) -> str:
-    """Huella para fijar un destinatario: SHA-256 en hex de "<tipo> <base64>" (ssh, sin comentario) o de "age1…"."""
+    """Fingerprint to pin a recipient: hex SHA-256 of "<type> <base64>" (ssh, no comment) or of "age1…"."""
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
 def recipient_fingerprints(path: Path | str) -> list[str]:
-    """Huellas de las llaves de un archivo de destinatarios (sin validarlo). Para check-config y la documentación:
-    una pública no es secreta."""
+    """Fingerprints of the keys in a recipients file (without validating it). For check-config and the docs:
+    a public key is not secret."""
     try:
         with open(path, "rb") as f:
             text = f.read(MAX_RECIPIENTS_BYTES).decode("utf-8", "replace")
@@ -157,7 +157,7 @@ def recipient_fingerprints(path: Path | str) -> list[str]:
 
 
 def _pubs_with_private_sibling(root: Path) -> list[Path]:
-    """Los .pub bajo `root` (sin seguir symlinks de carpetas) cuya privada (el mismo nombre sin .pub) existe."""
+    """The .pub files under `root` (not following folder symlinks) whose private key (same name without .pub) exists."""
     found: list[Path] = []
     for folder, dirs, files in os.walk(root, followlinks=False):
         dirs.sort()
@@ -170,9 +170,9 @@ def _pubs_with_private_sibling(root: Path) -> list[Path]:
 
 
 def held_key_files() -> list[Path]:
-    """Públicas cuya llave PRIVADA vive en este servidor: la de respaldos (la service account lee su privada para la
-    prueba de restauración), las llaves de host de ssh, y las de ~/.ssh y ~/.config/diego-os (p. ej. la llave de
-    host de tenaz-sshd) que tienen su privada al lado."""
+    """Public keys whose PRIVATE key lives on this server: the backup one (the service account reads its private key
+    for the restore test), the ssh host keys, and those in ~/.ssh and ~/.config/diego-os (e.g. the tenaz-sshd host
+    key) that have their private key next to them."""
     files = [config.BACKUP_RECIPIENT, *sorted(Path("/etc/ssh").glob("ssh_host_*_key.pub"))]
     files += [p for p in sorted((config.HOME / ".ssh").glob("*.pub")) if p.with_suffix("").exists()]
     files += _pubs_with_private_sibling(config.HOME / ".config" / "diego-os")
@@ -180,8 +180,8 @@ def held_key_files() -> list[Path]:
 
 
 def server_held_keys(files: Iterable[Path] | None = None) -> set[str]:
-    """Llaves (tipo + material) de held_key_files(). Un archivo que no se puede leer se ignora (p. ej. ~/.ssh,
-    oculto dentro del sandbox del servicio: ahí lo revisa check-config, que corre fuera)."""
+    """Keys (type + material) from held_key_files(). A file that cannot be read is ignored (e.g. ~/.ssh,
+    hidden inside the service sandbox: check-config, which runs outside, checks it there)."""
     keys: set[str] = set()
     for path in held_key_files() if files is None else files:
         try:
@@ -194,7 +194,7 @@ def server_held_keys(files: Iterable[Path] | None = None) -> set[str]:
 
 
 def _age_recipient_args(keys: Iterable[str]) -> list[str]:
-    """`-r <llave>` por cada llave ya revisada (una pública no es secreta: puede ir en argv)."""
+    """`-r <key>` for each already-checked key (a public key is not secret: it can go in argv)."""
     args: list[str] = []
     for key in sorted(keys):
         args += ["-r", key]
@@ -202,7 +202,7 @@ def _age_recipient_args(keys: Iterable[str]) -> list[str]:
 
 
 def _probe_seal(age: str, keys: Iterable[str]) -> bool:
-    """Sello de prueba de verdad hacia esas llaves (`age -r …`) sobre una entrada vacía, a la basura."""
+    """A real test seal to those keys (`age -r …`) over an empty input, thrown away."""
     args = _age_recipient_args(keys)
     if not args:
         return False
@@ -216,8 +216,8 @@ def _probe_seal(age: str, keys: Iterable[str]) -> bool:
 
 def recipient_keys(path: Path, age_bin: str | None = None, *, held_keys: Iterable[str] | None = None,
                    probe: bool = True, pinned: Iterable[str] | None = None) -> tuple[str | None, frozenset[str]]:
-    """(motivo, llaves): motivo None si el archivo sirve para sellar, y entonces las llaves (tipo + material, sin
-    comentario) hacia las que se sella; si no, el motivo (corto) y ninguna llave. Ver check_recipients."""
+    """(reason, keys): reason None if the file can be used for sealing, and then the keys (type + material, no
+    comment) it seals to; otherwise the (short) reason and no keys. See check_recipients."""
     age = age_bin or config.AGE_BIN
     none: frozenset[str] = frozenset()
     if not os.access(age, os.X_OK):
@@ -231,16 +231,16 @@ def recipient_keys(path: Path, age_bin: str | None = None, *, held_keys: Iterabl
         return RECIPIENTS_UNREADABLE, none
     if not stat.S_ISREG(st.st_mode):
         return RECIPIENTS_UNREADABLE, none
-    # Solo el dueño (o root) puede cambiarlo: quien cambie la pública leería todo lo que venga después.
+    # Only the owner (or root) may change it: whoever changes the public key would read everything that comes after.
     if st.st_mode & 0o022 or st.st_uid not in (os.geteuid(), 0) or parent.st_uid not in (os.geteuid(), 0):
         return RECIPIENTS_INSECURE, none
-    # Una carpeta que otros pueden escribir permite cambiar el archivo por otro (sin sticky bit, ni eso).
+    # A folder others can write lets them swap the file for another one (without the sticky bit, even that).
     if parent.st_mode & 0o002 or (parent.st_mode & 0o020 and not parent.st_mode & stat.S_ISVTX):
         return RECIPIENTS_INSECURE, none
     if st.st_size > MAX_RECIPIENTS_BYTES:
         return RECIPIENTS_INVALID, none
     try:
-        # Se lee UNA vez: lo que se revisa es exactamente lo que se usa para sellar.
+        # Read ONCE: what is checked is exactly what is used for sealing.
         with open(path, "rb") as f:
             text = f.read(MAX_RECIPIENTS_BYTES + 1).decode("utf-8")
     except UnicodeDecodeError:
@@ -273,9 +273,9 @@ def recipient_keys(path: Path, age_bin: str | None = None, *, held_keys: Iterabl
 
 def check_recipients(path: Path, age_bin: str | None = None, *, held_keys: Iterable[str] | None = None,
                      probe: bool = True, pinned: Iterable[str] | None = None) -> str | None:
-    """None si el archivo sirve para sellar; si no, el motivo (corto). held_keys: públicas prohibidas (por omisión
-    server_held_keys()); pinned: si se da, cada llave debe tener su huella (recipient_fingerprint) en esta lista
-    (vacía = ninguna sirve); probe: además, un sello de prueba con age (hacia las llaves leídas, con -r)."""
+    """None if the file can be used for sealing; otherwise the (short) reason. held_keys: forbidden public keys
+    (default server_held_keys()); pinned: if given, every key must have its fingerprint (recipient_fingerprint) in
+    this list (empty = none qualifies); probe: also, a test seal with age (to the keys read, with -r)."""
     return recipient_keys(path, age_bin, held_keys=held_keys, probe=probe, pinned=pinned)[0]
 
 
@@ -284,9 +284,9 @@ def _pad(data: bytes, pad: int) -> bytes:
 
 
 class SealedLog:
-    """Bitácora append-only sellada con age. Segura entre hilos; entre procesos (y entre instancias) cada línea se
-    escribe bajo flock del archivo, con O_APPEND. pinned: huellas permitidas de los destinatarios (None = sin
-    fijar, como el gateway por stdio)."""
+    """Append-only log sealed with age. Thread-safe; across processes (and instances) every line is written under
+    the file's flock, with O_APPEND. pinned: allowed recipient fingerprints (None = not pinned, like the stdio
+    gateway)."""
 
     def __init__(self, path: Path | str, recipients_path: Path | str | None = None, *,
                  age_bin: str | None = None, pad: int = 512, timeout: float = AGE_TIMEOUT_SECONDS,
@@ -300,19 +300,19 @@ class SealedLog:
         self.probe_interval = probe_interval
         self.dropped = 0
         self._lock = threading.Lock()
-        # (firma del archivo, motivo, llaves revisadas): se sella SOLO hacia esas llaves.
+        # (file signature, reason, checked keys): sealing goes ONLY to those keys.
         self._checked: tuple[tuple[int, ...] | None, str | None, frozenset[str]] | None = None
-        # Tras un append fallido (age falló, no se pudo escribir…): no disponible hasta que algo salga bien.
+        # After a failed append (age failed, could not write…): unavailable until something succeeds.
         self._failing = False
         self._next_probe = 0.0
 
-    # --- destinatarios ---
+    # --- recipients ---
 
     def _reason(self, *, blocking: bool = True) -> str | None:
-        """Revalida solo si el archivo (o su carpeta) cambió: si Diego lo instala después de arrancar, se
-        empieza a sellar sin reiniciar; si alguien lo vuelve escribible para otros, se deja de sellar.
-        blocking=False (en un loop de eventos): sin sello de prueba y sin guardar el resultado; lo completo lo hace
-        el siguiente append, que corre en un hilo."""
+        """Revalidates only if the file (or its folder) changed: if Diego installs it after startup, sealing starts
+        without a restart; if someone makes it writable for others, sealing stops.
+        blocking=False (on an event loop): no test seal and the result is not stored; the full check is done by
+        the next append, which runs on a thread."""
         signature = _recipients_signature(self.recipients_path)
         checked = self._checked
         if checked is not None and signature is not None and checked[0] == signature:
@@ -324,28 +324,28 @@ class SealedLog:
         return reason
 
     def _keys(self) -> frozenset[str]:
-        """Las llaves de la última revisión buena (vacío si no la hay). Llamar después de _reason()."""
+        """The keys from the last good check (empty if there is none). Call after _reason()."""
         checked = self._checked
         return checked[2] if checked is not None and checked[1] is None else frozenset()
 
     @property
     def reason(self) -> str | None:
-        """None si se puede sellar; si no, por qué no (recipients_missing, private_key_in_recipients…). En el hilo
-        de un loop de eventos nunca lanza age (ver _reason)."""
+        """None if sealing is possible; otherwise why not (recipients_missing, private_key_in_recipients…). On an
+        event loop thread it never launches age (see _reason)."""
         try:
             return self._reason(blocking=not _on_event_loop())
-        except Exception:  # noqa: BLE001 - nunca rompe a quien pregunta
+        except Exception:  # noqa: BLE001 - never breaks the caller
             return RECIPIENTS_UNREADABLE
 
     @property
     def failing(self) -> bool:
-        """True si el último intento de sellar falló (y no ha habido uno bueno desde entonces)."""
+        """True if the last sealing attempt failed (and there has been no good one since)."""
         return self._failing
 
     @property
     def available(self) -> bool:
-        """True si se puede sellar: destinatarios válidos y, si el último append falló, un sello de prueba bueno.
-        En el hilo de un loop de eventos no hay sello de prueba: tras un fallo da False (lo recupera un hilo)."""
+        """True if sealing is possible: valid recipients and, if the last append failed, a good test seal.
+        On an event loop thread there is no test seal: after a failure it gives False (a thread recovers it)."""
         if self.reason is not None:
             return False
         if not self._failing:
@@ -358,8 +358,8 @@ class SealedLog:
         self._next_probe = time.monotonic() + self.probe_interval
 
     def _recover(self) -> bool:
-        """Sello de prueba (sin escribir ningún registro) y apertura del archivo para agregar. Como mucho uno cada
-        probe_interval segundos: quien abusa no multiplica el trabajo de age."""
+        """Test seal (without writing any record) and opening the file for append. At most one every
+        probe_interval seconds: an abuser cannot multiply age's work."""
         with self._lock:
             if not self._failing:
                 return True
@@ -373,15 +373,15 @@ class SealedLog:
                 private_dir(self.path.parent)
                 fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
                 os.close(fd)
-            except Exception:  # noqa: BLE001 - sigue sin estar disponible
+            except Exception:  # noqa: BLE001 - still unavailable
                 return False
             self._failing = False
             return True
 
-    # --- escritura ---
+    # --- writing ---
 
     def _seal(self, plaintext: bytes) -> bytes | None:
-        """Sella hacia las llaves de la última revisión (nunca relee el archivo: lo revisado es lo que se usa)."""
+        """Seals to the keys from the last check (never rereads the file: what was checked is what is used)."""
         args = _age_recipient_args(self._keys())
         if not args:
             return None
@@ -396,9 +396,9 @@ class SealedLog:
         return proc.stdout
 
     def _write(self, line: bytes) -> None:
-        """Una línea completa o nada, bajo flock del archivo (el servicio, la CLI y otra instancia escriben al
-        mismo): si el write falla o queda corto, se recorta al tamaño de antes. Si la última línea quedó rota (un
-        proceso muerto a media escritura), la nueva empieza en una línea propia."""
+        """A whole line or nothing, under the file's flock (the service, the CLI and another instance write to the
+        same one): if the write fails or comes up short, it is truncated back to the previous size. If the last
+        line was left broken (a process that died mid-write), the new one starts on its own line."""
         private_dir(self.path.parent)
         fd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
@@ -423,10 +423,10 @@ class SealedLog:
                     os.ftruncate(fd, size)
                 raise
         finally:
-            os.close(fd)  # suelta el flock
+            os.close(fd)  # releases the flock
 
     def append(self, record: dict[str, Any]) -> bool:
-        """Sella y agrega un registro. True solo si la línea cifrada quedó escrita. Nunca levanta."""
+        """Seals and appends a record. True only if the encrypted line was written. Never raises."""
         try:
             data = json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
         except (TypeError, ValueError):
@@ -447,16 +447,16 @@ class SealedLog:
                 self._write(f"{MAGIC} {base64.b64encode(sealed).decode('ascii')}\n".encode("ascii"))
                 self._failing = False
                 return True
-            except Exception:  # noqa: BLE001 - la bitácora nunca rompe a quien la llama (ni escribe a stdout)
+            except Exception:  # noqa: BLE001 - the log never breaks its caller (nor writes to stdout)
                 self._mark_failed()
                 return False
 
 
-# --- lectura (máquina de Diego) ---
+# --- reading (Diego's machine) ---
 
 def _decrypt(age_bin: str, identity: bytes, blob: bytes) -> bytes | None:
-    """La identidad viaja por un pipe (/dev/fd/N): se lee una sola vez (sirve con `--identity <(op read …)`) y
-    nunca toca disco."""
+    """The identity travels through a pipe (/dev/fd/N): it is read only once (works with `--identity <(op read …)`)
+    and never touches disk."""
     read_fd, write_fd = os.pipe()
     try:
         try:
@@ -475,8 +475,8 @@ def _decrypt(age_bin: str, identity: bytes, blob: bytes) -> bytes | None:
 
 def read_sealed(path: Path | str, identity_path: Path | str, *, age_bin: str | None = None
                 ) -> Iterator[dict[str, Any]]:
-    """Descifra cada línea con `age -d -i <identidad>` y devuelve sus registros, en orden. Una línea dañada no
-    detiene la lectura: sale como {"_corrupt": True, "_line": n, "_reason": "bad_prefix" | "bad_base64" |
+    """Decrypts each line with `age -d -i <identity>` and yields its records, in order. A damaged line does not
+    stop the read: it comes out as {"_corrupt": True, "_line": n, "_reason": "bad_prefix" | "bad_base64" |
     "decrypt_failed" | "bad_json"}."""
     age = age_bin or config.AGE_BIN
     try:
@@ -519,12 +519,12 @@ def _read_line(age: str, identity: bytes, number: int, line: bytes) -> dict[str,
     return record if isinstance(record, dict) else corrupt("bad_json")
 
 
-# --- sellar bitácoras viejas en texto plano ---
+# --- sealing old plaintext logs ---
 
 def seal_file(src: Path | str, dst: Path | str, *, recipients_path: Path | str | None = None,
               age_bin: str | None = None) -> int:
-    """Cifra un archivo completo con age (hacia las llaves revisadas, `-r`) en dst (0600; nunca sobreescribe). Verifica que dst no esté vacío,
-    empiece con la cabecera de age y sea más grande que src. NO borra src. Devuelve los bytes de dst."""
+    """Encrypts a whole file with age (to the checked keys, `-r`) into dst (0600; never overwrites). Checks that dst
+    is not empty, starts with the age header and is larger than src. Does NOT delete src. Returns dst's bytes."""
     src, dst = Path(src), Path(dst)
     recipients = Path(recipients_path) if recipients_path is not None else config.AUDIT_RECIPIENTS
     age = age_bin or config.AGE_BIN

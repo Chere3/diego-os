@@ -1,25 +1,25 @@
--- Diego Money, fase 2: usuario MySQL de SOLO LECTURA para la instancia MCP diego-money-mcp-ro.
--- PLANTILLA: no se aplica sola (ver README.md, paso 3). Se corre como root DENTRO de whisper-money-diego_mysql_1,
--- renderizada por `op inject` y pasada por un pipe: la contraseña nunca queda en disco, en argv ni en el historial.
+-- Diego Money, phase 2: READ-ONLY MySQL user for the diego-money-mcp-ro MCP instance.
+-- TEMPLATE: not applied on its own (see README.md, step 3). Run as root INSIDE whisper-money-diego_mysql_1,
+-- rendered by `op inject` and passed through a pipe: the password never lands on disk, in argv or in the history.
 --
--- Host: la subred de la red de podman whisper-money-diego_default (10.89.1.0/24 el 2026-12-14; verificar antes con
---   podman network inspect whisper-money-diego_default (ver Subnets; sin llaves dobles aqui por op inject)
--- y, si cambió, reemplazar 10.89.1.% en TODAS las líneas).
+-- Host: the subnet of the podman network whisper-money-diego_default (10.89.1.0/24 on 2026-12-14; check first with
+--   podman network inspect whisper-money-diego_default (see Subnets; no double braces here because of op inject)
+-- and, if it changed, replace 10.89.1.% on ALL lines).
 --
--- Lo que puede (y nada más; `diego-os attest money` lo comprueba con SHOW GRANTS y falla si hay de más o de menos):
--- - SELECT en `whisper\_money`.* : la base completa (las herramientas de lectura de la allowlist del gateway).
---   La barra importa: sin ella, "_" es comodín y el permiso cubriría cualquier base "whisper?money".
--- - UPDATE (last_used_at, updated_at) en personal_access_tokens: Sanctum (Guard.php) actualiza last_used_at en
---   CADA solicitud y no lo rescata; sin esto cada llamada sería un 500. Solo esas dos columnas: ni abilities, ni
---   token, ni expires_at, ni ninguna tabla de finanzas.
--- - INSERT en mcp_tool_calls (solo esa tabla): la métrica de uso de McpTool::handle (usuario, herramienta y hora; la
---   app principal ya la escribe en fase 1). Sin él, CADA llamada deja en los registros del contenedor un
---   QueryException rescatado con el SQL y sus valores (usuario, herramienta, hora): un rastro en texto plano, fuera de
---   la bitácora sellada. Así, un 1142/1143 en `podman logs` siempre significa una escritura inesperada (paso 6). El
---   verificador acepta también la variante sin este GRANT (si Diego prefiere quitarlo).
+-- What it can do (and nothing else; `diego-os attest money` checks it with SHOW GRANTS and fails on too much or too little):
+-- - SELECT on `whisper\_money`.* : the whole database (the read tools in the gateway's allowlist).
+--   The backslash matters: without it, "_" is a wildcard and the grant would cover any "whisper?money" database.
+-- - UPDATE (last_used_at, updated_at) on personal_access_tokens: Sanctum (Guard.php) updates last_used_at on
+--   EVERY request and does not catch the error; without this every call would be a 500. Only those two columns: not
+--   abilities, not token, not expires_at, and no finance table.
+-- - INSERT on mcp_tool_calls (only that table): McpTool::handle's usage metric (user, tool and time; the
+--   main app already writes it in phase 1). Without it, EVERY call leaves in the container logs a caught
+--   QueryException with the SQL and its values (user, tool, time): a plain-text trail, outside the
+--   sealed log. This way, a 1142/1143 in `podman logs` always means an unexpected write (step 6). The
+--   checker also accepts the variant without this GRANT (if Diego prefers to remove it).
 --
--- La contraseña: campo db_password del ítem "Diego Money MCP RO" (bóveda Hermes Automation), generada SOLO con
--- letras y dígitos (va dentro de una cadena SQL entre comillas simples).
+-- The password: the db_password field of the "Diego Money MCP RO" item (vault Hermes Automation), generated ONLY with
+-- letters and digits (it goes inside a single-quoted SQL string).
 
 CREATE USER 'wm_mcp_ro'@'10.89.1.%'
   IDENTIFIED BY '{{ op://Hermes Automation/Diego Money MCP RO/db_password }}'

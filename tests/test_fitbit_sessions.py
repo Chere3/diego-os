@@ -1,4 +1,4 @@
-"""Sesiones de sueño y ejercicio desde raw.sqlite3 (datos sintéticos, con la forma real de la API)."""
+"""Sleep and exercise sessions from raw.sqlite3 (synthetic data, with the real API shape)."""
 
 from __future__ import annotations
 
@@ -58,8 +58,8 @@ def test_sleep_session_wake_date_is_local_end_day():
     e = normalize_sleep(NIGHT, "2026-11-15")
     assert e.type == "sleep_session" and e.source_id == "s1"
     assert e.ts == datetime(2026, 11, 15, 5, 31, tzinfo=UTC)
-    assert e.local_date == date(2026, 11, 14)            # empezó la noche del 14
-    assert e.data["wake_date"] == "2026-11-15"           # despertó el 15
+    assert e.local_date == date(2026, 11, 14)            # started the night of the 14th
+    assert e.data["wake_date"] == "2026-11-15"           # woke up on the 15th
     assert e.data["end_local"] == "2026-11-15T06:47:00-06:00"
     assert e.data["minutes_asleep"] == 401 and e.data["nap"] is False
     assert e.data["stages_minutes"] == {"deep": 60, "rem": 80}
@@ -107,7 +107,7 @@ def test_sessions_idempotent_and_resegmentation_soft_deletes(dsns, tmp_path):
         first = FitbitAdapter(db_path=path, days=None).run(conn)
         second = FitbitAdapter(db_path=path, days=None).run(conn)
         assert (first.inserted, second.inserted, second.unchanged) == (3, 0, 3)
-        # Fitbit re-segmenta la siesta: nap-a desaparece y aparece nap-b.
+        # Fitbit re-segments the nap: nap-a disappears and nap-b appears.
         nap_b = sleep_point("nap-b", "2026-11-15T20:00:00Z", "2026-11-15T20:40:00Z", nap=True, asleep="33")
         make_raw_db(raw, {("sleep", "2026-11-15"): [NIGHT, nap_b]})
         third = FitbitAdapter(db_path=path, days=None).run(conn)

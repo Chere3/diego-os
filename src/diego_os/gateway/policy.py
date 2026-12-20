@@ -1,14 +1,14 @@
-"""Regla de publicación del gateway. Todo debe cumplirse:
+"""The gateway's publication rule. All of it must hold:
 
-1. La herramienta está en la allowlist de su servidor (deploy/gateway.toml).
-2. El servidor remoto la ofrece ahora mismo.
-3. Es de solo lectura: readOnlyHint true y destructiveHint no true. Si el servidor no manda NINGUNA
-   anotación (o solo `title`) y la estrofa trae attest_read_only, cuenta como lectura. Un readOnlyHint false
-   o un destructiveHint true explícitos nunca se pueden anular. Falla cerrado ante anotaciones raras: una
-   pista que no es booleana ("true", null…) o claves desconocidas (¿una pista mal escrita?) → bad_annotations.
-4. Su nombre no parece de escritura: tokens snake_case/camelCase/dígitos contra WRITE_TOKENS, y verbos
-   núcleo pegados a otra palabra (turnon, poweroff, sendmessage, itemdelete). Falla cerrado: un falso
-   positivo (p. ej. `spending_by_label`, `oralb_sync_health`) se queda fuera, y está bien.
+1. The tool is in its server's allowlist (deploy/gateway.toml).
+2. The remote server offers it right now.
+3. It is read-only: readOnlyHint true and destructiveHint not true. If the server sends NO
+   annotation at all (or only `title`) and the stanza has attest_read_only, it counts as a read. An explicit
+   readOnlyHint false or destructiveHint true can never be overridden. Fails closed on odd annotations: a
+   hint that is not boolean ("true", null…) or unknown keys (a misspelled hint?) → bad_annotations.
+4. Its name does not look like a write: snake_case/camelCase/digit tokens against WRITE_TOKENS, and core
+   verbs fused to another word (turnon, poweroff, sendmessage, itemdelete). Fails closed: a false
+   positive (e.g. `spending_by_label`, `oralb_sync_health`) stays out, and that is fine.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-# Verbos (y algunas palabras) de escritura. Si cualquier token del nombre está aquí, no se publica.
+# Write verbs (and some words). If any token of the name is here, it is not published.
 WRITE_TOKENS = frozenset({
     "set", "create", "update", "delete", "remove", "send", "speak", "announce", "turn", "toggle", "switch",
     "power", "play", "stop", "start", "move", "transfer", "pay", "write", "add", "edit", "post", "reply",
@@ -38,25 +38,25 @@ WRITE_TOKENS = frozenset({
     "categorize", "recategorize", "uncategorize", "split", "unsplit", "tag", "untag", "settle",
     "wake", "shutdown", "suspend", "dispatch", "emit", "revert", "rollback", "undo", "redo",
 })
-# Verbos núcleo que también se buscan pegados a otra palabra: al inicio de cualquier token (turnon,
-# poweroff, sendmessage, setmode) y, los de más de 3 letras, al final (itemdelete, overwrite, unsplit).
+# Core verbs that are also searched for fused to another word: at the start of any token (turnon,
+# poweroff, sendmessage, setmode) and, for those longer than 3 letters, at the end (itemdelete, overwrite, unsplit).
 FUSED_VERBS = ("set", "turn", "power", "send", "delete", "speak", "announce", "pay", "transfer", "toggle",
                "switch", "remove", "create", "update", "write", "categorize", "split")
-# Sustantivos de lectura que empiezan como un verbo núcleo (no son órdenes): no se marcan por estar pegados.
+# Read nouns that start like a core verb (they are not commands): not flagged for being fused.
 FUSED_EXCEPTIONS = frozenset({"setting", "settings", "sender", "senders", "speaker", "speakers", "payment",
                               "payments", "payee", "payees"})
 
 TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 HINT_KEYS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
-# Lo único que puede traer una herramienta "sin anotaciones" para poder atestiguarse.
+# The only thing a tool "without annotations" may carry and still be attested.
 BARE_ANNOTATION_KEYS = frozenset({"title"})
-# Hermes nombra mcp__diego_os__<nombre con "_">; su límite es 64 → nuestro nombre publicado ≤ 64 - 15.
+# Hermes names it mcp__diego_os__<name with "_">; its limit is 64 → our published name ≤ 64 - 15.
 HERMES_PREFIX = "mcp__diego_os__"
 MAX_PUBLISHED_NAME = 64 - len(HERMES_PREFIX)
 MAX_DESCRIPTION = 140
 MAX_PROP_DESCRIPTION = 40
 
-# Códigos de exclusión (gateway_status los muestra tal cual).
+# Exclusion codes (gateway_status shows them as is).
 NOT_ALLOWLISTED = "not_allowlisted"
 NOT_OFFERED = "not_offered"
 NOT_READ_ONLY = "not_read_only"
@@ -69,7 +69,7 @@ BAD_SCHEMA = "bad_schema"
 
 
 def name_tokens(name: str) -> list[str]:
-    """snake_case, camelCase, puntos y dígitos separan tokens: `set2_mode` → set, 2, mode."""
+    """snake_case, camelCase, dots and digits split tokens: `set2_mode` → set, 2, mode."""
     spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
     return re.findall(r"[a-z]+|[0-9]+", spaced.lower())
 
@@ -90,7 +90,7 @@ def published_name(namespace: str, tool: str) -> str:
 
 
 def static_reason(namespace: str, tool: str) -> str | None:
-    """Lo que se decide solo con el nombre (antes de hablar con el remoto)."""
+    """What is decided from the name alone (before talking to the remote)."""
     if not TOOL_NAME.fullmatch(tool):
         return BAD_NAME
     full = published_name(namespace, tool)
@@ -102,7 +102,7 @@ def static_reason(namespace: str, tool: str) -> str | None:
 
 
 def read_only_verdict(tool: Mapping[str, Any], attested: bool) -> str | None:
-    """None si cuenta como solo lectura; si no, el código de exclusión."""
+    """None if it counts as read-only; otherwise the exclusion code."""
     annotations = tool.get("annotations")
     if annotations is None:
         annotations = {}
@@ -110,10 +110,10 @@ def read_only_verdict(tool: Mapping[str, Any], attested: bool) -> str | None:
         return NOT_READ_ONLY
     hints = {k: annotations[k] for k in HINT_KEYS if k in annotations}
     if any(not isinstance(value, bool) for value in hints.values()):
-        return BAD_ANNOTATIONS          # "true", null, 1…: no se adivina
+        return BAD_ANNOTATIONS          # "true", null, 1…: no guessing
     if not hints:
         if set(annotations) - BARE_ANNOTATION_KEYS:
-            return BAD_ANNOTATIONS      # p. ej. `readonlyhint`: nunca cuenta como "sin anotaciones"
+            return BAD_ANNOTATIONS      # e.g. `readonlyhint`: never counts as "without annotations"
         return None if attested else NO_ANNOTATIONS
     if hints.get("destructiveHint") is True:
         return NOT_READ_ONLY
@@ -129,7 +129,7 @@ def schema_ok(tool: Mapping[str, Any]) -> bool:
 
 def evaluate(namespace: str, allowlist: Sequence[str], offered: Mapping[str, Mapping[str, Any]],
              attested: bool) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
-    """(publicadas, excluidas con motivo) para un servidor."""
+    """(published, excluded with reason) for one server."""
     allowed = set(allowlist)
     published: dict[str, dict[str, Any]] = {}
     excluded: dict[str, str] = {}
@@ -241,7 +241,7 @@ def _is_redundant_title(name: str, title: str) -> bool:
 
 
 def schema_entry(tool: Mapping[str, Any]) -> dict[str, Any]:
-    """Lo que se guarda en el caché y se republica: nombre, título, descripción, esquema y pistas seguras."""
+    """What is stored in the cache and republished: name, title, description, schema and safe hints."""
     raw_schema = tool.get("inputSchema")
     entry: dict[str, Any] = {
         "name": tool["name"],

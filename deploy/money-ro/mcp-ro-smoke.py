@@ -1,12 +1,12 @@
-"""Diego Money, fase 2: prueba de humo de la instancia MCP de solo lectura (README.md, paso 6).
+"""Diego Money, phase 2: smoke test of the read-only MCP instance (README.md, step 6).
 
-Llama UNA vez cada herramienta de la allowlist de money del gateway (deploy/gateway.toml) contra la URL dada (por
-omisión http://127.0.0.1:18882/mcp) con el token del gateway, y muestra SOLO nombre, ok/ERROR y tamaño de la
-respuesta: nunca su contenido (son datos financieros). El cliente es ReadOnlyMcpClient con strict=True: si una
-herramienta de la allowlist no se ofrece o no viene marcada de solo lectura, no llama nada. Nunca llama otra cosa.
+Calls each tool in the gateway's money allowlist (deploy/gateway.toml) ONCE against the given URL (default
+http://127.0.0.1:18882/mcp) with the gateway's token, and shows ONLY the name, ok/ERROR and the size of the
+response: never its content (it is financial data). The client is ReadOnlyMcpClient with strict=True: if a tool in
+the allowlist is not offered or is not marked read-only, it calls nothing. It never calls anything else.
 
-Uso:  ~/proyectos/diego-os/.venv/bin/python -I ~/proyectos/diego-os/deploy/money-ro/mcp-ro-smoke.py
-Sale 0 si todas respondieron sin error. Un ERROR se investiga en `podman logs diego-money-mcp-ro` (p. ej. 1142).
+Usage:  ~/proyectos/diego-os/.venv/bin/python -I ~/proyectos/diego-os/deploy/money-ro/mcp-ro-smoke.py
+Exits 0 if all of them answered without error. Look into an ERROR with `podman logs diego-money-mcp-ro` (e.g. 1142).
 """
 
 from __future__ import annotations
@@ -27,11 +27,11 @@ def main() -> int:
     parser.add_argument("--url", default="http://127.0.0.1:18882/mcp")
     args = parser.parse_args()
     if urlsplit(args.url).hostname != "127.0.0.1":
-        print("solo loopback (127.0.0.1)", file=sys.stderr)
+        print("loopback only (127.0.0.1)", file=sys.stderr)
         return 2
     config_path = resolve_path()
     if config_path is None:
-        print("gateway apagado: no hay allowlist", file=sys.stderr)
+        print("gateway off: there is no allowlist", file=sys.stderr)
         return 2
     money = next(s for s in load(config_path).servers if s.namespace == "money")
     client = ReadOnlyMcpClient(args.url, op_read(money.bearer_op_ref or ""), frozenset(money.tools),

@@ -1,28 +1,28 @@
-"""Fecha real de cargo (`charged_at`) de las transacciones de Diego Money, desde los renglones de cuadra.
+"""Real charge date (`charged_at`) of Diego Money transactions, from cuadra's statement lines.
 
-La fecha que trae Diego Money es la que Diego TECLEA en Whisper (`transaction_date`), no la de captura ni la del
-banco. Aquí se busca, para cada transacción, el renglón de un estado de cuenta conciliado (fuente `cuadra`) que
-le corresponde, con una regla estricta, determinista y versionada. Nunca se adivina: si hay duda, null.
+The date Diego Money carries is the one Diego TYPES in Whisper (`transaction_date`), not the capture date nor the
+bank's. Here, for each transaction, we look for the line of a reconciled statement (source `cuadra`) that belongs
+to it, with a strict, deterministic, versioned rule. It never guesses: if in doubt, null.
 
-Regla "v1" (`match`, pura):
-- Candidato = misma cuenta mapeada (`whisper_account_id` del renglón == `account_id` de la transacción), misma
-  moneda, mismo monto AL CENTAVO y con signo, y |date_op − fecha tecleada| ≤ WINDOW_DAYS días.
-- Signo: los dos lados van en flujo de caja (negativo = salida). En tarjetas de crédito la compra es negativa en
-  Whisper y en cuadra (cuadra invierte el signo nativo del banco con `sign_convention = inverted`). Un renglón con
-  el signo nativo del banco (`amount_sign = bank_native`, cuadra mal configurado) no se usa nunca: ni como
-  candidato ni como cobertura. Una devolución nunca empata con una compra del mismo monto.
-- Solo unicidad mutua: la transacción tiene exactamente 1 candidato y ese renglón exactamente 1 candidato. Sin
-  desempate por cercanía, sin parecido de descripciones, sin tolerancias.
-- Hijas de un split (`split_parent_id`) y transacciones sin cuenta o sin moneda no son aptas. Los borrados
-  (en Diego Money o en cuadra) no llegan aquí: solo se cargan eventos vivos.
+Rule "v1" (`match`, pure):
+- Candidate = same mapped account (the line's `whisper_account_id` == the transaction's `account_id`), same
+  currency, same amount TO THE CENT and with sign, and |date_op − typed date| ≤ WINDOW_DAYS days.
+- Sign: both sides are in cash-flow terms (negative = outflow). On credit cards the purchase is negative in
+  Whisper and in cuadra (cuadra inverts the bank's native sign with `sign_convention = inverted`). A line with
+  the bank's native sign (`amount_sign = bank_native`, cuadra misconfigured) is never used: neither as a
+  candidate nor as coverage. A refund never matches a purchase of the same amount.
+- Mutual uniqueness only: the transaction has exactly 1 candidate and that line has exactly 1 candidate. No
+  tie-break by closeness, no description similarity, no tolerances.
+- Split children (`split_parent_id`) and transactions without an account or currency are not eligible. Deleted
+  ones (in Diego Money or in cuadra) do not get here: only live events are loaded.
 
-Estados por transacción:
-- `matched`: un solo renglón, mutuamente único.
-- `ambiguous`: 2 o más candidatos de cualquiera de los dos lados.
-- `no_candidate`: algún estado de cuenta usable de esa cuenta cubre la fecha, pero nada empató.
-- `not_covered`: ningún estado usable cubre la fecha, la cuenta no está mapeada, o la fila no es apta.
+Statuses per transaction:
+- `matched`: a single line, mutually unique.
+- `ambiguous`: 2 or more candidates on either side.
+- `no_candidate`: some usable statement for that account covers the date, but nothing matched.
+- `not_covered`: no usable statement covers the date, the account is not mapped, or the row is not eligible.
 
-La regla nunca cambia la fecha tecleada: `ts`/`local_date` de la transacción se quedan como están.
+The rule never changes the typed date: the transaction's `ts`/`local_date` stay as they are.
 """
 
 from __future__ import annotations
@@ -41,20 +41,20 @@ from .queries import BadQuery
 RULE = "v1"
 WINDOW_DAYS = 7
 STATUSES = ("matched", "ambiguous", "no_candidate", "not_covered")
-# En la cobertura: evento sin charge_match válido (escrito antes de diego_money v0.3.0). Ausente ≠ not_covered.
+# In coverage: an event without a valid charge_match (written before diego_money v0.3.0). Absent ≠ not_covered.
 NOT_EVALUATED = "not_evaluated"
 MAX_COVERAGE_DAYS = 366
 DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
-INVALID_ACCOUNT = "(invalid_id)"  # un id con forma rara nunca sale tal cual en la cobertura
-# Signo de un renglón de cuadra: flujo de caja (el único que se compara) o el nativo del banco (nunca se usa).
+INVALID_ACCOUNT = "(invalid_id)"  # an oddly shaped id never comes out as is in coverage
+# Sign of a cuadra line: cash flow (the only one compared) or the bank's native sign (never used).
 CASH_FLOW = "cash_flow"
 BANK_NATIVE = "bank_native"
 
 
 @dataclass(frozen=True)
 class Txn:
-    """Transacción de Diego Money: `day` es la fecha tecleada en Whisper (= local_date del evento)."""
+    """Diego Money transaction: `day` is the date typed in Whisper (= the event's local_date)."""
 
     id: str
     day: date
@@ -70,10 +70,10 @@ class Txn:
 
 @dataclass(frozen=True)
 class Line:
-    """Renglón de un estado de cuenta conciliado (evento cuadra/statement_line)."""
+    """Line of a reconciled statement (cuadra/statement_line event)."""
 
     id: str
-    account_id: str | None  # cuenta de Whisper mapeada; None si la cuenta de cuadra no está mapeada
+    account_id: str | None  # mapped Whisper account; None if the cuadra account is not mapped
     currency: str
     amount_minor: int
     date_op: date
@@ -104,7 +104,7 @@ def _unique_ids(items: Sequence[Txn] | Sequence[Line], what: str) -> None:
 
 
 def match(transactions: Iterable[Txn], lines: Iterable[Line], window_days: int = WINDOW_DAYS) -> dict[str, Match]:
-    """Regla v1 para cada transacción (id → Match). Pura: no depende del orden de entrada ni cambia nada."""
+    """Rule v1 for each transaction (id → Match). Pure: does not depend on input order and changes nothing."""
     if window_days < 0:
         raise ValueError("window_days must be >= 0")
     txns = list(transactions)
@@ -144,8 +144,8 @@ def match(transactions: Iterable[Txn], lines: Iterable[Line], window_days: int =
 
 
 def charge_fields(result: Match) -> dict[str, Any]:
-    """Campos que se agregan al evento finanzas/transaction. charged_at y posted_at van SIEMPRE, con null
-    explícito si no hay fecha (excepción documentada a la regla de omitir lo ausente: Diego pidió null)."""
+    """Fields added to the finanzas/transaction event. charged_at and posted_at are ALWAYS present, with an explicit
+    null if there is no date (documented exception to the omit-what-is-absent rule: Diego asked for null)."""
     line = result.line if result.status == "matched" else None
     info: dict[str, Any] = {"status": result.status, "rule": RULE}
     if line is not None:
@@ -157,14 +157,14 @@ def charge_fields(result: Match) -> dict[str, Any]:
     }
 
 
-# --- conversión desde eventos (datos propios de Diego OS; estrictos: un tipo raro es un error) ---
+# --- conversion from events (Diego OS's own data; strict: an odd type is an error) ---
 
 def _opt_str(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
 def _opt_id(value: Any) -> str | None:
-    """Id de cuenta: texto, o entero convertido a texto (nunca un bool)."""
+    """Account id: text, or an integer converted to text (never a bool)."""
     if isinstance(value, int) and not isinstance(value, bool):
         return str(value)
     return _opt_str(value)
@@ -201,14 +201,14 @@ def line_from_event(source_id: str, data: Mapping[str, Any]) -> Line:
                 date_post=_opt_date(data.get("date_post")), period_start=_opt_date(data.get("period_start")),
                 period_end=_opt_date(data.get("period_end")),
                 amount_sign=data.get("amount_sign") if data.get("amount_sign") in (CASH_FLOW, BANK_NATIVE)
-                else BANK_NATIVE)  # un signo desconocido nunca se compara
+                else BANK_NATIVE)  # an unknown sign is never compared
 
 
-# --- lectura de Postgres (solo SELECT; la usan diego_money.prepare y el reporte en seco) ---
+# --- Postgres reads (SELECT only; used by diego_money.prepare and the dry-run report) ---
 
 def load_lines(conn: psycopg.Connection, start: date, end: date, window_days: int = WINDOW_DAYS) -> list[Line]:
-    """Renglones vivos de cuadra que pueden tocar transacciones fechadas en [start, end]: los de date_op en
-    [start − ventana, end + ventana] y los de estados cuyo periodo toca [start, end] (cobertura)."""
+    """Live cuadra lines that may touch transactions dated in [start, end]: those with date_op in
+    [start − window, end + window] and those from statements whose period touches [start, end] (coverage)."""
     rows = conn.execute(
         "SELECT source_id, data FROM events WHERE source = 'cuadra' AND type = 'statement_line' "
         "AND deleted_at IS NULL AND (local_date BETWEEN %s AND %s "
@@ -219,7 +219,7 @@ def load_lines(conn: psycopg.Connection, start: date, end: date, window_days: in
 
 
 def load_transactions(conn: psycopg.Connection, start: date, end: date) -> list[Txn]:
-    """Transacciones vivas de Diego Money con fecha tecleada en [start, end], tal como están guardadas."""
+    """Live Diego Money transactions with a typed date in [start, end], as stored."""
     if start > end:
         return []
     rows = conn.execute(
@@ -229,18 +229,18 @@ def load_transactions(conn: psycopg.Connection, start: date, end: date) -> list[
 
 
 def stale_match_dates(conn: psycopg.Connection, window_days: int = WINDOW_DAYS) -> tuple[date, date] | None:
-    """(primera, última) fecha tecleada de las transacciones vivas guardadas como `matched` cuyo match ya no cumple
-    la regla v1 con los eventos actuales en Postgres:
-    - dejó de ser apta, o su renglón ya no está vivo/usable o ya no coincide en cuenta, signo, monto, moneda,
-      date_op (= charged_at), date_post (= posted_at) o ventana;
-    - otro renglón vivo de cuadra ahora compite por esta misma transacción (perdió unicidad del lado del banco); o
-    - otra transacción viva de diego_money ahora compite por el mismo renglón (perdió unicidad del lado de Whisper).
-    None si no hay ninguna.
+    """(first, last) typed date of the live transactions stored as `matched` whose match no longer satisfies
+    rule v1 with the current events in Postgres:
+    - it stopped being eligible, or its line is no longer live/usable or no longer agrees on account, sign, amount,
+      currency, date_op (= charged_at), date_post (= posted_at) or window;
+    - another live cuadra line now competes for this same transaction (lost uniqueness on the bank side); or
+    - another live diego_money transaction now competes for the same line (lost uniqueness on the Whisper side).
+    None if there are none.
 
-    diego_money extiende su ventana hasta ellas para volver a evaluarlas con la regla: ningún `matched` ya
-    inconsistente con los eventos guardados en Postgres sobrevive la siguiente corrida normal (ediciones o borrados
-    viejos en Whisper fuera de los 120 días siguen requiriendo `--all`). Converge: tras re-evaluarlas, cada una
-    queda sin match o con un renglón vivo y mutuamente único, y ya no sale aquí. Solo SELECT."""
+    diego_money extends its window to reach them so the rule evaluates them again: no `matched` that is already
+    inconsistent with the events stored in Postgres survives the next normal run (old edits or deletions in
+    Whisper beyond the 120 days still need `--all`). It converges: after re-evaluation, each one ends up without a
+    match or with a live, mutually unique line, and no longer shows up here. SELECT only."""
     row = conn.execute(
         "SELECT min(t.local_date), max(t.local_date) FROM events t WHERE t.source = 'diego_money' "
         "AND t.type = 'transaction' AND t.deleted_at IS NULL AND t.data->'charge_match'->>'status' = 'matched' "
@@ -281,8 +281,8 @@ def stale_match_dates(conn: psycopg.Connection, window_days: int = WINDOW_DAYS) 
 
 def context_transactions(conn: psycopg.Connection, start: date, end: date,
                          window_days: int = WINDOW_DAYS) -> list[Txn]:
-    """Transacciones guardadas JUSTO fuera de [start, end] (hasta 2 ventanas): un renglón cerca de la orilla
-    puede tener ahí un segundo candidato, y sin verlo la unicidad mutua sería falsa."""
+    """Stored transactions JUST outside [start, end] (up to 2 windows): a line near the edge may have a second
+    candidate there, and without seeing it mutual uniqueness would be wrong."""
     reach = timedelta(days=2 * window_days)
     return (load_transactions(conn, start - reach, start - timedelta(days=1))
             + load_transactions(conn, end + timedelta(days=1), end + reach))
@@ -290,8 +290,8 @@ def context_transactions(conn: psycopg.Connection, start: date, end: date,
 
 def dry_run_report(conn: psycopg.Connection, since: date, until: date,
                    windows: Sequence[int] = (3, 7, 14)) -> dict[str, Any]:
-    """Reporte en seco (no escribe nada): con los eventos guardados, cuántas transacciones de [since, until]
-    quedarían en cada estado, por mes, para cada ventana. Solo conteos: ni montos ni descripciones."""
+    """Dry-run report (writes nothing): with the stored events, how many transactions in [since, until] would end
+    up in each status, per month, for each window. Counts only: no amounts or descriptions."""
     if since > until:
         raise ValueError("since must be on or before until")
     if not windows or any(w < 0 for w in windows):
@@ -299,7 +299,7 @@ def dry_run_report(conn: psycopg.Connection, since: date, until: date,
     widest = max(windows)
     inside = load_transactions(conn, since, until)
     ids = {t.id for t in inside}
-    # Más contexto o más renglones de los necesarios no cambian el resultado de las de adentro (ver match).
+    # More context or more lines than needed do not change the result for the ones inside (see match).
     context = [t for t in context_transactions(conn, since, until, widest) if t.id not in ids]
     lines = load_lines(conn, since, until, widest)
     out: dict[str, Any] = {"since": since.isoformat(), "until": until.isoformat(), "rule": RULE, "windows": []}
@@ -317,8 +317,8 @@ def dry_run_report(conn: psycopg.Connection, since: date, until: date,
 
 
 def coverage(conn: psycopg.Connection, since: date, until: date) -> dict[str, Any]:
-    """Cobertura de charged_at GUARDADA en los eventos de diego_money: solo conteos por mes × estado y por
-    cuenta (id de Whisper). Sin montos, descripciones ni ids de transacción."""
+    """Coverage of the charged_at STORED in diego_money events: only counts per month × status and per
+    account (Whisper id). No amounts, descriptions or transaction ids."""
     if not isinstance(since, date) or not isinstance(until, date):
         raise BadQuery("since and until must be dates")
     if since > until:
@@ -351,8 +351,8 @@ def coverage(conn: psycopg.Connection, since: date, until: date) -> dict[str, An
         "months": [{"month": m, **counts(c)} for m, c in sorted(months.items())],
         "accounts": [{"account_id": a, **counts(c)}
                      for a, c in sorted(accounts.items(), key=lambda kv: (kv[0] is None, kv[0] or ""))],
-        "notes": ("Solo conteos. La fecha de cada transacción es la que Diego tecleó en Whisper; charged_at es la "
-                  "fecha de operación del renglón de estado de cuenta (cuadra) que le corresponde sin duda. "
-                  "not_evaluated = evento sin charge_match (anterior a diego_money v0.3.0), no es not_covered. "
-                  "Meses sin transacciones no aparecen."),
+        "notes": ("Counts only. Each transaction's date is the one Diego typed in Whisper; charged_at is the "
+                  "operation date of the statement line (cuadra) that belongs to it beyond doubt. "
+                  "not_evaluated = event without charge_match (before diego_money v0.3.0), not not_covered. "
+                  "Months without transactions do not appear."),
     }

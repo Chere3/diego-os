@@ -1,4 +1,4 @@
-"""Rutinas de Hermes (smart_wake, bedroom_ops, hidro): allowlist, ausente ≠ cero, ilegibles e idempotencia."""
+"""Hermes routines (smart_wake, bedroom_ops, hidro): allowlist, absent ≠ zero, unreadable files and idempotency."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from diego_os.adapters.routines import (
     normalize_wake,
 )
 
-# Datos sintéticos (no son de Diego). Los centinelas imitan texto libre que nunca debe entrar.
+# Synthetic data (not Diego's). The sentinels mimic free text that must never get in.
 SENTINELS = ("SENTINEL calendar title", "SENTINEL snooze by", "SENTINEL log message", "SENTINEL_DEVICE_ID_9f2",
              "SENTINEL days off note", "SENTINEL json detail")
 TODAY = date(2026, 12, 11)
@@ -166,7 +166,7 @@ def test_confirmed_wake_counts_attempts_and_minutes():
     assert (e.data["native_alarm_result"], e.data["native_alarm_verified"]) == ("created", True)
     assert (e.data["native_repeats"], e.data["native_repeats_verified"]) == (2, 1)
     assert e.data["reason_type"] == "early_calendar_event" and e.data["volume_restore_ok"] is True
-    assert "missing_alert_sent" not in e.data  # sin la llave no se afirma nada
+    assert "missing_alert_sent" not in e.data  # without the key nothing is asserted
 
 
 def test_unconfirmed_wake_has_no_minutes_not_zero():
@@ -182,9 +182,9 @@ def test_unconfirmed_wake_has_no_minutes_not_zero():
 def test_day_off_and_snooze_keep_the_planned_time():
     off = normalize_wake(date(2026, 12, 9), wake_day_off())
     assert off.data["enabled"] is False and off.data["day_off"] is True
-    assert "attempts" not in off.data and "attempts_by_status" not in off.data  # [] es ausente, no 0
+    assert "attempts" not in off.data and "attempts_by_status" not in off.data  # [] is absent, not 0
     snoozed = normalize_wake(date(2026, 12, 8), wake_snoozed())
-    assert snoozed.ts == datetime(2026, 12, 8, 6, 0, tzinfo=config.TZ)  # la planeada, no la del snooze
+    assert snoozed.ts == datetime(2026, 12, 8, 6, 0, tzinfo=config.TZ)  # the planned one, not the snooze's
     assert snoozed.data["wake_at"] == "2026-12-08T06:00:00-06:00"
     assert snoozed.data["wake_at_final"] == "2026-12-08T06:30:00-06:00"
     assert snoozed.data["snoozes"] == 1 and snoozed.data["minutes_to_confirm"] == 10.0
@@ -196,7 +196,7 @@ def test_cancel_or_skip_is_not_time_to_get_up(method):
     e = normalize_wake(date(2026, 12, 10), doc)
     assert e.data["confirmed_at"] == "2026-12-10T05:10:00-06:00"
     assert e.data.get("confirmation_method") == method
-    assert "minutes_to_confirm" not in e.data  # no se levantó por la alarma: ni -50 ni 0
+    assert "minutes_to_confirm" not in e.data  # did not get up for the alarm: neither -50 nor 0
 
 
 def test_bedroom_night_with_unreachable_humidifier():
@@ -206,7 +206,7 @@ def test_bedroom_night_with_unreachable_humidifier():
     assert e.data["evening"] == "2026-12-09" and e.data["wake_date"] == "2026-12-10"
     assert e.data["humidifier"] == {"pre": {"power": "OFF", "connectivity": "UNREACHABLE"}, "ok": False,
                                     "error": "UNREACHABLE:UNREACHABLE"}
-    # El aire falló en el intento 1 y quedó bien en otro: el error viejo no se guarda junto a ok=true.
+    # The AC failed on attempt 1 and worked on another: the old error is not stored next to ok=true.
     assert e.data["ac"]["ok"] is True and "error" not in e.data["ac"]
     assert e.data["start_attempts"] == 3
     assert "monitor" not in e.data and "speakers" not in e.data
@@ -216,11 +216,11 @@ def test_bedroom_errors_only_when_the_outcome_failed():
     night = night_ok()
     night["start"] = {**night["start"], "ac_ok": False,
                       "ac_error": 'NOT_CONFIRMED:{"power": "ON", "detail": "' + SENTINELS[5] + '"}',
-                      "hum_error": "UNREACHABLE:UNREACHABLE"}  # hum_ok sigue true: error viejo
-    night["ac_off"] = {"attempts": 4, "error": "TimeoutError"}  # sin resultado: el error sí es el desenlace
-    night["hum_off"] = {**night["hum_off"], "attempts": 2, "error": "TimeoutError"}  # luego off_confirmed
+                      "hum_error": "UNREACHABLE:UNREACHABLE"}  # hum_ok is still true: old error
+    night["ac_off"] = {"attempts": 4, "error": "TimeoutError"}  # no result: the error is the outcome
+    night["hum_off"] = {**night["hum_off"], "attempts": 2, "error": "TimeoutError"}  # then off_confirmed
     e = normalize_night(date(2026, 12, 10), night)
-    assert e.data["ac"]["ok"] is False and e.data["ac"]["error"] == "NOT_CONFIRMED"  # solo el código
+    assert e.data["ac"]["ok"] is False and e.data["ac"]["error"] == "NOT_CONFIRMED"  # only the code
     assert (e.data["ac"]["off_attempts"], e.data["ac"]["off_error"]) == (4, "TimeoutError")
     assert "off_result" not in e.data["ac"]
     hum = e.data["humidifier"]
@@ -257,7 +257,7 @@ def test_hidro_office_and_non_office_days():
     assert off.data == {"date": "2026-12-11", "office": False, "office_source": "days_off"}
     assert off.ts == datetime(2026, 12, 11, tzinfo=config.TZ)
     assert normalize_hidro(date(2026, 12, 12), {"office": None, "source": "none"}).data == {
-        "date": "2026-12-12", "office_source": "none"}  # sin calendario: ni sí ni no
+        "date": "2026-12-12", "office_source": "none"}  # no calendar: neither yes nor no
     assert normalize_hidro(date(2026, 12, 12), {}) is None
     skipped = normalize_hidro(date(2026, 12, 12), {"office": True, "source": "google_calendar", "pre_on": True,
                                                    "off": {"at": "2026-12-12T06:30-06:00",
@@ -280,11 +280,11 @@ def test_free_text_and_config_never_enter(ledgers):
 def test_malformed_files_are_skipped_counted_or_fatal(ledgers):
     write(ledgers["wake"], "2026-12-07.json", "{not json")
     write(ledgers["wake"], "2026-12-06.json", "[1, 2]")
-    write(ledgers["wake"], "2026-12-05.json.tmp", "{half")  # escritura atómica a medias: ni se mira
+    write(ledgers["wake"], "2026-12-05.json.tmp", "{half")  # half-done atomic write: not even looked at
     adapter = SmartWakeAdapter(days=None, directory=ledgers["wake"], today=TODAY)
     assert len(list(adapter.events())) == 4
     assert adapter.skipped_files == ["2026-12-06.json", "2026-12-07.json"]
-    assert len(list(adapter.events())) == 4 and len(adapter.skipped_files) == 2  # determinista
+    assert len(list(adapter.events())) == 4 and len(adapter.skipped_files) == 2  # deterministic
     broken = ledgers["wake"].parent / "broken"
     write(broken, "2026-12-10.json", "{")
     with pytest.raises(LedgerUnreadable):
@@ -297,7 +297,7 @@ def test_malformed_files_are_skipped_counted_or_fatal(ledgers):
 
 
 def test_nan_inf_and_wrong_types_are_absent_not_zero(tmp_path):
-    # json.loads acepta NaN/Infinity; canonical_json (allow_nan=False) los rechazaría al guardar.
+    # json.loads accepts NaN/Infinity; canonical_json (allow_nan=False) would reject them when storing.
     write(tmp_path / "hidro", "2026-12-10.json", '{"office": true, "source": "google_calendar", "fails": NaN, '
                                                  '"pre_on": false, "turned_on": "x", "off": []}')
     write(tmp_path / "hidro", "2026-12-11.json", '{"fails": Infinity, "turned_on": {"at": 1}, "office": "yes"}')
@@ -320,12 +320,12 @@ def test_nan_inf_and_wrong_types_are_absent_not_zero(tmp_path):
     assert [(e.ts, e.data) for e in wake] == [(datetime(2026, 12, 10, tzinfo=config.TZ),
                                                {"date": "2026-12-10", "enabled": True})]
     for e in events + night + wake:
-        assert e.data_hash  # serializa como JSON canónico
+        assert e.data_hash  # serializes as canonical JSON
 
 
 def test_pathological_files_are_skipped_not_fatal(tmp_path, monkeypatch):
     folder = tmp_path / "hidro"
-    write(folder, "2026-12-08.json", '{"a": ' + "[" * 200_000 + "]" * 200_000 + "}")  # RecursionError al parsear
+    write(folder, "2026-12-08.json", '{"a": ' + "[" * 200_000 + "]" * 200_000 + "}")  # RecursionError while parsing
     write(folder, "2026-12-09.json", '{"office": true, "source": "google_calendar", "fails": 1' + "0" * 400 + ", "
                                      '"turned_on": [{"at": "0001-01-01T00:00+01:00", "ok": true}, '
                                      '{"at": "9999-12-31T23:59-12:00", "ok": false, "error": "OFFLINE"}]}')
@@ -334,12 +334,12 @@ def test_pathological_files_are_skipped_not_fatal(tmp_path, monkeypatch):
     adapter = HidroAdapter(days=None, directory=folder, today=TODAY)
     events = {e.source_id: e for e in adapter.events()}
     assert adapter.skipped_files == ["2026-12-08.json"]
-    # Entero gigante y fechas fuera de rango: la llave falta (no es 0) y el evento sigue.
+    # Huge integer and out-of-range dates: the key is missing (not 0) and the event remains.
     assert events["2026-12-09"].data == {"date": "2026-12-09", "office": True, "office_source": "google_calendar",
                                          "pump_on_requests": 2, "pump_on_ok": 1, "pump_on_errors": ["OFFLINE"]}
     assert events["2026-12-09"].ts == datetime(2026, 12, 9, tzinfo=config.TZ)
     assert set(events) == {"2026-12-09", "2026-12-10", "2026-12-11"}
-    # Si el normalizador tropieza con un valor imposible, se salta ese archivo y no la corrida.
+    # If the normalizer trips on an impossible value, that file is skipped, not the run.
     real = routines.normalize_hidro
 
     def explode(day, doc):
@@ -382,11 +382,11 @@ def test_runs_are_idempotent_and_read_only(dsns, ledgers):
         again = [a.run(conn) for a in adapters(ledgers)]
     assert [(s.seen, s.inserted) for s in first] == [(4, 4), (2, 2), (2, 2)]
     assert [(s.inserted, s.updated, s.unchanged) for s in again] == [(0, 0, 4), (0, 0, 2), (0, 0, 2)]
-    assert {k: _fingerprint(v) for k, v in ledgers.items()} == before  # nada se escribió ni se tocó
-    # Hoy todavía cambia: Diego confirma tarde. Se actualiza la fila; el ts (hora planeada) no se mueve.
+    assert {k: _fingerprint(v) for k, v in ledgers.items()} == before  # nothing was written or touched
+    # Today still changes: Diego confirms late. The row is updated; the ts (planned time) does not move.
     write(ledgers["wake"], "2026-12-11.json", {**wake_unconfirmed(), "confirmed_at": "2026-12-11T06:20:00-06:00",
                                                "confirmation_method": "bathroom_qr"})
-    # Hermes poda por retención: un archivo que desaparece no se borra en Diego OS.
+    # Hermes prunes by retention: a file that disappears is not deleted in Diego OS.
     (ledgers["hidro"] / "2026-12-10.json").unlink()
     with db.connect("dos_writer") as conn:
         wake, _, hidro = [a.run(conn) for a in adapters(ledgers)]

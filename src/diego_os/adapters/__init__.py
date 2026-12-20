@@ -1,4 +1,4 @@
-"""Registro de adaptadores disponibles."""
+"""Registry of available adapters."""
 
 from __future__ import annotations
 

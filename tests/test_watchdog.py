@@ -32,18 +32,18 @@ def run(paths):
 
 def test_quiet_when_everything_arrives_and_never_run_is_ignored(dsns, paths):
     set_source("fitbit", ok_hours_ago=3, event_hours_ago=10)
-    set_source("diego_money", ok_hours_ago=3, event_hours_ago=24 * 30)   # frescura: la vigila otra tarea
-    assert run(paths) == ""                                              # tenaz never_run: sin aviso
+    set_source("diego_money", ok_hours_ago=3, event_hours_ago=24 * 30)   # freshness: another task watches it
+    assert run(paths) == ""                                              # tenaz never_run: no alert
 
 
 def test_alerts_once_then_announces_recovery(dsns, paths):
     set_source("fitbit", ok_hours_ago=3, event_hours_ago=48)
     set_source("diego_money", ok_hours_ago=3, event_hours_ago=1)
     first = run(paths)
-    assert first.startswith("Diego OS: algo dejó de llegar") and "No llegan datos nuevos de Fitbit" in first
-    assert run(paths) == ""                                              # no repite
+    assert first.startswith("Diego OS: something stopped arriving") and "No new data from Fitbit" in first
+    assert run(paths) == ""                                              # does not repeat
     set_source("fitbit", ok_hours_ago=1, event_hours_ago=2)
-    assert run(paths) == "Diego OS: ya se resolvió\n• Volvieron a llegar datos de Fitbit."
+    assert run(paths) == "Diego OS: resolved\n• Data from Fitbit is arriving again."
 
 
 def test_adapter_not_running_and_backup_problems(dsns, paths):
@@ -52,15 +52,16 @@ def test_adapter_not_running_and_backup_problems(dsns, paths):
     paths["backup_status"].write_text(json.dumps({"ok": False, "error": "pg_dump failed (exit 1)",
                                                   "finished_at": NOW.isoformat()}))
     message = run(paths)
-    assert "El adaptador de Fitbit no ha corrido bien" in message
-    assert "El último respaldo de Diego OS falló (pg_dump failed (exit 1))." in message
+    assert "The Fitbit adapter has not run successfully" in message
+    assert "The last Diego OS backup failed (pg_dump failed (exit 1))." in message
     paths["backup_status"].write_text(json.dumps({"ok": True, "finished_at": (NOW - timedelta(hours=50)).isoformat()}))
     paths["state"].unlink()
-    assert "No hay respaldo de Diego OS desde" in run(paths)
+    assert "No Diego OS backup since" in run(paths)
 
 
 def test_never_mentions_health_values(dsns, paths):
     set_source("fitbit", ok_hours_ago=40, event_hours_ago=100)
     message = run(paths).lower()
-    for word in ("pasos", "frecuencia", "sueño", "lpm", "riesgo", "puntaje"):
+    for word in ("pasos", "frecuencia", "sueño", "lpm", "riesgo", "puntaje",
+                 "steps", "heart rate", "sleep", "bpm", "risk", "score"):
         assert word not in message

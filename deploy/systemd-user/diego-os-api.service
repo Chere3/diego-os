@@ -1,21 +1,111 @@
+# Diego OS: read-only API + dashboard (/os), 127.0.0.1:18794 (tailscale serve → localhost, G5).
+#
+# With --gateway, it also reads LIVE (src/diego_os/api_live.py: closed list of reads, never a generic proxy) from
+# kasa, smartlife, alexa, oralb, money and hermes. Never proton or teams (third-party text): their paths, D-Bus and
+# ports do not exist in this unit. Starts like diego-os-remote (api.py _serve_with_gateway):
+#   1. sealed log with age to recipients PINNED by fingerprint (--audit-recipient-sha256, the same offline key
+#      as the remote); if it cannot seal, it does not start (78, no retries);
+#   2. reads every secret from 1Password (API token, dos_reader password, money and alexa bearers), leaves op
+#      without 1Password, stops the `op daemon` and kills the rest of the cgroup;
+#   3. opens the listener and adds a Landlock + seccomp layer: TCP connect() only to Postgres and the remotes, no bind,
+#      listen, UDP or service account token. The stdio children (oralb, hermes) inherit the layer.
+# Every real read is recorded in %S/diego-os-api/api-audit.sealed (via "api", client "dashboard" or "family"); no seal, 503.
+# Family door: 127.0.0.1:18797 (--family-port), the one Tailscale Funnel publishes. There only the family
+# token works (Diego's is rejected) and everything comes out redacted (family.py; docs/diego-os/09-ui.md "Family view").
+#
+# Network: the outer layer (landlock_exec.py) allows 53/443 ONLY for `op read` at startup; the inner one removes them.
+#   15432 Postgres · 18882 money-ro · 18787 alexa-mcp · 8642/8644 Hermes GET /health (readonly_stdio.py helper)
+#
+# Install: cp deploy/systemd-user/diego-os-api.service ~/.config/systemd/user/
+#          systemctl --user daemon-reload && systemctl --user restart diego-os-api
+# Without live reads (as before): remove --gateway and --audit-recipient-sha256 from ExecStart.
 [Unit]
-Description=Diego OS read-only API (127.0.0.1:18794)
-Documentation=file:///home/user/proyectos/diego-os/docs/diego-os/05-operation.md
+Description=Diego OS read-only API + dashboard, with restricted live gateway (127.0.0.1:18794; family door 127.0.0.1:18797)
+Documentation=file:///home/user/proyectos/diego-os/docs/diego-os/09-ui.md
 After=diego-os-postgres.service
 Wants=diego-os-postgres.service
 
 [Service]
 Type=exec
-ExecStart=/home/user/proyectos/diego-os/.venv/bin/diego-os-api --host 127.0.0.1 --port 18794
+ExecStart=/usr/bin/python3 -I /home/user/proyectos/diego-os/deploy/launchers/landlock_exec.py \
+    --connect-tcp 53,443,8642,8644,15432,18787,18882,18890 --bind-tcp 18794,18797 --scope -- \
+    /home/user/proyectos/diego-os/.venv/bin/diego-os-api --host 127.0.0.1 --port 18794 --family-port 18797 \
+    --gateway /home/user/proyectos/diego-os/deploy/gateway.toml \
+    --audit-recipient-sha256 e79215eba45e81b16ec5a4adcc2e9b02395a2c3ac5f033fac2498d44892737da \
+    --state-dir %S/diego-os-api --cache-dir %C/diego-os-api
 Restart=on-failure
 RestartSec=15
-# Endurecimiento: no necesita escribir nada.
+RestartSteps=5
+RestartMaxDelaySec=10min
+RestartPreventExitStatus=78
+TimeoutStopSec=20
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=XDG_RUNTIME_DIR=%t/diego-os-api
+StateDirectory=diego-os-api
+StateDirectoryMode=0700
+CacheDirectory=diego-os-api
+CacheDirectoryMode=0700
+RuntimeDirectory=diego-os-api
+RuntimeDirectoryMode=0700
+UMask=0077
+
+# --- Filesystem: ALLOW list (the same as diego-os-remote for these namespaces, nothing more) ---
+ProtectHome=tmpfs
+BindPaths=%S/diego-os-api %C/diego-os-api %t/diego-os-api
+# Code, venv and its base Python; ~/.config/diego-os (log recipients).
+BindReadOnlyPaths=%h/proyectos/diego-os %h/.pyenv/versions/3.12.12 %h/.config/diego-os
+# 1Password: only at startup (the inner layer hides it afterwards).
+BindReadOnlyPaths=%h/.config/hermes/credentials/op-service-account-token -%h/.config/op
+# 1Password Connect first (127.0.0.1:18890, only at startup: the inner layer does not allow it). Without this, a
+# restart while the service account is out of daily quota leaves the dashboard down (seen on 2026-12-18).
+BindReadOnlyPaths=-%h/.config/hermes/credentials/op-connect-token
+# kasa (the collector's SQLite, mode=ro) and the smartlife snapshot inside the LUKS volume (only that folder).
+BindReadOnlyPaths=%h/.local/share/kasa-energy
+TemporaryFileSystem=/srv/diego-os:ro
+BindReadOnlyPaths=-/srv/diego-os/smartlife
+# Places (docs/diego-os/13-places.md): only ciphertext and the local base map (OpenStreetMap). Read-only.
+BindReadOnlyPaths=-/srv/diego-os/location -/srv/diego-os/tiles
+# money's external-file attestation (required in gateway.toml: without it, money does not publish).
+BindReadOnlyPaths=-%h/.local/state/diego-os/attest
+# oralb-kpis-mcp (stdio, attested) and its database.
+BindReadOnlyPaths=%h/proyectos/oralb-kpis/backend %h/.local/share/oralb-kpis/oralb-kpis.db
+BindReadOnlyPaths=-%h/.local/share/uv/python/cpython-3.11-linux-x86_64-gnu -%h/.local/share/uv/python/cpython-3.11.15-linux-x86_64-gnu
+# hermes-mcp (stdio, attested): exactly what hermes_mcp/sources.py lists.
+BindReadOnlyPaths=%h/proyectos/hermes-mcp %h/proyectos/mcp-common %h/.hermes/cron
+BindReadOnlyPaths=-%h/.hermes/state/alexa-morning-playback -%h/.hermes/state/alexa-morning-brief -%h/.hermes/state/alexa-evening
+BindReadOnlyPaths=-%h/.hermes/state/whisper-money-finance-freshness.json -%h/.hermes/state/diego-money-update
+BindReadOnlyPaths=-%h/proyectos/career-ops/data -%h/linkedin/metrics
+InaccessiblePaths=-%h/.hermes/cron/deliveries.db
+InaccessiblePaths=-%h/.config/diego-os/tenaz-sshd
+InaccessiblePaths=-/run/tailscale -/run/dbus -/run/ssh-unix-local
+
+CPUQuota=50%
+MemoryMax=400M
+MemorySwapMax=0
+LimitCORE=0
+TasksMax=96
+Nice=10
+
 NoNewPrivileges=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=
-UMask=0077
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+KeyringMode=private
 
 [Install]
 WantedBy=default.target

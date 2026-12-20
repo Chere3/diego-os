@@ -8,6 +8,8 @@ Diego OS is three things that share one Postgres database:
 
 On top of the read surfaces sits the **MCP gateway**. It federates other live services (personal finance, Teams, mail, toothbrush, agent status, smart home) into the same MCP connection, without giving any client a way to write.
 
+Beside the event log there are two smaller stores that never go through `events`: **Places**, an end-to-end encrypted location history the server cannot read, and **presence**, a coarse home/away state derived from a Smart Life snapshot.
+
 ![Architecture](assets/architecture.svg)
 
 ## 1. The event model
@@ -17,7 +19,7 @@ Every fact is one row in `events`:
 | Column | Meaning |
 |---|---|
 | `id` | Deterministic hash of `(source, type, ts, source_id)`. Re-ingesting the same fact is a no-op. |
-| `source`, `domain`, `type` | e.g. `fitbit` / `salud` / `sleep_session`, `diego_money` / `finanzas` / `transaction` |
+| `source`, `domain`, `type` | e.g. `fitbit` / `salud` / `sleep_session`, `diego_money` / `finanzas` / `transaction`. Domain values are fixed identifiers from the first schema (`salud` = health, `finanzas` = finance) and stay as they are. |
 | `ts`, `local_date` | Timezone-aware instant, plus the local calendar day (America/Mexico_City). |
 | `data` | JSON payload. Money is integer minor units (`amount_minor`, MXN cents). Sleep belongs to its **wake** day. |
 | `data_hash` | Content hash. An update is written only if the payload changed. |
@@ -89,6 +91,8 @@ flowchart LR
     G --- rule
 ```
 
+Two namespaces are local, not remote: `kasa` reads the desk power strip's collector database, and `smartlife` reads the Smart Life snapshot file (section 8). Neither talks to a device or a cloud at call time.
+
 A remote tool is published as `<namespace>.<tool>` only if it passes the rule. At call time:
 
 1. `argument_rules` bounds risky arguments (for example IMAP folder names and UIDs) **before** forwarding. If a value is out of range, the call returns `bad_arguments` without echoing the value.
@@ -135,9 +139,100 @@ sequenceDiagram
 
 ## 6. API and dashboard
 
-The FastAPI app accepts `GET` and `HEAD` only and refuses to bind to anything but loopback. Every route except `/healthz` needs the bearer token, compared in constant time. The UI is a prebuilt React app with a strict CSP: `script-src 'self'`, no inline scripts and no third-party requests. A test forbids `dangerouslySetInnerHTML`, `innerHTML`, `eval` and external URLs in `web/src`.
+The FastAPI app accepts `GET` and `HEAD` only and refuses to bind to anything but loopback. Every route except `/healthz` needs a bearer token, compared in constant time. The UI is a prebuilt React app with a strict CSP: `script-src 'self'`, no inline scripts and no third-party requests. A test forbids `dangerouslySetInnerHTML`, `innerHTML`, `eval` and external URLs in `web/src`.
 
-## 7. Operations
+### Live reads
+
+Most views read the event log. Some cards read live services instead, through `GET /api/live/<key>` (`api_live.py`):
+
+- **A closed list, not a proxy.** 16 keys, each mapped to one read-only gateway tool. The server builds every argument, dates included. The client only picks the key and, for two of them, a day up to 40 days back.
+- **Only six namespaces**: `kasa`, `smartlife`, `alexa`, `oralb`, `money`, `hermes`, plus `gateway_status`. Never `proton` or `teams`: they carry third-party text, not data to chart.
+- **Cache and caps.** Each key is cached in memory for 30 s to 5 min, with one call in flight per key and one per namespace. Real calls are capped at 20 per minute per namespace and per role.
+- **Sealed audit, fail closed.** Every real call is sealed with `age` to the same offline key as the remote connector (`via: "api"`). If the log can't seal, the read returns `503 audit_unavailable` and the remote is not called.
+- **Startup.** With `--gateway`, the API follows the remote's startup: it checks the audit recipients and file permissions before reading secrets, reads every secret once, cuts itself off from 1Password, and adds a Landlock + seccomp layer that allows TCP only to Postgres and the configured remotes.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Browser (dashboard)
+    participant P as diego-os-api
+    participant A as Sealed audit (age)
+    participant G as Gateway
+    B->>P: GET /os/api/live/money_cashflow + Bearer
+    P->>P: key in LIVE? role? cached? quota for this namespace and role?
+    P->>A: seal record (client = dashboard or family)
+    P->>G: money.get_cashflow(from, to) built by the server
+    G-->>P: result (allowlist, attestation, drop_keys already applied)
+    P-->>B: {key, tool, fetched_at, cached, data}
+    Note over P,A: No seal, no call. A down remote is a 503 gap, never empty data.
+```
+
+### The family door
+
+The same process can serve a second, censored dashboard for the family:
+
+- **Two tokens.** The family token must differ from the owner's and be 32 to 128 URL-safe characters. If the token or the rules file is missing or unsafe, the family gets 401 and the owner's dashboard keeps working.
+- **Censoring on the server** (`family.py`). For the family role, every JSON response, from any route, is rewritten before it leaves: one spending category and its budget fold into "Personal". Amounts, dates and accounts stay, so totals still add up. Under `/api`, anything that is not JSON is withheld. Which category is hidden lives in a private file outside the repo.
+- **Its own port.** The family door is a second local port with its own uvicorn server, published to the internet with Tailscale Funnel. The role comes from the socket that accepted the connection, not from a header. There, only the family token works. The door has its own request limits (family and anonymous counted apart), 4 reads at once and 16 connections, and asks not to be indexed. The owner's port stays tailnet-only.
+- **Owner-only routes.** Location and presence return 404 to the family, as if they didn't exist.
+
+## 7. Places: encrypted location history
+
+Places keeps a location history that the server stores but cannot read.
+
+```mermaid
+flowchart LR
+    Ph[Phone: OwnTracks] -->|"secretbox(point) with the Places key"| I[diego-os-location<br/>write-only ingest]
+    Br[Browser: Places view] -->|"encrypted imports and labels"| I
+    I -->|append ciphertext| St[(Location store<br/>LUKS volume)]
+    St -->|ciphertext, owner role only| API[diego-os-api]
+    API -->|ciphertext| Br
+    Br -->|decrypt in memory| Map[Heat map, timeline, places<br/>local OpenStreetMap tiles]
+```
+
+- **The key** is 24 to 32 ASCII characters. It lives in a password manager, in OwnTracks and, while unlocked, in the tab's memory. It is never on the server, in `localStorage` in the clear, in a URL or in the API. Each message is `nonce || secretbox(...)` (XSalsa20-Poly1305). Lose the key and the history is lost; there is no recovery by design.
+- **Ingest** (`diego-os-location`) only writes. It accepts encrypted OwnTracks messages (a plaintext message is rejected with 422 and nothing is written) and encrypted blobs from the browser (imports, labels, keyring). It has no read route. Its Landlock + seccomp layer allows no outbound `connect()` at all.
+- **Reading** goes through `diego-os-api`, owner role only: a day's ciphertext, a blob, or base-map tiles. No MCP tool returns location, so neither Hermes nor claude.ai can see it.
+- **The browser** decrypts, builds stays, trips and places in memory, and draws them on a local OpenStreetMap base map (no tile is requested from a third party). Google Timeline exports are encrypted in the browser before upload. The page locks itself after idle time and wipes the key. The key can be rotated; old keys are kept in an encrypted keyring.
+- **Known limit**: the server serves the page's JavaScript. A compromised server could serve code that takes the key at the next unlock. The Mac app (section 9) closes that gap.
+
+## 8. Smart Life snapshot and presence
+
+**The snapshot.** A timer (`diego-os smartlife-snapshot`, every 5 minutes) runs the Smart Life client in its own sandbox and writes `states.json` and a 40-day history to the encrypted volume. Only plugs, switches, lights and air conditioners keep status codes; cameras, gates and unknown devices keep only name, category and online. The gateway's `smartlife.*` tools read that file and treat it as hostile input. A snapshot older than 15 minutes is `source_unavailable`, never "the last known state".
+
+**Presence** (`presence.py`) turns one Smart Life device into a coarse state: `casa` (home), `fuera` (away) or `desconocido` (unknown).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Ph as Phone (Smart Life geofence)
+    participant T as Tuya cloud
+    participant S as Snapshot timer
+    participant P as presence.py
+    participant L as Sealed history (age)
+    Ph->>T: on leaving / arriving: flip the flag device
+    S->>T: read device states (every 5 min)
+    S->>P: states
+    P->>P: read the flag, then drop that device from the snapshot and history
+    P->>P: write presence.json {state, since, sampled_at}
+    P->>L: on a change only: seal the transition to the offline key
+```
+
+- **No coordinates** reach the server. An old snapshot, an offline flag or a missing config gives `desconocido`: absent is not away.
+- **Readers**: local automations through the stdio MCP (`get_presence`, which the remote does not publish) and the owner's dashboard. Not claude.ai and not the family: "away" says when the house is empty.
+- **History** of changes is sealed to an offline key and kept 90 days. The server can append to it but cannot read it.
+- **Automations** may act only on a change, never on a level, and only low-harm ones (turning things off).
+
+## 9. The Mac app
+
+The whole dashboard can run as a local app on the Mac, so the code that handles the Places key does not come from the server.
+
+- `npm run build:mac` builds the UI with the API origin fixed. `diego-os mac-snapshot` publishes the web source and `deploy/mac` to a `mac-app` branch.
+- On the Mac, `deploy/mac/diego-os-mac` fetches a new commit and shows the diff, then builds only after it is approved (`npm ci --ignore-scripts`). It serves the files on `127.0.0.1:4317` only, checks the `Host` header, sets a CSP whose `connect-src` is the server alone, and checks each file in memory against a pinned manifest. If anything changed, it does not start.
+- On the server, the API sends CORS headers only for that exact origin, only under `/os/api`, and never on the family door. The token is still required on every call.
+- **Status**: built and tested on the server (unit tests, a full dry run, and a browser against an isolated server). Not yet installed on a real Mac.
+
+## 10. Operations
 
 | Job | Behaviour |
 |---|---|
@@ -145,9 +240,9 @@ The FastAPI app accepts `GET` and `HEAD` only and refuses to bind to anything bu
 | Backup | Runs nightly. `pg_dump` from a `REPEATABLE READ` snapshot is piped through `age` and never touches disk in plaintext. A manifest records per-table fingerprints. A restore test loads it into an ephemeral Postgres and compares. |
 | Monthly card | Runs on the 1st. Steps, wake-time regularity, cardio (Active Zone Minutes), strength sessions and resting heart rate, each against a goal and with its trend, plus **one** suggested action. No composite score. |
 
-## 8. Testing
+## 11. Testing
 
-- **Over 1,800 tests**, each run against a throwaway Postgres container.
+- **Over 2,000 tests**, each run against a throwaway Postgres container.
 - **Real-kernel tests** for Landlock and seccomp (skipped when the kernel can't run them).
 - **Adversarial fixtures**: prompt-injection strings in transactions, forged attestation files, symlink swaps, oversized and malformed JSON, DNS rebinding, and stolen and rotated refresh tokens.
 - **An eval set** (`tests/evals/diego_os_mcp_eval.xml`) of questions with no tool hints. A harness (`tests/evals/run_model_eval.py`) has a real model pick tools from the full catalog and runs those calls against a seeded database.

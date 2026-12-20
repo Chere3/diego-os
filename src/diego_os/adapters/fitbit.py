@@ -1,14 +1,14 @@
-"""Adaptador Fitbit / Google Health.
+"""Fitbit / Google Health adapter.
 
-Lee (solo lectura, `mode=ro`) lo que escribe el colector existente `~/proyectos/google-health-kpis`.
-No llama a la API de Google.
+Reads (read only, `mode=ro`) what the existing collector `~/proyectos/google-health-kpis` writes.
+It does not call the Google API.
 
-- `health.sqlite3` → `daily_kpis`: un evento por (tipo, día), solo si tiene al menos un valor (ausente ≠ cero).
-- `raw.sqlite3` → `raw_days` (G6): una sesión = un evento.
-  - `sleep_session`: con `wake_date`, el día local en que despiertas, según el desfase que trae el propio dato.
-  - `workout`: un evento por sesión de ejercicio, con su tipo.
-  - Sin coordenadas, notas ni eventos de pausa.
-  - Las sesiones que desaparecen de un día crudo releído (Fitbit re-segmenta siestas) se marcan con `deleted_at`.
+- `health.sqlite3` → `daily_kpis`: one event per (type, day), only if it has at least one value (absent ≠ zero).
+- `raw.sqlite3` → `raw_days` (G6): one session = one event.
+  - `sleep_session`: with `wake_date`, the local day you wake up, using the offset carried by the data itself.
+  - `workout`: one event per exercise session, with its type.
+  - No coordinates, notes or pause events.
+  - Sessions that disappear from a re-read raw day (Fitbit re-segments naps) are marked with `deleted_at`.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from .base import Adapter, Event, RunStats
 
 DOMAIN = "salud"
 
-# tipo de evento -> {campo en Diego OS: campo en daily_kpis}
+# event type -> {field in Diego OS: field in daily_kpis}
 DAILY_TYPES: dict[str, dict[str, str]] = {
     "steps_day": {"steps": "steps", "distance_km": "distance_km"},
     "activity_day": {
@@ -84,7 +84,7 @@ def day_start(day: date) -> datetime:
 
 
 def _absent(value: Any) -> bool:
-    """None, [] y NaN/inf (la fuente escribe NaN cuando no hay línea base) cuentan como "sin dato", nunca como 0."""
+    """None, [] and NaN/inf (the source writes NaN when there is no baseline) count as "no data", never as 0."""
     if value is None or value == []:
         return True
     return isinstance(value, float) and not math.isfinite(value)
@@ -137,7 +137,7 @@ def _int(value: Any) -> int | None:
 
 
 def _seconds(value: Any) -> int | None:
-    """Duraciones de la API: "1703s" (a veces "1703.5s")."""
+    """API durations: "1703s" (sometimes "1703.5s")."""
     if not isinstance(value, str) or not value.endswith("s"):
         return None
     try:
@@ -148,7 +148,7 @@ def _seconds(value: Any) -> int | None:
 
 
 def _instant(value: str) -> datetime:
-    parsed = datetime.fromisoformat(value)  # Python ≥3.11 acepta "Z"
+    parsed = datetime.fromisoformat(value)  # Python ≥3.11 accepts "Z"
     if parsed.tzinfo is None:
         raise ValueError("timestamp without offset")
     return parsed
@@ -190,8 +190,8 @@ def normalize_sleep(point: dict[str, Any], raw_day: str) -> Event:
         "start": start.astimezone(UTC).isoformat(), "end": end.astimezone(UTC).isoformat(),
         "start_local": start_local.isoformat(), "end_local": end_local.isoformat(),
         "wake_date": end_local.date().isoformat(),
-        # JSON de proto3 omite los booleanos en false: sin "nap" es sueño principal (verificado: 27 siestas
-        # traen nap=true y las 91 noches no traen el campo).
+        # proto3 JSON omits false booleans: no "nap" means main sleep (verified: 27 naps
+        # have nap=true and the 91 nights lack the field).
         "nap": metadata.get("nap") is True,
         "sleep_type": sleep.get("type"), "stages_status": metadata.get("stagesStatus"),
         "minutes_asleep": _int(summary.get("minutesAsleep")),
@@ -244,7 +244,7 @@ class FitbitAdapter(Adapter):
     def __init__(self, db_path: Path | None = None, days: int | None = 7, today: date | None = None,
                  raw_db_path: Path | None = None):
         self.db_path = Path(db_path or config.HEALTH_DB)
-        # El almacén crudo vive junto a health.sqlite3; si falta, el adaptador falla (no se calla un hueco).
+        # The raw store lives next to health.sqlite3; if it is missing, the adapter fails (a gap is not hidden).
         self.raw_db_path = Path(raw_db_path or self.db_path.with_name(config.HEALTH_RAW_DB_NAME))
         self.days = days
         self.today = today or datetime.now(config.TZ).date()

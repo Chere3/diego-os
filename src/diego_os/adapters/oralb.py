@@ -1,24 +1,24 @@
-"""Adaptador Oral-B (dominio salud): cepillado desde `oralb-kpis`.
+"""Oral-B adapter (salud domain): brushing from `oralb-kpis`.
 
-Lee (solo lectura, `mode=ro`) `~/.local/share/oralb-kpis/oralb-kpis.db`, que escribe `~/proyectos/oralb-kpis`
-(sync con la nube de Oral-B, job de Hermes). Solo `normalized_sessions`: no lee `raw_observations` (payload
-crudo de la nube, con ids de dispositivo) ni escribe nada.
+Reads (read only, `mode=ro`) `~/.local/share/oralb-kpis/oralb-kpis.db`, written by `~/proyectos/oralb-kpis`
+(sync with the Oral-B cloud, Hermes job). Only `normalized_sessions`: it does not read `raw_observations` (raw
+cloud payload, with device ids) and writes nothing.
 
-- `brushing_session`: una por sesión (`source_id` = `session_id`, `ts` = inicio).
-- `brushing_day`: una por día local con al menos una sesión (`source_id` = día, `ts` = medianoche local).
-- Guiada = la sesión trae cobertura o tiempo por zona (la regla de `oralb_kpis.cloud`). El iO Series 6 sin
-  iO Sense solo mide presión y cobertura en sesiones guiadas: en las no guiadas no entran, aunque la nube
-  mande algo.
-- Ausente ≠ cero: lo que falta no se rellena. Una sesión sin ningún valor no se emite.
-- Estados: `oralb-kpis` solo escribe `partial` (la vio una fuente) y `complete` (nube + BLE reconciliadas).
-  El estado no marca duplicados y un estado desconocido hace fallar la corrida.
-- Duplicados: `oralb-kpis` no junta nube y BLE si el `device_id` difiere, y separa en `partial` un grupo con
-  una fuente repetida. Por eso una sesión sin datos de la nube que empieza a ≤ 90 s (su tolerancia) de una
-  con datos de la nube es el mismo cepillado visto por BLE: no se emite ni cuenta para el día.
-- Borrados: en cada sync `oralb-kpis` borra y reescribe las sesiones de su ventana, y el id es el hash de las
-  observaciones agrupadas. Si una observación BLE se reconcilia con una de la nube, el id cambia y el viejo
-  desaparece. Por eso, dentro de la ventana leída, lo que desaparece se marca con `deleted_at`
-  (freno max(5, 20 %)).
+- `brushing_session`: one per session (`source_id` = `session_id`, `ts` = start).
+- `brushing_day`: one per local day with at least one session (`source_id` = day, `ts` = local midnight).
+- Guided = the session has coverage or time per zone (the `oralb_kpis.cloud` rule). The iO Series 6 without
+  iO Sense only measures pressure and coverage in guided sessions: in unguided ones they stay out, even if the
+  cloud sends something.
+- Absent ≠ zero: what is missing is not filled in. A session with no value at all is not emitted.
+- Statuses: `oralb-kpis` only writes `partial` (one source saw it) and `complete` (cloud + BLE reconciled).
+  The status does not mark duplicates, and an unknown status makes the run fail.
+- Duplicates: `oralb-kpis` does not merge cloud and BLE if the `device_id` differs, and splits a group with a
+  repeated source into `partial`. So a session without cloud data that starts ≤ 90 s (its tolerance) from one
+  with cloud data is the same brushing seen over BLE: it is not emitted and does not count for the day.
+- Deletions: on each sync `oralb-kpis` deletes and rewrites the sessions in its window, and the id is the hash
+  of the grouped observations. If a BLE observation is reconciled with a cloud one, the id changes and the old
+  one disappears. So, inside the window read, whatever disappears is marked with `deleted_at`
+  (brake max(5, 20 %)).
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ from .base import Adapter, Event, RunStats
 
 SOURCE = "oralb"
 DOMAIN = "salud"
-DEFAULT_DAYS = 14  # el sync de oralb-kpis reescribe 7 días; 14 cubre sesiones que la app sube tarde
+DEFAULT_DAYS = 14  # the oralb-kpis sync rewrites 7 days; 14 covers sessions the app uploads late
 DEFAULT_DB = Path(os.environ.get(
     "DIEGO_OS_ORALB_DB", config.HOME / ".local" / "share" / "oralb-kpis" / "oralb-kpis.db"
 ))
@@ -49,7 +49,7 @@ SESSION_TYPE = "brushing_session"
 DAY_TYPE = "brushing_day"
 MAX_DELETE_ABSOLUTE = 5
 MAX_DELETE_FRACTION = 0.2
-DUPLICATE_GAP = timedelta(seconds=90)  # la tolerancia con la que oralb-kpis agrupa nube y BLE
+DUPLICATE_GAP = timedelta(seconds=90)  # the tolerance oralb-kpis uses to group cloud and BLE
 _ENUM = re.compile(r"^[A-Za-z0-9_.:\-]{1,64}$")
 _METRIC_SOURCES = frozenset({"cloud", "ble_passive", "gatt_ff29"})
 
@@ -67,7 +67,7 @@ def day_start(day: date) -> datetime:
 
 
 def _number(value: Any) -> int | float | None:
-    """Número finito y no negativo; None, bool, NaN/inf, texto o negativo cuentan como ausente."""
+    """Finite, non-negative number; None, bool, NaN/inf, text or negative count as absent."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     if isinstance(value, float) and not math.isfinite(value):
@@ -81,7 +81,7 @@ def _metric(summary: dict[str, Any], name: str) -> Any:
 
 
 def _zones(value: Any) -> dict[str, int | float] | None:
-    """Segundos por zona (`topLeft`…): solo llaves tipo enum y números válidos."""
+    """Seconds per zone (`topLeft`…): only enum-like keys and valid numbers."""
     if not isinstance(value, dict):
         return None
     out = {}
@@ -112,7 +112,7 @@ def normalize_session(session_id: Any, start: datetime, status: Any, summary_jso
     guided = _metric(summary, "coverage") is not None or _metric(summary, "zones") is not None
     measured: dict[str, Any] = {}
     duration = _number(_metric(summary, "duration"))
-    if duration:  # 0 s no es una sesión medida
+    if duration:  # 0 s is not a measured session
         measured["duration_seconds"] = duration
     mode = _metric(summary, "mode")
     if isinstance(mode, str) and _ENUM.match(mode):
@@ -124,7 +124,7 @@ def normalize_session(session_id: Any, start: datetime, status: Any, summary_jso
         measured["zone_seconds"] = _zones(_metric(summary, "zones"))
         pressure = _metric(summary, "pressure")
         if isinstance(pressure, dict):
-            # En una guiada la presión se mide en vivo: 0 eventos es un dato, no un hueco.
+            # In a guided session pressure is measured live: 0 events is data, not a gap.
             measured["pressure_events"] = _number(pressure.get("event_count"))
             measured["pressure_seconds"] = _number(pressure.get("duration_s"))
             measured["pressure_zone_seconds"] = _zones(pressure.get("zones"))
@@ -144,14 +144,14 @@ def _has_cloud(event: Event) -> bool:
 
 
 def drop_ble_duplicates(sessions: list[Event]) -> list[Event]:
-    """Quita las sesiones sin datos de la nube que empiezan a ≤ 90 s de una con datos de la nube."""
+    """Drops sessions without cloud data that start ≤ 90 s from one with cloud data."""
     anchors = [e.ts for e in sessions if _has_cloud(e)]
     return [e for e in sessions
             if _has_cloud(e) or not any(abs(e.ts - ts) <= DUPLICATE_GAP for ts in anchors)]
 
 
 def day_events(sessions: Iterable[Event]) -> list[Event]:
-    """Un `brushing_day` por día local con al menos una sesión emitida."""
+    """One `brushing_day` per local day with at least one emitted session."""
     by_day: dict[date, list[Event]] = {}
     for event in sessions:
         by_day.setdefault(event.local_date, []).append(event)
@@ -167,7 +167,7 @@ def day_events(sessions: Iterable[Event]) -> list[Event]:
         }
         if durations:
             data["avg_seconds"] = round(sum(durations) / len(durations))
-            if len(durations) == len(items):  # con sesiones sin duración, la suma subestimaría el día
+            if len(durations) == len(items):  # with sessions lacking a duration, the sum would undercount the day
                 data["total_seconds"] = sum(durations)
         events.append(Event(source=SOURCE, domain=DOMAIN, type=DAY_TYPE, source_id=day.isoformat(),
                             ts=day_start(day), data=data,
@@ -194,7 +194,7 @@ class OralBAdapter(Adapter):
         return (None if start is None else day_start(start), None)
 
     def _rows(self) -> list[tuple[Any, Any, Any, Any]]:
-        # Si falta la base, se falla: get_source_status lo muestra en vez de callar un hueco.
+        # If the db is missing, fail: get_source_status shows it instead of hiding a gap.
         if not self.db_path.is_file():
             raise FileNotFoundError("oralb-kpis database not found")
         conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=10)
@@ -207,7 +207,7 @@ class OralBAdapter(Adapter):
 
     def events(self) -> Iterable[Event]:
         start_day = self.start_day()
-        # 90 s antes de la ventana como contexto: el duplicado BLE de una sesión de las 23:59 cae en otro día.
+        # 90 s before the window as context: the BLE duplicate of a 23:59 session falls on another day.
         lower = None if start_day is None else day_start(start_day) - DUPLICATE_GAP
         candidates = []
         for session_id, start_at, status, summary_json in self._rows():

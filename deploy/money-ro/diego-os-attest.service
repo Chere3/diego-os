@@ -1,16 +1,16 @@
-# Diego OS: verificación fuera de banda de solo lectura de Diego Money (`diego-os attest money`). Escribe
-# ~/.local/state/diego-os/attest/money.json (carpeta 0700, archivo 0600, atómico); nunca llama una herramienta MCP
-# ni escribe en la base (podman inspect, tar de las fuentes, SELECT/SHOW en READ ONLY y el id del bearer del gateway).
-# La disparan diego-os-attest.timer (cada 6 h y al arrancar) y diego-money-mcp-ro.service al arrancar (sin esperarla).
-# NO instalada ni habilitada: ver README.md.
-# Sale 0 aunque una capa falle (el archivo ES el resultado); 1 solo si no pudo escribirlo. El verificador tiene un tope
-# propio de 240 s (DEADLINE_SECONDS, menor que TimeoutStartSec): con un podman colgado igual escribe un documento
-# fallido, que reemplaza al anterior.
+# Diego OS: out-of-band read-only check of Diego Money (`diego-os attest money`). Writes
+# ~/.local/state/diego-os/attest/money.json (folder 0700, file 0600, atomic); never calls an MCP tool
+# or writes to the database (podman inspect, tar of the sources, SELECT/SHOW in READ ONLY and the gateway bearer's id).
+# Triggered by diego-os-attest.timer (every 6 h and at startup) and by diego-money-mcp-ro.service at startup (without
+# waiting for it). NOT installed or enabled: see README.md.
+# Exits 0 even if a layer fails (the file IS the result); 1 only if it could not write it. The checker has its own
+# 240 s cap (DEADLINE_SECONDS, lower than TimeoutStartSec): with a hung podman it still writes a failed document,
+# which replaces the previous one.
 #
-# Sin sandbox de systemd a propósito: podman rootless necesita crear/entrar a su user namespace (newuidmap/newgidmap,
-# que NoNewPrivileges= rompe) y PrivateTmp=/ProtectHome= en un unit de usuario implican otro user namespace.
+# No systemd sandbox on purpose: rootless podman needs to create/enter its user namespace (newuidmap/newgidmap,
+# which NoNewPrivileges= breaks) and PrivateTmp=/ProtectHome= in a user unit imply another user namespace.
 [Unit]
-Description=Diego OS: atestación de solo lectura de Diego Money
+Description=Diego OS: read-only attestation of Diego Money
 Documentation=file:///home/user/proyectos/diego-os/deploy/money-ro/README.md
 After=diego-money.service diego-money-mcp-ro.service
 
@@ -19,8 +19,8 @@ Type=oneshot
 UMask=0077
 Nice=10
 Environment=PYTHONDONTWRITEBYTECODE=1
-# Fase 1 (hoy): vacío = la app principal (whisper-money-diego_app_1, 18881). Fase 2, en un drop-in (README, paso 8),
-# así, entre comillas y con "=" (systemd parte Environment= y $VAR en los espacios; separado, el valor se pierde):
+# Phase 1 (today): empty = the main app (whisper-money-diego_app_1, 18881). Phase 2, in a drop-in (README, step 8),
+# like this, quoted and with "=" (systemd splits Environment= and $VAR on spaces; split, the value is lost):
 #   Environment="DIEGO_OS_ATTEST_MONEY_ARGS=--app-container=diego-money-mcp-ro"
 Environment=DIEGO_OS_ATTEST_MONEY_ARGS=
 ExecStart=/home/user/proyectos/diego-os/.venv/bin/diego-os attest money $DIEGO_OS_ATTEST_MONEY_ARGS

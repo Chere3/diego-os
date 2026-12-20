@@ -1,16 +1,17 @@
-"""Reglas de comandos IMAP de SOLO LECTURA (check_command), compartidas por los dos lados del canal IMAP de proton.
+"""READ-ONLY IMAP command rules (check_command), shared by both sides of proton's IMAP channel.
 
-Solo biblioteca estándar y SIN importar diego_os: lo cargan por ruta
-- el proxy del gateway (src/diego_os/gateway/imap_proxy.py, vía diego_os.landlock.imap_rules_impl()): es SU frontera;
-  cualquier línea que aquí no sea ALLOW/LOCAL se niega allí y, fuera de la sesión de prueba, cuenta como anomalía
-  (hijo comprometido);
-- el hijo (deploy/launchers/imap_channel.py, install()): ANTES de mandar cada línea, imaplib la revisa con esta misma
-  función y, si no pasaría, levanta IMAP4.error sin mandar nada. Así un argumento fuera de rango que eligió un lector
-  (uid > 2^32-1, un año de 3 dígitos…) falla en el hijo y nunca llega al proxy como "anomalía": la regla del proxy
-  (toda negativa = hijo comprometido) sigue intacta. Un hijo comprometido puede saltarse esta revisión: el proxy no.
+Standard library only and WITHOUT importing diego_os: loaded by path by
+- the gateway's proxy (src/diego_os/gateway/imap_proxy.py, via diego_os.landlock.imap_rules_impl()): it is ITS
+  boundary; any line that is not ALLOW/LOCAL here is refused there and, outside the test session, counts as an
+  anomaly (compromised child);
+- the child (deploy/launchers/imap_channel.py, install()): BEFORE sending each line, imaplib checks it with this same
+  function and, if it would not pass, raises IMAP4.error without sending anything. So an out-of-range argument a
+  reader picked (uid > 2^32-1, a 3-digit year…) fails in the child and never reaches the proxy as an "anomaly": the
+  proxy's rule (every refusal = compromised child) stays intact. A compromised child can skip this check: the proxy
+  cannot.
 
-Una sola implementación para que los dos lados coincidan (tests/test_imap_proxy.py lo comprueba sobre un corpus).
-Las dos guardas independientes del proxy (_forward_verb y el juez de la prueba) NO viven aquí, a propósito.
+A single implementation so both sides agree (tests/test_imap_proxy.py checks it over a corpus).
+The proxy's two independent guards (_forward_verb and the test judge) do NOT live here, on purpose.
 """
 
 from __future__ import annotations
@@ -20,13 +21,13 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 CRLF = b"\r\n"
-MAX_CLIENT_LINE = 8 * 1024             # línea del hijo, con CRLF
-MAX_FETCH_SET = 1000                   # elementos del conjunto de UID en UID FETCH
+MAX_CLIENT_LINE = 8 * 1024             # a line from the child, with CRLF
+MAX_FETCH_SET = 1000                   # elements of the UID set in UID FETCH
 MAX_HEADER_FIELDS = 64
 
 ALLOW, LOCAL, REFUSE, FATAL = "allow", "local", "refuse", "fatal"
 
-# Vocabulario fijo de verbos para respuestas, contadores y auditoría (nunca texto del hijo).
+# Fixed verb vocabulary for replies, counters and audit (never text from the child).
 KNOWN_VERBS = frozenset({
     "APPEND", "AUTHENTICATE", "CAPABILITY", "CHECK", "CLOSE", "COMPRESS", "CONVERT", "COPY", "CREATE", "DELETE",
     "DELETEACL", "ENABLE", "ESEARCH", "EXAMINE", "EXPUNGE", "FETCH", "GENURLAUTH", "GETACL", "GETANNOTATION",
@@ -56,9 +57,9 @@ _UINT32 = 4294967295
 
 
 class Verdict(NamedTuple):
-    action: str          # ALLOW (reenviar) | LOCAL (CAPABILITY, contesta el proxy) | REFUSE | FATAL
-    verb: str            # del vocabulario fijo: KNOWN_VERBS, "UID <sub>", "UNKNOWN", "UID UNKNOWN" o "MALFORMED"
-    tag: bytes | None    # None si la línea ni siquiera trae un tag válido
+    action: str          # ALLOW (forward) | LOCAL (CAPABILITY, the proxy answers) | REFUSE | FATAL
+    verb: str            # from the fixed vocabulary: KNOWN_VERBS, "UID <sub>", "UNKNOWN", "UID UNKNOWN" or "MALFORMED"
+    tag: bytes | None    # None if the line does not even carry a valid tag
 
 
 @dataclass
@@ -68,8 +69,8 @@ class SessionState:
 
 
 def _lexically_sound(body: bytes) -> bool:
-    """Un SP exacto entre tokens (fuera de comillas), comillas cerradas con solo \\\\ y \\" como escapes y ninguna
-    '{' fuera de comillas (literal {n}, {n+}, ~{n} o algo que se le parezca)."""
+    """Exactly one SP between tokens (outside quotes), quotes closed with only \\\\ and \\" as escapes and no
+    '{' outside quotes (literal {n}, {n+}, ~{n} or anything like it)."""
     if body[:1] == b" " or body[-1:] == b" ":
         return False
     i, n, prev_sp = 0, len(body), False
@@ -113,7 +114,7 @@ def _verb_name(rest: bytes) -> str:
 
 
 class _Cursor:
-    """Lector de argumentos IMAP sin literales (las líneas ya pasaron _lexically_sound)."""
+    """IMAP argument reader without literals (the lines already passed _lexically_sound)."""
 
     def __init__(self, data: bytes):
         self.data, self.i = data, 0
@@ -176,8 +177,8 @@ def _seq_set(value: bytes) -> bool:
 
 
 def _section(cur: _Cursor) -> bool:
-    """Dentro de BODY.PEEK[…]: vacío, HEADER, TEXT, HEADER.FIELDS[.NOT] (campos), o parte n(.n)* con uno de esos
-    sufijos o MIME. Termina consumiendo ']'."""
+    """Inside BODY.PEEK[…]: empty, HEADER, TEXT, HEADER.FIELDS[.NOT] (fields), or part n(.n)* with one of those
+    suffixes or MIME. Ends by consuming ']'."""
     if cur.take(b"]"):
         return True
     has_part = False
@@ -206,7 +207,7 @@ def _section(cur: _Cursor) -> bool:
 
 
 def _fetch_items(cur: _Cursor) -> bool:
-    """'(' item *(SP item) ')' y fin de línea, ítem por ítem: un BODY.PEEK[]BODY[] sin espacio no pasa."""
+    """'(' item *(SP item) ')' and end of line, item by item: a BODY.PEEK[]BODY[] without a space does not pass."""
     if not cur.take(b"("):
         return False
     while True:
@@ -267,24 +268,24 @@ def _allowed_args(verb: str, args: bytes) -> bool:
 
 
 def check_command(line: bytes, session: SessionState) -> Verdict:
-    """Una línea del hijo (con CRLF) → Verdict. Pura: no cambia session. Negar por defecto.
+    """One line from the child (with CRLF) → Verdict. Pure: does not change session. Deny by default.
 
-    FATAL (BAD y se cierra la sesión): más de 8 KiB, sin CRLF final, vacía, cualquier byte fuera de ASCII
-    imprimible (NUL, CR, LF, TAB, 8 bits), tag que no sea [A-Za-z0-9]{1,32} (p. ej. '*' o '+'), sin comando, dos
-    SP seguidos o SP al borde (fuera de comillas), comillas sin cerrar o con otro escape que \\\\ y \\", y cualquier
-    '{' fuera de comillas (literales {n}, {n+}, ~{n}).
+    FATAL (BAD and the session closes): over 8 KiB, no final CRLF, empty, any byte outside printable
+    ASCII (NUL, CR, LF, TAB, 8 bits), a tag that is not [A-Za-z0-9]{1,32} (e.g. '*' or '+'), no command, two
+    SP in a row or SP at the edge (outside quotes), unclosed quotes or an escape other than \\\\ and \\", and any
+    '{' outside quotes (literals {n}, {n+}, ~{n}).
 
-    Permitido, sin distinguir mayúsculas y con aridad exacta (todo lo demás → REFUSE):
-      CAPABILITY                      LOCAL: contesta el proxy "* CAPABILITY IMAP4rev1"
-      NOOP | LOGOUT                   sin argumentos
-      LOGIN <astring> <astring>       una sola vez por sesión, nunca en la sesión de prueba
-      LIST "" <patrón>                patrón atom con % * o entre comillas
-      STATUS <buzón> (<MESSAGES/UNSEEN>…)
-      EXAMINE <buzón>                 sin parámetros
-      UID SEARCH <claves>             FROM/SUBJECT "texto", SINCE/BEFORE d-Mon-yyyy, ALL; sin CHARSET ni RETURN
-      UID FETCH <conjunto> (<ítems>)  conjunto [0-9,:*] de hasta 1000 elementos (cada número 1..2^32-1); ítems UID,
-                                      RFC822.SIZE, FLAGS, INTERNALDATE y BODY.PEEK[<sección>]<n.m>; sin modificadores
-    En la sesión de prueba solo NOOP y LOGOUT se reenvían (y CAPABILITY local); lo demás se niega.
+    Allowed, case-insensitive and with exact arity (everything else → REFUSE):
+      CAPABILITY                      LOCAL: the proxy answers "* CAPABILITY IMAP4rev1"
+      NOOP | LOGOUT                   no arguments
+      LOGIN <astring> <astring>       only once per session, never in the test session
+      LIST "" <pattern>               atom pattern with % * or quoted
+      STATUS <mailbox> (<MESSAGES/UNSEEN>…)
+      EXAMINE <mailbox>               no parameters
+      UID SEARCH <keys>               FROM/SUBJECT "text", SINCE/BEFORE d-Mon-yyyy, ALL; no CHARSET or RETURN
+      UID FETCH <set> (<items>)       set [0-9,:*] of up to 1000 elements (each number 1..2^32-1); items UID,
+                                      RFC822.SIZE, FLAGS, INTERNALDATE and BODY.PEEK[<section>]<n.m>; no modifiers
+    In the test session only NOOP and LOGOUT are forwarded (and CAPABILITY locally); everything else is refused.
     """
     if not isinstance(line, bytes | bytearray) or len(line) > MAX_CLIENT_LINE or not line.endswith(CRLF):
         return Verdict(FATAL, "MALFORMED", None)

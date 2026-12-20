@@ -1,17 +1,17 @@
-"""Tarjeta mensual de salud: metas, tendencia y UNA acción sugerida. Sin puntaje compuesto.
+"""Monthly health card: goals, trend and ONE suggested action. No composite score.
 
-Reglas (decididas por Diego):
-- Pasos: ≥8,000/día. Cuenta el promedio de los días con dato y cuántos días llegaron a la meta.
-- Hora de despertar: desviación estándar ≤30 min. Solo sueño principal (`nap: false`), por `wake_date`.
-- Cardio: 150–300 min/semana medido con **Active Zone Minutes** de Fitbit (decisión 2026-11-16).
-  Equivale a la OMS: los minutos de zona cardio y pico cuentan doble.
-  Pasar de 300 no es un problema: se muestra como "arriba del rango", sin regaño.
-- Fuerza: ≥2 sesiones/semana (`workout` de tipo fuerza).
-- FC en reposo: solo tendencia (promedio del mes y pendiente de 90 días), sin meta.
-- Presión arterial: sin fuente todavía.
+Rules (decided by Diego):
+- Steps: ≥8,000/day. Counts the average of the days with data and how many days reached the goal.
+- Wake time: standard deviation ≤30 min. Main sleep only (`nap: false`), by `wake_date`.
+- Cardio: 150–300 min/week measured with Fitbit **Active Zone Minutes** (decision 2026-11-16).
+  Equivalent to the WHO: cardio and peak zone minutes count double.
+  Going over 300 is not a problem: it shows as "above the range", without scolding.
+- Strength: ≥2 sessions/week (strength-type `workout`).
+- Resting HR: trend only (month average and 90-day slope), no goal.
+- Blood pressure: no source yet.
 
-Ausente ≠ cero: los promedios usan solo días con dato y cada métrica dice cuántos días tuvo. Con menos de
-MIN_DAYS días, la métrica queda como `insufficient_data` y no compite por la acción sugerida.
+Absent ≠ zero: averages use only days with data and each metric says how many days it had. With fewer than
+MIN_DAYS days, the metric stays `insufficient_data` and does not compete for the suggested action.
 """
 
 from __future__ import annotations
@@ -35,11 +35,11 @@ CARDIO_RANGE = (150, 300)
 STRENGTH_GOAL_PER_WEEK = 2
 STRENGTH_TYPES = frozenset({"STRENGTH_TRAINING", "WEIGHTLIFTING"})
 MIN_DAYS = 10
-# La tendencia de 90 días necesita al menos la mitad de la ventana con dato. Con menos (p. ej. el primer
-# mes con el reloj, cuando Fitbit aún calibra la FC en reposo) una pendiente sería ruido que asusta.
+# The 90-day trend needs at least half the window with data. With less (e.g. the first month with the
+# watch, while Fitbit is still calibrating resting HR) a slope would be noise that scares.
 MIN_TREND_DAYS = 45
-MONTHS_ES = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre",
-             "octubre", "noviembre", "diciembre")
+MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September",
+          "October", "November", "December")
 
 
 @dataclass(frozen=True)
@@ -76,8 +76,8 @@ class Month:
         return self.first.strftime("%Y-%m")
 
     @property
-    def name_es(self) -> str:
-        return f"{MONTHS_ES[self.first.month - 1]} {self.first.year}"
+    def name(self) -> str:
+        return f"{MONTHS[self.first.month - 1]} {self.first.year}"
 
 
 def _rows(conn: psycopg.Connection, sql: str, params: tuple) -> list[tuple]:
@@ -85,7 +85,7 @@ def _rows(conn: psycopg.Connection, sql: str, params: tuple) -> list[tuple]:
 
 
 def _daily(conn, type_: str, field: str, start: date, end: date) -> list[tuple[date, float, str]]:
-    """(día, valor, event_id+hash) de los días con ese campo. Los días sin dato no aparecen."""
+    """(day, value, event_id+hash) of the days with that field. Days without data do not appear."""
     return [(d, float(v), h) for d, v, h in _rows(
         conn,
         "SELECT local_date, (data->>%s)::numeric, id || ':' || data_hash FROM events "
@@ -118,7 +118,7 @@ def _slope_per_30_days(points: list[tuple[date, float]]) -> float | None:
 
 
 def compute(conn: psycopg.Connection, month: Month) -> tuple[dict[str, dict[str, Any]], str]:
-    """Métricas del mes y hash de los eventos usados (para no reescribir si nada cambió)."""
+    """The month's metrics and the hash of the events used (so nothing is rewritten if nothing changed)."""
     start, end = month.first, month.last
     inputs: list[str] = []
     metrics: dict[str, dict[str, Any]] = {}
@@ -128,12 +128,12 @@ def compute(conn: psycopg.Connection, month: Month) -> tuple[dict[str, dict[str,
     if len(steps) >= MIN_DAYS:
         avg = statistics.fmean(v for _, v, _ in steps)
         metrics["steps"] = {
-            "value": round(avg), "unit": "pasos/día", "n_days": len(steps),
+            "value": round(avg), "unit": "steps/day", "n_days": len(steps),
             "days_at_goal": sum(v >= STEPS_GOAL for _, v, _ in steps),
             "goal": {"min": STEPS_GOAL}, "status": "met" if avg >= STEPS_GOAL else "below",
             "gap": max(0.0, (STEPS_GOAL - avg) / STEPS_GOAL)}
     else:
-        metrics["steps"] = {"status": "insufficient_data", "n_days": len(steps), "unit": "pasos/día",
+        metrics["steps"] = {"status": "insufficient_data", "n_days": len(steps), "unit": "steps/day",
                             "goal": {"min": STEPS_GOAL}}
 
     wakes = _rows(
@@ -144,11 +144,11 @@ def compute(conn: psycopg.Connection, month: Month) -> tuple[dict[str, dict[str,
         (start.isoformat(), end.isoformat()))
     inputs += [h for *_, h in wakes]
     by_day: dict[str, int] = {}
-    for wake_date, end_local, _ in wakes:  # si hay dos sueños principales, cuenta el último despertar
+    for wake_date, end_local, _ in wakes:  # if there are two main sleeps, the last wake counts
         by_day[wake_date] = _wake_minutes(end_local)
     minutes = list(by_day.values())
     if len(minutes) >= MIN_DAYS:
-        sd = round(statistics.stdev(minutes))  # la meta se evalúa sobre el mismo número que se muestra
+        sd = round(statistics.stdev(minutes))  # the goal is checked against the same number that is shown
         metrics["wake_sd"] = {
             "value": sd, "unit": "min", "n_days": len(minutes), "median": _hhmm(statistics.median(minutes)),
             "goal": {"max": WAKE_SD_GOAL_MIN}, "status": "met" if sd <= WAKE_SD_GOAL_MIN else "below",
@@ -163,12 +163,12 @@ def compute(conn: psycopg.Connection, month: Month) -> tuple[dict[str, dict[str,
         weekly = statistics.fmean(v for _, v, _ in azm) * 7
         low, high = CARDIO_RANGE
         metrics["cardio_azm"] = {
-            "value": round(weekly), "unit": "AZM/semana", "n_days": len(azm),
+            "value": round(weekly), "unit": "AZM/week", "n_days": len(azm),
             "goal": {"min": low, "max": high},
             "status": "below" if weekly < low else ("above_range" if weekly > high else "met"),
             "gap": max(0.0, (low - weekly) / low)}
     else:
-        metrics["cardio_azm"] = {"status": "insufficient_data", "n_days": len(azm), "unit": "AZM/semana",
+        metrics["cardio_azm"] = {"status": "insufficient_data", "n_days": len(azm), "unit": "AZM/week",
                                  "goal": {"min": CARDIO_RANGE[0], "max": CARDIO_RANGE[1]}}
 
     strength = _rows(
@@ -177,16 +177,16 @@ def compute(conn: psycopg.Connection, month: Month) -> tuple[dict[str, dict[str,
         "AND deleted_at IS NULL AND data->>'exercise_type' = ANY(%s) AND local_date BETWEEN %s AND %s",
         (sorted(STRENGTH_TYPES), start, end))
     inputs += [h for (h,) in strength]
-    wear_days = len({d for d, *_ in steps})  # días con reloj: sin ellos no sabemos si hubo sesiones
+    wear_days = len({d for d, *_ in steps})  # days with the watch on: without them we don't know if there were sessions
     if wear_days >= MIN_DAYS:
         per_week = len(strength) / month.days * 7
         metrics["strength"] = {
-            "value": round(per_week, 1), "unit": "sesiones/semana", "n_sessions": len(strength),
+            "value": round(per_week, 1), "unit": "sessions/week", "n_sessions": len(strength),
             "n_days": wear_days, "goal": {"min": STRENGTH_GOAL_PER_WEEK},
             "status": "met" if per_week >= STRENGTH_GOAL_PER_WEEK else "below",
             "gap": max(0.0, (STRENGTH_GOAL_PER_WEEK - per_week) / STRENGTH_GOAL_PER_WEEK)}
     else:
-        metrics["strength"] = {"status": "insufficient_data", "n_days": wear_days, "unit": "sesiones/semana",
+        metrics["strength"] = {"status": "insufficient_data", "n_days": wear_days, "unit": "sessions/week",
                                "goal": {"min": STRENGTH_GOAL_PER_WEEK}}
 
     rhr_month = _daily(conn, "resting_hr", "bpm", start, end)
@@ -195,11 +195,11 @@ def compute(conn: psycopg.Connection, month: Month) -> tuple[dict[str, dict[str,
     slope = _slope_per_30_days([(d, v) for d, v, _ in rhr_90]) if len(rhr_90) >= MIN_TREND_DAYS else None
     if len(rhr_month) >= MIN_DAYS:
         metrics["resting_hr"] = {
-            "value": round(statistics.fmean(v for _, v, _ in rhr_month), 1), "unit": "lpm",
+            "value": round(statistics.fmean(v for _, v, _ in rhr_month), 1), "unit": "bpm",
             "n_days": len(rhr_month), "trend_90d_per_30d": None if slope is None else round(slope, 1),
             "n_days_90d": len(rhr_90), "status": "trend_only"}
     else:
-        metrics["resting_hr"] = {"status": "insufficient_data", "n_days": len(rhr_month), "unit": "lpm"}
+        metrics["resting_hr"] = {"status": "insufficient_data", "n_days": len(rhr_month), "unit": "bpm"}
 
     metrics["blood_pressure"] = {"status": "no_source"}
     return metrics, content_hash(sorted(inputs))
@@ -209,25 +209,25 @@ ACTION_ORDER = ("strength", "cardio_azm", "steps", "wake_sd")
 
 
 def suggest_action(metrics: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """UNA acción: la meta no cumplida con mayor brecha relativa. Si todo está en meta, mantener."""
+    """ONE action: the unmet goal with the largest relative gap. If everything is on goal, keep going."""
     candidates = [(metrics[k]["gap"], -ACTION_ORDER.index(k), k) for k in ACTION_ORDER
                   if metrics[k].get("status") == "below"]
     if not candidates:
-        return {"metric": None, "text": "Todo lo medible está en meta. Sigue igual este mes."}
+        return {"metric": None, "text": "Everything measurable is on goal. Keep it up this month."}
     _, _, key = max(candidates)
     m = metrics[key]
     if key == "strength":
-        text = "Agenda 2 sesiones de fuerza de 20–30 min por semana en días fijos (por ejemplo, martes y viernes)."
+        text = "Schedule 2 strength sessions of 20–30 min per week on fixed days (for example, Tuesday and Friday)."
     elif key == "cardio_azm":
         missing = math.ceil(CARDIO_RANGE[0] - m["value"])
-        text = (f"Suma unos {missing} minutos de zona por semana: 3 caminatas rápidas o trotes de "
+        text = (f"Add about {missing} zone minutes per week: 3 brisk walks or jogs of "
                 f"{math.ceil(missing / 3)} min.")
     elif key == "steps":
         missing = math.ceil((STEPS_GOAL - m["value"]) / 100) * 100
-        text = (f"Agrega unos {missing:,} pasos al día: una caminata de {math.ceil(missing / 100)} min "
-                "después de comer.")
+        text = (f"Add about {missing:,} steps a day: a {math.ceil(missing / 100)}-min walk "
+                "after eating.")
     else:
-        text = f"Despierta a la misma hora ({m['median']}) los 7 días, fines de semana incluidos."
+        text = f"Wake up at the same time ({m['median']}) all 7 days, weekends included."
     return {"metric": key, "text": text}
 
 
@@ -248,51 +248,51 @@ def _fmt(n: float) -> str:
 
 
 def _prev(m: dict[str, Any], unit: str = "") -> str:
-    return f" (mes anterior: {_fmt(m['prev'])}{unit})" if "prev" in m else ""
+    return f" (previous month: {_fmt(m['prev'])}{unit})" if "prev" in m else ""
 
 
 def render_text(month: Month, metrics: dict[str, dict[str, Any]], action: dict[str, Any],
                 data_through: str | None) -> str:
-    lines = [f"Tarjeta de salud · {month.name_es}"]
+    lines = [f"Health card · {month.name}"]
     s = metrics["steps"]
     if s["status"] == "insufficient_data":
-        lines.append(f"• Pasos: datos insuficientes ({s['n_days']} días)")
+        lines.append(f"• Steps: not enough data ({s['n_days']} days)")
     else:
         mark = " ✓" if s["status"] == "met" else ""
-        lines.append(f"• Pasos: {_fmt(s['value'])}/día en promedio; {s['days_at_goal']} de {s['n_days']} días "
+        lines.append(f"• Steps: {_fmt(s['value'])}/day on average; {s['days_at_goal']} of {s['n_days']} days "
                      f"≥8,000{mark}{_prev(s)}")
     w = metrics["wake_sd"]
     if w["status"] == "insufficient_data":
-        lines.append(f"• Hora de despertar: datos insuficientes ({w['n_days']} noches)")
+        lines.append(f"• Wake time: not enough data ({w['n_days']} nights)")
     else:
         mark = " ✓" if w["status"] == "met" else ""
-        lines.append(f"• Hora de despertar: varía ±{w['value']} min (meta ≤30){mark}; mediana {w['median']}, "
-                     f"{w['n_days']} noches{_prev(w, ' min')}")
+        lines.append(f"• Wake time: varies ±{w['value']} min (goal ≤30){mark}; median {w['median']}, "
+                     f"{w['n_days']} nights{_prev(w, ' min')}")
     c = metrics["cardio_azm"]
     if c["status"] == "insufficient_data":
-        lines.append(f"• Cardio: datos insuficientes ({c['n_days']} días)")
+        lines.append(f"• Cardio: not enough data ({c['n_days']} days)")
     else:
-        note = {"met": " ✓", "above_range": " ✓ (arriba del rango; también suma)", "below": ""}[c["status"]]
-        lines.append(f"• Cardio: {_fmt(c['value'])} min de zona/semana (meta 150–300){note}{_prev(c)}")
+        note = {"met": " ✓", "above_range": " ✓ (above the range; it still counts)", "below": ""}[c["status"]]
+        lines.append(f"• Cardio: {_fmt(c['value'])} zone min/week (goal 150–300){note}{_prev(c)}")
     f = metrics["strength"]
     if f["status"] == "insufficient_data":
-        lines.append("• Fuerza: datos insuficientes")
+        lines.append("• Strength: not enough data")
     else:
         mark = " ✓" if f["status"] == "met" else ""
-        lines.append(f"• Fuerza: {_fmt(f['value'])} sesiones/semana ({f['n_sessions']} en el mes; meta ≥2){mark}")
+        lines.append(f"• Strength: {_fmt(f['value'])} sessions/week ({f['n_sessions']} in the month; goal ≥2){mark}")
     r = metrics["resting_hr"]
     if r["status"] == "insufficient_data":
-        lines.append("• FC en reposo: datos insuficientes")
+        lines.append("• Resting HR: not enough data")
     else:
         trend = r["trend_90d_per_30d"]
-        trend_text = "aún sin historia suficiente para la tendencia de 90 días" if trend is None else (
-            "estable en 90 días" if abs(trend) < 0.5 else f"{trend:+.1f} lpm por mes en 90 días")
-        lines.append(f"• FC en reposo: {_fmt(r['value'])} lpm en promedio; {trend_text}")
-    lines.append("• Presión arterial: sin fuente todavía")
+        trend_text = "not enough history yet for the 90-day trend" if trend is None else (
+            "stable over 90 days" if abs(trend) < 0.5 else f"{trend:+.1f} bpm per month over 90 days")
+        lines.append(f"• Resting HR: {_fmt(r['value'])} bpm on average; {trend_text}")
+    lines.append("• Blood pressure: no source yet")
     lines.append("")
-    lines.append(f"Una acción para el mes: {action['text']}")
+    lines.append(f"One action for the month: {action['text']}")
     if data_through:
-        lines.append(f"(Datos de Fitbit hasta el {data_through}.)")
+        lines.append(f"(Fitbit data through {data_through}.)")
     return "\n".join(lines)
 
 
@@ -305,8 +305,8 @@ def build(conn: psycopg.Connection, month: Month) -> dict[str, Any]:
                         "AND local_date <= %s", (month.last,)).fetchone()[0]
     data_through = last.isoformat() if last and last < month.last else None
     card = {"month": month.key, "metrics": metrics, "action": action, "data_through": data_through,
-            "definitions": {"cardio": "Active Zone Minutes de Fitbit (cardio y pico cuentan doble)",
-                            "wake_sd": "desviación estándar de la hora de despertar, solo sueño principal",
+            "definitions": {"cardio": "Fitbit Active Zone Minutes (cardio and peak count double)",
+                            "wake_sd": "standard deviation of wake time, main sleep only",
                             "min_days": MIN_DAYS},
             "inputs_hash": inputs_hash}
     card["text"] = render_text(month, metrics, action, data_through)
@@ -314,7 +314,7 @@ def build(conn: psycopg.Connection, month: Month) -> dict[str, Any]:
 
 
 def save(conn: psycopg.Connection, card: dict[str, Any]) -> bool:
-    """Guarda métricas y tarjeta (rol dos_writer). Devuelve True si algo cambió. Idempotente."""
+    """Save metrics and card (dos_writer role). Returns True if anything changed. Idempotent."""
     month = Month.parse(card["month"])
     changed = False
     with conn.transaction():
@@ -343,7 +343,7 @@ def save(conn: psycopg.Connection, card: dict[str, Any]) -> bool:
 
 
 def deliver_once(conn: psycopg.Connection, month: Month) -> str | None:
-    """Devuelve el texto si ese mes aún no se entregó y lo marca como entregado; si ya se entregó, None."""
+    """Return the text if that month was not delivered yet and mark it delivered; if already delivered, None."""
     with conn.transaction():
         row = conn.execute(
             "UPDATE monthly_cards SET delivered_at = now() WHERE month = %s AND delivered_at IS NULL "

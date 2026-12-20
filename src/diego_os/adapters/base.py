@@ -1,11 +1,11 @@
-"""Núcleo de los adaptadores: ids deterministas, upsert idempotente y registro por corrida.
+"""Adapter core: deterministic ids, idempotent upsert and a record per run.
 
-Reglas:
-- Determinista y sin LLM: misma fuente → mismos eventos.
-- id = sha256(source|type|ts_natural|source_id), calculado en la primera ingesta.
-- La idempotencia la garantiza la clave natural (source, type, source_id). Si el contenido no cambió
-  (mismo data_hash), no se escribe nada. Si cambió, se actualiza y queda en updated_at.
-- Ausente ≠ cero: el adaptador no emite un evento si no tiene ningún valor.
+Rules:
+- Deterministic and no LLM: same source → same events.
+- id = sha256(source|type|ts_natural|source_id), computed on first ingest.
+- Idempotency comes from the natural key (source, type, source_id). If the content did not change
+  (same data_hash), nothing is written. If it changed, it is updated and recorded in updated_at.
+- Absent ≠ zero: the adapter does not emit an event if it has no value at all.
 """
 
 from __future__ import annotations
@@ -115,28 +115,28 @@ def upsert_events(conn: psycopg.Connection, events: Iterable[Event], stats: RunS
 
 
 class Adapter:
-    """Subclases: definen source, version y events(window)."""
+    """Subclasses define source, version and events(window)."""
 
     source: str = ""
     version: str = "0.0.0"
 
-    def events(self) -> Iterable[Event]:  # pragma: no cover - interfaz
+    def events(self) -> Iterable[Event]:  # pragma: no cover - interface
         raise NotImplementedError
 
     def window(self) -> tuple[datetime | None, datetime | None]:
         return (None, None)
 
     def prepare(self, conn: psycopg.Connection) -> None:
-        """Antes de events(), en la MISMA transacción que el upsert: leer de Postgres lo que el adaptador
-        necesite para normalizar (p. ej. diego_money carga los renglones de cuadra para charged_at). Solo
-        lectura. Por omisión, nada."""
+        """Before events(), in the SAME transaction as the upsert: read from Postgres whatever the adapter
+        needs to normalize (e.g. diego_money loads the cuadra rows for charged_at). Read only.
+        Does nothing by default."""
 
     def reconcile(self, conn: psycopg.Connection, stats: RunStats) -> None:
-        """Después del upsert, en la misma transacción: p. ej. marcar borrados en origen (soft delete)."""
+        """After the upsert, in the same transaction: e.g. mark rows deleted at the source (soft delete)."""
 
     def run(self, conn: psycopg.Connection) -> RunStats:
         run_id = uuid.uuid4()
-        self.run_id = run_id  # algunos adaptadores lo citan en su procedencia
+        self.run_id = run_id  # some adapters cite it in their provenance
         window_from, window_to = self.window()
         with conn.transaction():
             conn.execute(

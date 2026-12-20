@@ -1,6 +1,6 @@
-"""secrets.py: caché en memoria de lo precargado (serve() del remoto) y el `op daemon` que op deja corriendo.
+"""secrets.py: in-memory cache of what was preloaded (the remote's serve()) and the `op daemon` that op leaves running.
 
-Nunca se llama al `op` real: OP_BIN y el token apuntan a rutas que no existen.
+The real `op` is never called: OP_BIN and the token point to paths that do not exist.
 """
 
 from __future__ import annotations
@@ -28,10 +28,10 @@ def test_prefetched_secrets_are_served_from_memory_and_nothing_else_is():
     calls: list[str] = []
     assert secrets.prefetch(["op://a/b/c", "op://d/e/f", "op://a/b/c"],
                             reader=lambda ref: calls.append(ref) or f"value-of-{ref[-1]}") == 2
-    assert calls == ["op://a/b/c", "op://d/e/f"]                          # una vez cada una
+    assert calls == ["op://a/b/c", "op://d/e/f"]                          # once each
     assert secrets.op_read("op://a/b/c") == "value-of-c" and secrets.cached("op://d/e/f")
     with pytest.raises(secrets.SecretUnavailable) as exc:
-        secrets.op_read("op://not/pre/loaded")                            # lo demás va a op (aquí: no hay token)
+        secrets.op_read("op://not/pre/loaded")                            # everything else goes to op (here: no token)
     assert "value-of" not in str(exc.value)
     secrets.forget()
     assert not secrets.cached("op://a/b/c")
@@ -55,7 +55,7 @@ FAKE_DAEMON = "import time\ntime.sleep(60)\n"
 
 
 def _fake_daemon(folder: Path, argv: list[str]) -> subprocess.Popen:
-    """Un proceso cuyo argv es exactamente `argv` (p. ej. ["op", "daemon"]): Python corre el archivo argv[1]."""
+    """A process whose argv is exactly `argv` (e.g. ["op", "daemon"]): Python runs the file argv[1]."""
     (folder / argv[1]).write_text(FAKE_DAEMON)
     return subprocess.Popen(argv, executable=sys.executable, cwd=folder, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
@@ -71,14 +71,14 @@ def _wait_argv(pid: int, argv: list[bytes]) -> None:
 def test_stop_op_daemon_stops_only_our_own_op_daemon(tmp_path):
     runtime = tmp_path / "run"
     runtime.mkdir()
-    assert secrets.stop_op_daemon(runtime) is False                        # sin pidfile
+    assert secrets.stop_op_daemon(runtime) is False                        # no pidfile
     other = _fake_daemon(tmp_path, ["other", "daemon"])
     ours = _fake_daemon(tmp_path, ["op", "daemon"])
     try:
         _wait_argv(other.pid, [b"other", b"daemon"])
         _wait_argv(ours.pid, [b"op", b"daemon"])
         (runtime / "op-daemon.pid").write_text(f"{other.pid}\n")
-        assert secrets.stop_op_daemon(runtime) is False and other.poll() is None   # argv distinto: no se toca
+        assert secrets.stop_op_daemon(runtime) is False and other.poll() is None   # different argv: left alone
         (runtime / "op-daemon.pid").write_text("not-a-pid")
         assert secrets.stop_op_daemon(runtime) is False
         (runtime / "op-daemon.pid").write_text(f"{ours.pid}\n")
@@ -97,8 +97,8 @@ def test_stop_op_daemon_without_a_runtime_dir_does_nothing(monkeypatch):
 
 
 def test_after_go_offline_only_the_cache_answers_and_op_is_never_launched(monkeypatch):
-    """Después de la capa de confine() no hay 1Password (ni el token, escondido): lo no precargado falla al
-    instante, sin lanzar `op` (que no llegaría y dejaría otro `op daemon`)."""
+    """After the confine() layer there is no 1Password (nor the token, hidden): anything not preloaded fails
+    at once, without launching `op` (which would not get through and would leave another `op daemon`)."""
     secrets.prefetch(["op://a/b/c"], reader=lambda ref: "value")
     secrets.go_offline()
     monkeypatch.setattr(secrets.subprocess, "run", lambda *a, **k: pytest.fail("op launched after go_offline"))
@@ -106,5 +106,5 @@ def test_after_go_offline_only_the_cache_answers_and_op_is_never_launched(monkey
     with pytest.raises(secrets.SecretUnavailable) as exc:
         secrets.op_read("op://not/pre/loaded")
     assert "value" not in str(exc.value)
-    secrets.forget()                                              # pruebas: vuelve a permitir op
+    secrets.forget()                                              # tests: allow op again
     assert not secrets._OFFLINE.is_set()

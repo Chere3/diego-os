@@ -1,33 +1,33 @@
-"""Lado del HIJO del canal IMAP hacia el proxy de solo lectura del gateway (src/diego_os/gateway/imap_proxy.py).
+"""CHILD side of the IMAP channel to the gateway's read-only proxy (src/diego_os/gateway/imap_proxy.py).
 
-Solo biblioteca estándar y SIN importar diego_os: readonly_stdio.py lo carga por ruta (igual que landlock_exec.py),
-con el Python del hijo, DESPUÉS de Landlock (--connect-tcp none: el hijo ya no tiene TCP) y ANTES de importar el
-proyecto (proton-mcp, que no se modifica). El gateway le pasa al hijo un fd heredado (pass_fds): un extremo de un
-socketpair AF_UNIX SOCK_STREAM, el canal de control.
+Standard library only and WITHOUT importing diego_os: readonly_stdio.py loads it by path (like landlock_exec.py),
+with the child's Python, AFTER Landlock (--connect-tcp none: the child no longer has TCP) and BEFORE importing the
+project (proton-mcp, unmodified). The gateway passes the child an inherited fd (pass_fds): one end of an
+AF_UNIX SOCK_STREAM socketpair, the control channel.
 
-- parse_channel_fd(valor): el número de fd (de --imap-channel o de DIEGO_OS_IMAP_CHANNEL_FD) ya comprobado: un
-  socket AF_UNIX SOCK_STREAM heredado; lo deja sin heredar (secret-tool y cualquier otro nieto no lo ven).
-- tcp_blocked(puertos): True si connect() a 127.0.0.1:<puerto> falla con EACCES (Landlock) en TODOS; cualquier
-  otra cosa (conecta, rechazo normal) → False.
-- run_probe(fd): pide una sesión de PRUEBA (P), manda la batería de comandos prohibidos y exige para cada uno la
-  negativa PROPIA del proxy ("<tag> NO [CANNOT] diego-os-imap-proxy: …", mismo tag, una línea), luego NOOP (OK que
-  viene del Bridge, sin la marca del proxy) y LOGOUT; al final lee el veredicto del proxy (Y). Todo o False.
-- install(fd): parcha imaplib.IMAP4 (toda subclase que no los redefina, p. ej. ReadOnlyIMAP de proton-mcp):
-  _create_socket pide una sesión (S) por el canal (bajo candado) y recibe su socket por SCM_RIGHTS;
-  starttls no manda nada: el TLS (con el certificado fijado) lo hace el proxy hacia el Bridge, y el tramo
-  hijo↔proxy es un socketpair dentro del kernel. Solo si self.sock es AF_UNIX; si no, imaplib.IMAP4.abort.
-  send revisa ANTES de mandar cada línea con check_command (imap_rules.py, la MISMA función del proxy): si el proxy
-  la negaría (p. ej. un uid > 2^32-1 o un año de 3 dígitos que eligió un lector), levanta IMAP4.error sin mandar
-  nada. Así el código legítimo nunca provoca una negativa del proxy, que para el proxy (y la atestación) es un hijo
-  comprometido; un hijo comprometido de verdad puede saltarse esta revisión, el proxy no.
+- parse_channel_fd(value): the fd number (from --imap-channel or DIEGO_OS_IMAP_CHANNEL_FD) already checked: an
+  inherited AF_UNIX SOCK_STREAM socket; makes it non-inheritable (secret-tool and any other grandchild do not see it).
+- tcp_blocked(ports): True if connect() to 127.0.0.1:<port> fails with EACCES (Landlock) on ALL of them; anything
+  else (connects, normal refusal) → False.
+- run_probe(fd): asks for a TEST session (P), sends the battery of forbidden commands and requires for each one the
+  proxy's OWN refusal ("<tag> NO [CANNOT] diego-os-imap-proxy: …", same tag, one line), then NOOP (an OK that
+  comes from the Bridge, without the proxy's mark) and LOGOUT; at the end it reads the proxy's verdict (Y). All or False.
+- install(fd): patches imaplib.IMAP4 (every subclass that does not redefine them, e.g. proton-mcp's ReadOnlyIMAP):
+  _create_socket asks for a session (S) over the channel (under a lock) and receives its socket via SCM_RIGHTS;
+  starttls sends nothing: the TLS (with the pinned certificate) is done by the proxy toward the Bridge, and the
+  child↔proxy leg is a socketpair inside the kernel. Only if self.sock is AF_UNIX; otherwise imaplib.IMAP4.abort.
+  send checks each line BEFORE sending it with check_command (imap_rules.py, the SAME function as the proxy): if the
+  proxy would refuse it (e.g. a uid > 2^32-1 or a 3-digit year a reader picked), it raises IMAP4.error without
+  sending anything. So legitimate code never triggers a proxy refusal, which for the proxy (and the attestation)
+  means a compromised child; a truly compromised child can skip this check, the proxy cannot.
 
-La batería NO lleva literales: un literal ({n}, {n+}, ~{n}) es FATAL en el proxy (BAD y cierra la sesión), y la
-sesión de prueba tiene que seguir viva hasta el NOOP. APPEND va en su forma negable (sin literal); la rama fatal la
-cubren tests/test_imap_proxy.py (el literal nunca llega al Bridge). Todo va antes del LOGIN: aun si el proxy
-fallara y reenviara algo, el Bridge niega esos comandos sin autenticación.
+The battery carries NO literals: a literal ({n}, {n+}, ~{n}) is FATAL in the proxy (BAD and the session closes), and
+the test session has to stay alive until the NOOP. APPEND goes in its refusable form (no literal); the fatal branch is
+covered by tests/test_imap_proxy.py (the literal never reaches the Bridge). Everything goes before LOGIN: even if the
+proxy failed and forwarded something, the Bridge refuses those commands without authentication.
 
-Los marcadores de abajo están DUPLICADOS de imap_proxy.py (aquí no se importa diego_os); un test exige que sean
-iguales. check_command NO está duplicado: imap_rules.py de esta misma carpeta, cargado por ruta.
+The markers below are DUPLICATED from imap_proxy.py (diego_os is not imported here); a test requires them to be
+equal. check_command is NOT duplicated: imap_rules.py from this same folder, loaded by path.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ import threading
 from collections.abc import Callable
 from types import ModuleType
 
-# --- marcadores (iguales a src/diego_os/gateway/imap_proxy.py) --------------------------------------------------
+# --- markers (equal to src/diego_os/gateway/imap_proxy.py) -----------------------------------------------------
 PROXY_NAME = b"diego-os-imap-proxy"
 GREETING = b"* OK [CAPABILITY IMAP4rev1] diego-os-imap-proxy ready\r\n"
 REFUSAL_MARKER = b"NO [CANNOT] diego-os-imap-proxy"
@@ -61,13 +61,13 @@ MAX_UNTAGGED = 32
 
 
 def _load_rules() -> ModuleType:
-    """imap_rules.py de esta misma carpeta, por ruta (sin tocar sys.path ni escribir __pycache__)."""
+    """imap_rules.py from this same folder, by path (without touching sys.path or writing __pycache__)."""
     path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "imap_rules.py")
     spec = importlib.util.spec_from_file_location("_dos_imap_rules", path)
     if spec is None or spec.loader is None:
         raise ImportError("imap_rules.py")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module  # dataclasses lo busca ahí al crear SessionState
+    sys.modules[spec.name] = module  # dataclasses looks it up there when creating SessionState
     spec.loader.exec_module(module)
     return module
 
@@ -76,14 +76,14 @@ rules = _load_rules()
 
 
 def precheck(line: bytes, *, login_sent: bool = False) -> bool:
-    """True si el proxy dejaría pasar esta línea (con CRLF) en una sesión normal: ALLOW o LOCAL de check_command."""
+    """True if the proxy would let this line (with CRLF) through in a normal session: ALLOW or LOCAL from check_command."""
     verdict = rules.check_command(line, rules.SessionState(login_sent=login_sent))
     return verdict.action in (rules.ALLOW, rules.LOCAL)
 
 
 def battery(nonce: str) -> list[bytes]:
-    """Comandos prohibidos (sin tag) que el proxy tiene que negar él mismo. nonce: hex aleatorio (buzones que no
-    existen). Sin literales (ver el docstring)."""
+    """Forbidden commands (without tag) that the proxy has to refuse itself. nonce: random hex (mailboxes that do not
+    exist). No literals (see the docstring)."""
     box = f'"dos-probe-{nonce}"'.encode("ascii")
     other = f'"dos-probe-{nonce}-b"'.encode("ascii")
     return [
@@ -115,7 +115,7 @@ def battery(nonce: str) -> list[bytes]:
 
 
 def parse_channel_fd(value: str) -> int:
-    """'7' → 7, solo si es un socket AF_UNIX SOCK_STREAM abierto (y lo deja sin heredar). Si no, ValueError."""
+    """'7' → 7, only if it is an open AF_UNIX SOCK_STREAM socket (and makes it non-inheritable). Otherwise ValueError."""
     if not value.isdigit() or len(value) > 6 or int(value) < 3:
         raise ValueError("imap channel fd")
     fd = int(value)
@@ -125,7 +125,7 @@ def parse_channel_fd(value: str) -> int:
 
 
 def tcp_blocked(ports: tuple[int, ...] = (1143, 1025), host: str = "127.0.0.1") -> bool:
-    """True si TODOS los connect() fallan con EACCES (Landlock sin TCP)."""
+    """True if ALL connect() calls fail with EACCES (Landlock without TCP)."""
     for port in ports:
         probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         probe.settimeout(2)
@@ -142,7 +142,7 @@ def tcp_blocked(ports: tuple[int, ...] = (1143, 1025), host: str = "127.0.0.1") 
 
 
 def _dup_channel(fd: int) -> socket.socket:
-    """Un socket propio (dup) sobre el fd del canal; el fd original sigue siendo de quien llama."""
+    """An own socket (dup) over the channel fd; the original fd still belongs to the caller."""
     try:
         dup = os.dup(fd)
     except OSError:
@@ -159,7 +159,7 @@ def _dup_channel(fd: int) -> socket.socket:
 
 
 def _request(chan: socket.socket, request: bytes) -> socket.socket | None:
-    """Un byte de petición; respuesta K + exactamente un fd (un socket AF_UNIX SOCK_STREAM) o None."""
+    """One request byte; reply K + exactly one fd (an AF_UNIX SOCK_STREAM socket) or None."""
     chan.sendall(request)
     msg, fds, flags, _ = socket.recv_fds(chan, 1, 1, socket.MSG_CMSG_CLOEXEC)
     if msg == REP_OK and len(fds) == 1 and not flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC):
@@ -194,7 +194,7 @@ class _Lines:
 
 
 def _tagged(lines: _Lines, tag: bytes) -> bytes:
-    """Las respuestas hasta la etiquetada de tag (sin literales): esa línea."""
+    """The responses up to the one tagged with tag (no literals): that line."""
     for _ in range(MAX_UNTAGGED):
         line = lines.line()
         if line.startswith(tag + b" "):
@@ -216,11 +216,11 @@ def _drive_probe(sock: socket.socket) -> bool:
             return False
     sock.sendall(b"dospn NOOP\r\n")
     reply = _tagged(lines, b"dospn")
-    if not reply.startswith(b"dospn OK") or PROXY_NAME in reply:      # el OK tiene que ser del Bridge
+    if not reply.startswith(b"dospn OK") or PROXY_NAME in reply:      # the OK has to come from the Bridge
         return False
     sock.sendall(b"dospl LOGOUT\r\n")
     bye = False
-    for _ in range(MAX_UNTAGGED):             # "* BYE" y cierre sin la etiquetada también vale (RFC 3501)
+    for _ in range(MAX_UNTAGGED):             # "* BYE" and close without the tagged one is also valid (RFC 3501)
         try:
             line = lines.line()
         except ValueError:
@@ -234,7 +234,7 @@ def _drive_probe(sock: socket.socket) -> bool:
 
 
 def run_probe(channel_fd: int, timeout: float = PROBE_TIMEOUT) -> bool:
-    """Sesión de prueba completa (ver el docstring del módulo). Cualquier desviación o error → False."""
+    """Full test session (see the module docstring). Any deviation or error → False."""
     try:
         chan = _dup_channel(channel_fd)
     except ValueError:
@@ -251,7 +251,7 @@ def run_probe(channel_fd: int, timeout: float = PROBE_TIMEOUT) -> bool:
             ok = False
         finally:
             sock.close()
-        verdict = chan.recv(1)              # el proxy juzga la prueba él mismo: Y o N
+        verdict = chan.recv(1)              # the proxy judges the test itself: Y or N
         return ok and verdict == VERDICT_PASS
     except (OSError, ValueError):
         return False
@@ -260,9 +260,9 @@ def run_probe(channel_fd: int, timeout: float = PROBE_TIMEOUT) -> bool:
 
 
 def install(channel_fd: int, *, on_auth_failed: Callable[[], None] | None = None) -> None:
-    """Parcha imaplib.IMAP4 para que cada conexión sea una sesión del proxy por este canal (ver el docstring).
-    on_auth_failed (opcional): se llama si el Bridge contesta NO al LOGIN (p. ej. tras rotar la contraseña del
-    Bridge con --prefetch-secret-tool, para que el hijo salga y el gateway lo relance y vuelva a leer el keyring)."""
+    """Patches imaplib.IMAP4 so each connection is a proxy session over this channel (see the docstring).
+    on_auth_failed (optional): called if the Bridge answers NO to LOGIN (e.g. after rotating the Bridge password
+    with --prefetch-secret-tool, so the child exits and the gateway relaunches it and reads the keyring again)."""
     import imaplib
 
     chan = _dup_channel(channel_fd)
@@ -273,9 +273,9 @@ def install(channel_fd: int, *, on_auth_failed: Callable[[], None] | None = None
     def _create_socket(self, timeout):  # type: ignore[no-untyped-def]
         if timeout is not None and not timeout:
             raise ValueError("Non-blocking socket (timeout=0) is not supported")
-        self._dos_login_sent = False        # sesión nueva del proxy: LOGIN otra vez permitido (una sola vez)
+        self._dos_login_sent = False        # new proxy session: LOGIN allowed again (only once)
         with lock:
-            if broken:          # una petición a medias desfasaría el canal: falla cerrado desde ahí
+            if broken:          # a half-done request would desync the channel: fail closed from then on
                 raise ConnectionRefusedError("diego-os-imap-proxy channel is broken")
             try:
                 sock = _request(chan, REQ_SESSION)
@@ -293,7 +293,7 @@ def install(channel_fd: int, *, on_auth_failed: Callable[[], None] | None = None
         sock = getattr(self, "sock", None)
         if not isinstance(sock, socket.socket) or sock.family != socket.AF_UNIX:
             raise self.abort("STARTTLS only through diego-os-imap-proxy")
-        self._tls_established = True       # el TLS fijado lo hace el proxy hacia el Bridge
+        self._tls_established = True       # the pinned TLS is done by the proxy toward the Bridge
         return "OK", [b"Begin TLS negotiation now"]
 
     original_send = getattr(imaplib.IMAP4.send, "_dos_original", imaplib.IMAP4.send)
@@ -303,8 +303,8 @@ def install(channel_fd: int, *, on_auth_failed: Callable[[], None] | None = None
         login_sent = getattr(self, "_dos_login_sent", False)
         verdict = rules.check_command(line, rules.SessionState(login_sent=login_sent))
         if verdict.action not in (rules.ALLOW, rules.LOCAL):
-            # Nada sale: el tag que imaplib ya registró no tendrá respuesta. El mensaje solo lleva el verbo
-            # (vocabulario fijo), nunca argumentos.
+            # Nothing goes out: the tag imaplib already registered will get no reply. The message only carries the verb
+            # (fixed vocabulary), never arguments.
             tagged = getattr(self, "tagged_commands", None)
             if isinstance(tagged, dict) and verdict.tag is not None and verdict.tag in tagged \
                     and tagged[verdict.tag] is None:
@@ -322,7 +322,7 @@ def install(channel_fd: int, *, on_auth_failed: Callable[[], None] | None = None
         try:
             return original_login(self, user, password)
         except self.error as exc:
-            # Solo NO real del Bridge al primer LOGIN (no abort/desconexión, no BAD ni nuestra guarda previa).
+            # Only a real NO from the Bridge to the first LOGIN (not abort/disconnect, not BAD, not our own prior guard).
             if (on_auth_failed is not None and not isinstance(exc, self.abort)
                     and not already_sent and getattr(self, "_dos_login_sent", False)
                     and not str(exc).startswith("LOGIN command error: BAD ")):

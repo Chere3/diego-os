@@ -1,4 +1,4 @@
-"""Pruebas del cliente Canvas solo lectura, adaptador uag_canvas, vigilante y herramienta MCP get_uag_activities."""
+"""Tests for the read-only Canvas client, the uag_canvas adapter, the watchdog and the get_uag_activities MCP tool."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ def _json_resp(payload: Any, *, headers: dict[str, str] | None = None, status: i
     return status, dict(headers or {}), json.dumps(payload).encode("utf-8")
 
 
-# --- Cliente CanvasReadClient -------------------------------------------------------------------------------
+# --- CanvasReadClient client --------------------------------------------------------------------------------
 
 
 def test_client_rejects_disallowed_hosts_paths_and_queries_before_network():
@@ -88,7 +88,7 @@ def test_client_rejects_disallowed_hosts_paths_and_queries_before_network():
         with pytest.raises(CanvasPolicyError):
             client.get(path, params)
     assert called == []
-    # No existen verbos de escritura en la clase.
+    # The class has no write verbs.
     for verb in ("post", "put", "patch", "delete", "request"):
         assert not hasattr(client, verb)
 
@@ -147,7 +147,7 @@ def test_client_paginates_numeric_and_bookmark_links_and_backs_off_on_403():
     assert slept == [1.0]
     assert len(calls) == 3
 
-    # Tamaño excesivo rechazado
+    # Oversized response rejected
     big_transport, _ = _fake_transport({page1: [(200, {}, b"x" * (MAX_RESPONSE_BYTES + 1))]})
     big_client = CanvasReadClient(
         token=SECRET_TOKEN, base_url="https://uag.instructure.com", transport=big_transport, min_interval=0
@@ -156,7 +156,7 @@ def test_client_paginates_numeric_and_bookmark_links_and_backs_off_on_403():
         big_client.list_courses()
 
 
-# --- Saneador de títulos ------------------------------------------------------------------------------------
+# --- Title sanitizer -----------------------------------------------------------------------------------------
 
 
 def test_title_sanitizer_strips_html_urls_emails_control_chars_and_truncates():
@@ -170,7 +170,7 @@ def test_title_sanitizer_strips_html_urls_emails_control_chars_and_truncates():
     assert cleaned.startswith("U6A1 alert(1)")
 
 
-# --- Adaptador UagCanvasAdapter -----------------------------------------------------------------------------
+# --- UagCanvasAdapter adapter -------------------------------------------------------------------------------
 
 
 class _FakeCanvasClient:
@@ -194,7 +194,7 @@ def _sample_courses_and_assignments():
     ]
     assignments = {
         101: [
-            # 1) Pendiente futura con campos sensibles centinela que NUNCA deben guardarse
+            # 1) Future pending assignment with sensitive sentinel fields that must NEVER be stored
             {
                 "id": 1001,
                 "name": "U2A3 <p>Ensayo de práctica</p> https://uagonline.instructure.com/x",
@@ -220,7 +220,7 @@ def _sample_courses_and_assignments():
                     "peer_reviews": ["SENTINEL_PEER"],
                 },
             },
-            # 2) Entregada y calificada publicada (quiz / evaluación)
+            # 2) Submitted and graded, posted (quiz / assessment)
             {
                 "id": 1002,
                 "name": "Examen Parcial 2",
@@ -232,7 +232,7 @@ def _sample_courses_and_assignments():
                 "submission": {
                     "workflow_state": "graded",
                     "submitted_at": "2026-12-14T22:15:00Z",
-                    "attempt": 3,  # saltó de 1 a 3: no se inventa el 2
+                    "attempt": 3,  # jumped from 1 to 3: 2 is not invented
                     "late": False,
                     "seconds_late": 0,
                     "submission_type": "online_quiz",
@@ -244,7 +244,7 @@ def _sample_courses_and_assignments():
                     "points_deducted": 0,
                 },
             },
-            # 3) Calificación oculta (posted_at = None): NO debe generar uag_grade, sí contar grades_hidden
+            # 3) Hidden grade (posted_at = None): must NOT produce uag_grade, must count grades_hidden
             {
                 "id": 1003,
                 "name": "Práctica Laboratorio 4",
@@ -265,7 +265,7 @@ def _sample_courses_and_assignments():
                     "posted_at": None,
                 },
             },
-            # 4) Exenta (excused=True): uag_grade con excused=True y SIN score
+            # 4) Excused (excused=True): uag_grade with excused=True and NO score
             {
                 "id": 1004,
                 "name": "Foro opcional",
@@ -284,7 +284,7 @@ def _sample_courses_and_assignments():
                     "posted_at": "2026-12-13T12:00:00Z",
                 },
             },
-            # 5) Sin due_at pero con calificación publicada: NO genera uag_deadline, SÍ uag_grade (unscheduled)
+            # 5) No due_at but with a posted grade: does NOT produce uag_deadline, DOES produce uag_grade (unscheduled)
             {
                 "id": 1005,
                 "name": "Participación continua",
@@ -301,7 +301,7 @@ def _sample_courses_and_assignments():
                     "posted_at": "2026-12-16T19:00:00Z",
                 },
             },
-            # 6) Borrador no publicado: ignorado por completo
+            # 6) Unpublished draft: ignored completely
             {
                 "id": 1006,
                 "name": "Borrador del profe",
@@ -310,7 +310,7 @@ def _sample_courses_and_assignments():
             },
         ],
         202: [
-            # 7) Vencida sin entregar (missing=True)
+            # 7) Overdue and not submitted (missing=True)
             {
                 "id": 2001,
                 "name": "Serie de integrales",
@@ -325,7 +325,7 @@ def _sample_courses_and_assignments():
                     "missing": True,
                     "excused": False,
                     "score": None,
-                    "posted_at": "2026-12-16T06:00:00Z",  # score nulo -> no genera uag_grade
+                    "posted_at": "2026-12-16T06:00:00Z",  # null score -> no uag_grade
                 },
             },
         ],
@@ -342,7 +342,7 @@ def test_field_allowlist_absent_not_zero_idempotency_regrade_and_max_ts_cap(dsns
         first = adapter.run(conn)
     assert first.inserted > 0
 
-    # 1) Allowlist estricta: ningún centinela llegó a Postgres
+    # 1) Strict allowlist: no sentinel reached Postgres
     with db.connect("dos_reader") as conn:
         rows = conn.execute(
             "SELECT type, source_id, ts, data FROM events WHERE source = 'uag_canvas' AND deleted_at IS NULL"
@@ -360,16 +360,16 @@ def test_field_allowlist_absent_not_zero_idempotency_regrade_and_max_ts_cap(dsns
     for etype, sid, ts, data in rows:
         by_type.setdefault(etype, {})[sid] = (ts, data)
 
-    # 2) Ausente ≠ cero
-    assert "101:1005" not in by_type["uag_deadline"]              # sin due_at -> sin deadline
-    assert "101:1006" not in by_type["uag_deadline"]              # unpublished -> ignorada
-    assert "101:1001:1" not in by_type["uag_submission"]          # submitted_at nulo -> sin entrega
+    # 2) Absent ≠ zero
+    assert "101:1005" not in by_type["uag_deadline"]              # no due_at -> no deadline
+    assert "101:1006" not in by_type["uag_deadline"]              # unpublished -> ignored
+    assert "101:1001:1" not in by_type["uag_submission"]          # null submitted_at -> no submission
     assert "101:1002:3" in by_type["uag_submission"]
-    assert "101:1002:2" not in by_type["uag_submission"]          # no se inventa intento 2
-    assert "101:1003:1" not in by_type["uag_grade"]               # posted_at nulo (oculta) -> sin grade
-    assert "202:2001:1" not in by_type["uag_grade"]               # score nulo sin excused -> sin grade
+    assert "101:1002:2" not in by_type["uag_submission"]          # attempt 2 is not invented
+    assert "101:1003:1" not in by_type["uag_grade"]               # null posted_at (hidden) -> no grade
+    assert "202:2001:1" not in by_type["uag_grade"]               # null score without excused -> no grade
     assert by_type["uag_grade"]["101:1004:1"][1]["excused"] is True
-    assert "score" not in by_type["uag_grade"]["101:1004:1"][1]   # excused sin score
+    assert "score" not in by_type["uag_grade"]["101:1004:1"][1]   # excused without score
     assert by_type["uag_grade"]["101:1005:1"][1]["score"] == 10.0
 
     sync = by_type["uag_sync_day"]["2026-12-17"][1]
@@ -380,17 +380,17 @@ def test_field_allowlist_absent_not_zero_idempotency_regrade_and_max_ts_cap(dsns
     assert sync["grades_hidden"] == 1
     assert sync["token_expires_in_days"] == 7
 
-    # 5) max_ts acotado a NOW aunque 101:1001 venza en 2026-12-20
+    # 5) max_ts capped at NOW even though 101:1001 is due on 2026-12-20
     assert src_row[0] == "ok"
     assert src_row[1] <= NOW
 
-    # 3) Idempotencia: segunda corrida exacta -> 0 insertados y 0 actualizados
+    # 3) Idempotency: identical second run -> 0 inserted and 0 updated
     adapter2 = UagCanvasAdapter(client=_FakeCanvasClient(courses, assignments), token_expires=date(2026, 12, 24), now=NOW)
     with db.connect("dos_writer") as conn:
         second = adapter2.run(conn)
     assert second.inserted == 0 and second.updated == 0 and second.deleted == 0
 
-    # Recalificación agrega seq+1 y fecha límite movida actualiza ts sin duplicar
+    # A regrade adds seq+1 and a moved deadline updates ts without duplicating
     assignments[101][1]["submission"]["score"] = 96.0
     assignments[101][1]["submission"]["grade"] = "96"
     assignments[101][0]["due_at"] = "2026-12-22T05:59:00Z"
@@ -398,7 +398,7 @@ def test_field_allowlist_absent_not_zero_idempotency_regrade_and_max_ts_cap(dsns
     with db.connect("dos_writer") as conn:
         third = adapter3.run(conn)
     assert third.inserted == 1  # uag_grade 101:1002:2
-    assert third.updated == 1   # uag_deadline 101:1001 due_at movido
+    assert third.updated == 1   # uag_deadline 101:1001 due_at moved
 
     with db.connect("dos_reader") as conn:
         grade_sids = sorted(r[0] for r in conn.execute(
@@ -424,9 +424,9 @@ def test_soft_deletions_course_completion_and_suspicious_deletion_brake(dsns):
     with db.connect("dos_writer") as conn:
         UagCanvasAdapter(client=_FakeCanvasClient(courses, assignments), now=NOW).run(conn)
 
-    # Desaparece 1 actividad en curso activo 101 (<= max(5, 20%)), y el curso 202 termina (ya no viene en activos)
+    # 1 assignment disappears in active course 101 (<= max(5, 20%)), and course 202 ends (no longer among active ones)
     courses_after = [{"id": 101, "course_code": "QUIM-101"}]
-    assignments_after = {101: assignments[101][:-1]}  # quitamos id=8
+    assignments_after = {101: assignments[101][:-1]}  # remove id=8
     with db.connect("dos_writer") as conn:
         stats = UagCanvasAdapter(client=_FakeCanvasClient(courses_after, assignments_after), now=NOW).run(conn)
     assert stats.deleted == 1
@@ -440,9 +440,9 @@ def test_soft_deletions_course_completion_and_suspicious_deletion_brake(dsns):
             "AND deleted_at IS NULL AND data->>'course_id' = '202'"
         )]
     assert deleted_sids == ["101:8"]
-    assert live_202 == ["202:50"]  # curso terminado intacto
+    assert live_202 == ["202:50"]  # ended course intact
 
-    # Si desaparecen 6 de 7 (> max(5, 20%)): SuspiciousDeletion y nada se borra
+    # If 6 of 7 disappear (> max(5, 20%)): SuspiciousDeletion and nothing is deleted
     with pytest.raises(SuspiciousDeletion), db.connect("dos_writer") as conn:
         UagCanvasAdapter(client=_FakeCanvasClient(courses_after, {101: assignments_after[101][:1]}), now=NOW).run(conn)
 
@@ -454,7 +454,7 @@ def test_soft_deletions_course_completion_and_suspicious_deletion_brake(dsns):
     assert still_live == 7
 
 
-# --- Watchdog: vencimiento de token -------------------------------------------------------------------------
+# --- Watchdog: token expiry ----------------------------------------------------------------------------------
 
 
 def test_watchdog_warns_once_when_uag_token_expires_within_10_days(dsns, tmp_path):
@@ -463,26 +463,26 @@ def test_watchdog_warns_once_when_uag_token_expires_within_10_days(dsns, tmp_pat
     backup_status.write_text(json.dumps({"ok": True, "finished_at": (NOW - timedelta(hours=2)).isoformat()}))
     state = tmp_path / "watchdog.json"
 
-    # 20 días restantes -> sin aviso
+    # 20 days left -> no alert
     with db.connect("dos_writer") as conn:
         UagCanvasAdapter(client=_FakeCanvasClient(courses, assignments), token_expires=date(2027, 1, 6), now=NOW).run(conn)
     with db.connect("dos_reader") as conn:
         assert watchdog.check(conn, now=NOW, state=state, backup_status=backup_status) == ""
 
-    # 8 días restantes -> avisa una sola vez
+    # 8 days left -> alerts only once
     with db.connect("dos_writer") as conn:
         UagCanvasAdapter(client=_FakeCanvasClient(courses, assignments), token_expires=date(2026, 12, 25), now=NOW).run(conn)
     with db.connect("dos_reader") as conn:
         alert = watchdog.check(conn, now=NOW, state=state, backup_status=backup_status)
-        assert "vence en 8 días" in alert
+        assert "expires in 8 days" in alert
         assert watchdog.check(conn, now=NOW, state=state, backup_status=backup_status) == ""
 
-    # Renovado a 90 días -> anuncia resolución
+    # Renewed for 90 days -> announces resolution
     with db.connect("dos_writer") as conn:
         UagCanvasAdapter(client=_FakeCanvasClient(courses, assignments), token_expires=date(2027, 3, 17), now=NOW).run(conn)
     with db.connect("dos_reader") as conn:
         resolved = watchdog.check(conn, now=NOW, state=state, backup_status=backup_status)
-        assert "El token de UAG Canvas" in resolved and "renovado" in resolved
+        assert "The UAG Canvas" in resolved and "token was renewed" in resolved
 
 
 # --- CLI --dry-run ------------------------------------------------------------------------------------------
@@ -506,19 +506,19 @@ def test_cli_dry_run_prints_only_counts_and_never_opens_db(monkeypatch, capsys):
     assert "SENTINEL" not in json.dumps(payload)
 
 
-# --- Herramienta nativa MCP: get_uag_activities -------------------------------------------------------------
+# --- Native MCP tool: get_uag_activities ---------------------------------------------------------------------
 
 
 def test_get_uag_activities_never_run_then_filtered_views(dsns):
     tools = mcp_server.DiegoOSTools(dsns["dos_reader"])
 
-    # Antes de correr por primera vez: never_run honesto, summary=None (nunca ceros)
+    # Before the first run: honest never_run, summary=None (never zeros)
     empty = tools.get_uag_activities()
     assert empty["status"] == "never_run"
     assert empty["summary"] is None
     assert empty["activities"] == []
 
-    # Ingestamos datos sintéticos + una recalificación
+    # Ingest synthetic data + one regrade
     courses, assignments = _sample_courses_and_assignments()
     with db.connect("dos_writer") as conn:
         UagCanvasAdapter(client=_FakeCanvasClient(courses, assignments), token_expires=date(2026, 12, 25), now=NOW).run(conn)
@@ -545,11 +545,11 @@ def test_get_uag_activities_never_run_then_filtered_views(dsns):
     assert full["summary"]["quizzes"] == 1
     assert full["last_sync"]["grades_hidden"] == 1
 
-    # Evaluación sin due_at (101:1005) aparece en unscheduled
+    # Assessment without due_at (101:1005) shows up in unscheduled
     assert [u["assignment_id"] for u in full["unscheduled"]] == [1005]
     assert full["unscheduled"][0]["grade"]["score"] == 10.0
 
-    # 101:1002 muestra la calificación más reciente + regrades_count=1 + intento 3
+    # 101:1002 shows the most recent grade + regrades_count=1 + attempt 3
     exam = next(a for a in full["activities"] if a["assignment_id"] == 1002)
     assert exam["status"] == "graded"
     assert exam["is_quiz"] is True
@@ -557,7 +557,7 @@ def test_get_uag_activities_never_run_then_filtered_views(dsns):
     assert exam["grade"]["score"] == 96.0
     assert exam["grade"]["regrades_count"] == 1
 
-    # Calificación oculta (101:1003): grade=None (nunca 0), status=submitted
+    # Hidden grade (101:1003): grade=None (never 0), status=submitted
     hidden = next(a for a in full["activities"] if a["assignment_id"] == 1003)
     assert hidden["status"] == "submitted"
     assert hidden["grade"] is None
@@ -570,7 +570,7 @@ def test_get_uag_activities_never_run_then_filtered_views(dsns):
     assert [a["assignment_id"] for a in by_id["activities"]] == [2001]
     assert [a["assignment_id"] for a in upcoming["activities"]] == [1001]
 
-    # Parámetros inválidos → BadQuery
+    # Invalid parameters → BadQuery
     for bad in (
         {"status": "unknown"},
         {"kind": "exam"},

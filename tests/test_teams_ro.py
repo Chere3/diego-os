@@ -1,4 +1,4 @@
-"""Pruebas del proxy HTTP de solo lectura para Microsoft Teams (deploy/teams-ro/server.py)."""
+"""Tests for the read-only HTTP proxy for Microsoft Teams (deploy/teams-ro/server.py)."""
 
 from __future__ import annotations
 
@@ -102,19 +102,19 @@ def test_live_proxy_over_real_msteams_mcp_with_landlock():
             urllib.request.urlopen(req, timeout=5)
         assert exc.value.code == 401
 
-        # 2. Health check sin secretos
+        # 2. Health check without secrets
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
             health = json.loads(resp.read().decode())
             assert health["ok"] is True and health["tools"] == len(mod.ALLOWED_TOOLS)
 
-        # 3. ReadOnlyMcpClient real conecta y verifica exactamente las 16 herramientas de solo lectura
+        # 3. A real ReadOnlyMcpClient connects and checks exactly the 16 read-only tools
         client = ReadOnlyMcpClient(url, token, mod.ALLOWED_TOOLS, strict=True, timeout=20)
         client.connect()
         assert client.verified == mod.ALLOWED_TOOLS
         assert set(client.offered) == mod.ALLOWED_TOOLS
         assert "markRead" not in client.offered["teams_get_thread"]["inputSchema"]["properties"]
 
-        # 4. Llamada bloqueada a escritura → -32601 antes de tocar al hijo
+        # 4. A blocked write call → -32601 before touching the child
         write_req = urllib.request.Request(
             url,
             data=json.dumps({
@@ -128,7 +128,7 @@ def test_live_proxy_over_real_msteams_mcp_with_landlock():
             err = json.loads(resp.read().decode())
             assert err["error"]["code"] == -32601
 
-        # 5. teams_status real responde (aun sin sesión iniciada)
+        # 5. The real teams_status answers (even with no session logged in)
         res = client.call("teams_status", {})
         assert isinstance(res, dict) and res.get("success") is True and "version" in res
         with pytest.raises(McpError):

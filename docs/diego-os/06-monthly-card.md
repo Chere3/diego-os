@@ -1,37 +1,37 @@
-# Tarjeta mensual de salud
+# Monthly health card
 
-- **Código:** `src/diego_os/card.py`
-- **Entrega:** Hermes cron `f7e0967dfb59`, día 1 a las 19:00, por WhatsApp, con el mes anterior. Queda también en la base, desde donde la leen el panel (`GET /api/monthly-card/YYYY-MM`) y el MCP (`get_monthly_card`).
+- **Code:** `src/diego_os/card.py`
+- **Delivery:** Hermes cron `f7e0967dfb59`, day 1 at 19:00, over WhatsApp, with the previous month. It is also stored in the database, where the dashboard (`GET /api/monthly-card/YYYY-MM`) and the MCP (`get_monthly_card`) read it.
 
-## Qué mide (decidido por Diego)
+## What it measures (decided by Diego)
 
-| Métrica | Meta | Cómo se calcula |
+| Metric | Goal | How it is computed |
 |---|---|---|
-| Pasos | ≥8,000/día | Promedio de los días **con dato**, más cuántos días llegaron a 8,000 |
-| Hora de despertar | DE ≤30 min | Desviación estándar (muestral) de la hora local de despertar. Solo sueño principal (`nap: false`), por `wake_date`. La meta se evalúa sobre el número redondeado que se muestra |
-| Cardio | 150–300 min/semana | **Active Zone Minutes** de Fitbit (decisión 2026-11-16): promedio diario de los días con dato × 7. Más de 300 se muestra "arriba del rango; también suma", sin regaño |
-| Fuerza | ≥2 sesiones/semana | Sesiones `workout` de tipo `STRENGTH_TRAINING`/`WEIGHTLIFTING` ÷ días del mes × 7. Requiere ≥10 días con el reloj puesto |
-| FC en reposo | (sin meta) | Promedio del mes y pendiente lineal de los últimos 90 días, en lpm por mes. Solo si hay ≥45 días con dato |
-| Presión arterial | — | Sin fuente todavía |
+| Steps | ≥8,000/day | Average of the days **with data**, plus how many days reached 8,000 |
+| Wake time | SD ≤30 min | (Sample) standard deviation of the local wake time. Main sleep only (`nap: false`), by `wake_date`. The goal is checked against the rounded number that is shown |
+| Cardio | 150–300 min/week | Fitbit **Active Zone Minutes** (decision 2026-11-16): daily average of the days with data × 7. Over 300 is shown as "above the range; it still counts", with no scolding |
+| Strength | ≥2 sessions/week | `workout` sessions of type `STRENGTH_TRAINING`/`WEIGHTLIFTING` ÷ days in the month × 7. Needs ≥10 days with the watch on |
+| Resting HR | (no goal) | Month average and linear slope over the last 90 days, in bpm per month. Only if there are ≥45 days with data |
+| Blood pressure | — | No source yet |
 
-- **Ausente ≠ cero:** con menos de 10 días con dato, la métrica dice "datos insuficientes" y no compite por la acción.
-- **Tendencia:** cada métrica muestra su valor del mes anterior.
+- **Missing ≠ zero:** with fewer than 10 days of data, the metric says "not enough data" and does not compete for the action.
+- **Trend:** each metric shows its value for the previous month.
 
-## Una acción, sin puntaje
+## One action, no score
 
-- **Cómo se elige:** gana la meta no cumplida con la mayor brecha relativa. En empate, el orden es fuerza → cardio → pasos → despertar.
-- **Si todo está en meta**, la acción es: "Sigue igual este mes".
-- **No hay puntaje compuesto** ni lenguaje de alarma.
+- **How it is picked:** the unmet goal with the largest relative gap wins. On a tie, the order is strength → cardio → steps → wake time.
+- **If everything is on goal**, the action is: "Everything measurable is on goal. Keep it up this month."
+- **There is no composite score** and no alarm language.
 
-## Entrega exactamente una vez
+## Delivered exactly once
 
-- `diego-os card --deliver` calcula y guarda la tarjeta.
-- Imprime el texto solo si ese mes no se había entregado (`monthly_cards.delivered_at`) y lo marca en la misma transacción. Si la tarea se repite, no manda nada.
-- **Límite conocido:** si WhatsApp fallara después de imprimir, el mes ya quedó marcado. El error queda en `last_delivery_error` de la tarea, y se reenvía con `diego-os card --month YYYY-MM --print`.
+- `diego-os card --deliver` computes and stores the card.
+- It prints the text only if that month had not been delivered (`monthly_cards.delivered_at`) and marks it in the same transaction. If the job runs again, it sends nothing.
+- **Known limit:** if WhatsApp failed after printing, the month is already marked. The error stays in the job's `last_delivery_error`, and it is resent with `diego-os card --month YYYY-MM --print`.
 
-## Comandos
+## Commands
 
 ```sh
-diego-os card --month 2026-10 --print   # calcula, guarda e imprime (no marca como entregada)
-diego-os card                           # mes anterior, solo guarda
+diego-os card --month 2026-10 --print   # computes, stores and prints (does not mark as delivered)
+diego-os card                           # previous month, store only
 ```

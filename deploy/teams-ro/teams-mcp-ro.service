@@ -23,7 +23,11 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=tmpfs
-BindPaths=%h/.teams-mcp-server %t/teams-mcp-ro
+# The canonical session (~/.teams-mcp-server: refresh token and browser profile) is NOT mounted: only the copy
+# published by teams-session-refresh (no refresh token, no login cookies), read-only. FOLDER bind: the new
+# session-state.json arrives by rename and is seen without a restart. Optional ("-"): without it, the child has no session.
+BindPaths=%t/teams-mcp-ro
+BindReadOnlyPaths=-%h/.local/state/diego-os/teams-ro
 BindReadOnlyPaths=%h/proyectos/diego-os %h/.pyenv/versions/3.12.12 %h/proyectos/msteams-mcp %h/.local/share/fnm/node-versions/v20.19.6
 BindReadOnlyPaths=%h/.config/hermes/credentials/op-service-account-token -%h/.config/op
 ProtectKernelTunables=true

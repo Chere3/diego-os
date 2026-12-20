@@ -1,4 +1,4 @@
-"""Adaptador Fitbit: normalización, idempotencia, actualización de días parciales y permisos."""
+"""Fitbit adapter: normalization, idempotency, partial-day updates and permissions."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from diego_os import cli, config, db
 from diego_os.adapters.base import event_id
 from diego_os.adapters.fitbit import FitbitAdapter, normalize_day
 
-# Datos sintéticos (no son de Diego).
+# Synthetic data (not Diego's).
 DAY1 = {
     "day": "2026-11-14", "schema_version": 3, "steps": 9123, "distance_km": 6.8,
     "active_minutes_moderate": 22, "active_minutes_vigorous": 5, "active_zone_minutes": 41,
@@ -26,7 +26,7 @@ DAY2 = {"day": "2026-11-15", "schema_version": 3, "steps": 3000, "resting_heart_
 
 
 def make_raw_db(path, entries=None):
-    """Imita raw.sqlite3 del colector: una fila gzip de JSON por (tipo, día)."""
+    """Mimics the raw.sqlite3 written by the collector: one gzip JSON row per (type, day)."""
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE IF NOT EXISTS raw_days (data_type TEXT NOT NULL, day TEXT NOT NULL, "
                  "fetched_at TEXT, checked_at TEXT, n_points INTEGER, sha256 TEXT, payload_gz BLOB NOT NULL, "
@@ -51,7 +51,7 @@ def make_health_db(path, rows):
 def test_normalize_skips_absent_values():
     events = {e.type: e for e in normalize_day("2026-11-14", DAY1, None)}
     assert set(events) == {"steps_day", "activity_day", "sleep_day", "resting_hr", "hrv", "vitals_day"}
-    assert "workout_day" not in events and "body_day" not in events  # ausente ≠ cero
+    assert "workout_day" not in events and "body_day" not in events  # absent ≠ zero
     assert events["steps_day"].data == {"steps": 9123, "distance_km": 6.8}
     assert events["sleep_day"].data["asleep_minutes"] == 401
     e = events["resting_hr"]

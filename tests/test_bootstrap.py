@@ -8,11 +8,11 @@ def test_verifier_format_and_salt():
     v = scram_verifier("abc", salt=b"0" * 16)
     assert v.startswith("SCRAM-SHA-256$4096:MDAwMDAwMDAwMDAwMDAwMA==$")
     assert "abc" not in v
-    assert scram_verifier("abc") != scram_verifier("abc")  # sal aleatoria
+    assert scram_verifier("abc") != scram_verifier("abc")  # random salt
 
 
 def test_postgres_accepts_client_side_verifier(role_dsns):
-    """El verificador calculado aquí funciona con el login SCRAM real de Postgres."""
+    """The verifier computed here works with the real Postgres SCRAM login."""
     with psycopg.connect(role_dsns["admin"], autocommit=True) as conn:
         conn.execute("DROP ROLE IF EXISTS dos_scram_probe")
         conn.execute(sql.SQL("CREATE ROLE dos_scram_probe LOGIN PASSWORD {}").format(

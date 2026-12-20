@@ -1,8 +1,8 @@
-"""Cliente MCP mínimo para LEER de servicios existentes (streamable HTTP o stdio).
+"""Minimal MCP client to READ from existing services (streamable HTTP or stdio).
 
-Defensa en profundidad para la regla de aislamiento: además de que el token sea de solo lectura,
-el cliente solo llama herramientas de una lista cerrada y exige que el servidor las marque como
-readOnlyHint. Los errores nunca incluyen el token ni el texto del servidor (podría traer datos).
+Defense in depth for the isolation rule: besides the token being read-only, the client only
+calls tools from a closed list and requires the server to mark them as readOnlyHint. Errors
+never include the token or the server's text (it could carry data).
 """
 
 from __future__ import annotations
@@ -26,10 +26,10 @@ MAX_TOOL_PAGES = 20
 
 
 class McpError(RuntimeError):
-    """Fallo de protocolo o de herramienta. El mensaje es seguro para logs.
+    """Protocol or tool failure. The message is safe for logs.
 
-    kind: http | timeout | connection | rpc | protocol | tool. rpc_code: código JSON-RPC si el servidor
-    respondió con error (el servidor está vivo; no es una caída)."""
+    kind: http | timeout | connection | rpc | protocol | tool. rpc_code: JSON-RPC code if the server
+    answered with an error (the server is alive; it is not an outage)."""
 
     def __init__(self, message: str, *, status: int | None = None, retry_after: float | None = None,
                  kind: str = "protocol", rpc_code: int | None = None):
@@ -49,30 +49,43 @@ Transport = Callable[[dict[str, Any], dict[str, str]], tuple[dict[str, str], str
 
 
 class PreparedSpawn(Protocol):
-    """Lo que un SpawnHook arma para UN hijo: variables internas y descriptores que solo ese hijo hereda."""
+    """What a SpawnHook prepares for ONE child: internal variables and descriptors that only that child inherits."""
 
     env: Mapping[str, str]
     pass_fds: tuple[int, ...]
 
     def started(self, proc: subprocess.Popen[bytes]) -> None:
-        """Justo después de lanzarlo, antes de mandarle nada. Levanta McpError para rechazarlo (se mata)."""
+        """Right after spawning it, before sending it anything. Raise McpError to reject it (it gets killed)."""
 
     def abandon(self) -> None:
-        """El hijo no llegó a lanzarse."""
+        """The child was never spawned."""
 
     def closed(self) -> None:
-        """El hijo se cerró (o se mató)."""
+        """The child closed (or was killed)."""
 
 
 class SpawnHook(Protocol):
     def prepare(self) -> PreparedSpawn: ...
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None          # a 3xx stays an HTTPError: the bearer is never resent anywhere else (not even as GET)
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    """No proxy (http_proxy/https_proxy from the environment do not count) and no redirects followed: the bearer only
+    goes to the configured URL (adversarial review 2026-12-19, S1)."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
 def _http_transport(url: str, timeout: float = 30) -> Transport:
+    opener = _opener()
+
     def send(body: dict[str, Any], headers: dict[str, str]) -> tuple[dict[str, str], str]:
         request = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with opener.open(request, timeout=timeout) as response:
                 return {k.lower(): v for k, v in response.headers.items()}, response.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
             try:
@@ -99,16 +112,16 @@ def _close_children() -> None:
 
 
 class StdioTransport:
-    """Servidor MCP local lanzado como proceso hijo: JSON-RPC, un mensaje por línea.
+    """Local MCP server spawned as a child process: JSON-RPC, one message per line.
 
-    - El stderr del hijo va a DEVNULL: nuestro stdout puede ser el canal MCP de Diego OS y nunca se toca.
-    - Entorno mínimo: solo las variables que se pasan explícitamente (nada de OP_* ni tokens).
-    - Si el hijo muere o no responde a tiempo, se mata y se avisa con McpError; quien lo usa decide
-      reiniciar (el próximo initialize lanza un hijo nuevo). Al salir del proceso se cierran todos.
-    - spawn_hook (opcional; la atestación del gateway): antes de cada hijo arma variables INTERNAS (se suman a
-      `env`, nunca vienen de la config) y descriptores que solo ese hijo hereda (pass_fds); después de lanzarlo y
-      ANTES de mandarle nada, started() puede rechazarlo (McpError kind="attestation": el hijo se mata). argv es
-      siempre exactamente `command`.
+    - The child's stderr goes to DEVNULL: our stdout may be the Diego OS MCP channel and is never touched.
+    - Minimal environment: only the variables passed explicitly (no OP_* and no tokens).
+    - If the child dies or does not answer in time, it is killed and McpError is raised; the caller decides
+      whether to restart (the next initialize spawns a new child). All of them are closed when the process exits.
+    - spawn_hook (optional; the gateway attestation): before each child it prepares INTERNAL variables (added to
+      `env`, never taken from the config) and descriptors that only that child inherits (pass_fds); after spawning
+      it and BEFORE sending it anything, started() may reject it (McpError kind="attestation": the child is killed).
+      argv is always exactly `command`.
     """
 
     MAX_LINE = 32 * 1024 * 1024
@@ -138,16 +151,16 @@ class StdioTransport:
             prepared = self._spawn_hook.prepare() if self._spawn_hook is not None else None
         except McpError:
             raise
-        except Exception:  # noqa: BLE001 - sin lo que el hook debía armar, el hijo no se lanza
+        except Exception:  # noqa: BLE001 - without what the hook had to prepare, the child is not spawned
             raise McpError("spawn hook failed", kind="attestation") from None
         env = self._env if prepared is None else {**self._env, **prepared.env}
         try:
             proc = subprocess.Popen(self._command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL, cwd=self._cwd, env=env, close_fds=True,
                                     pass_fds=prepared.pass_fds if prepared is not None else ())
-        except Exception:  # noqa: BLE001 - OSError, SubprocessError, ValueError…: el hijo no se lanzó
+        except Exception:  # noqa: BLE001 - OSError, SubprocessError, ValueError...: the child did not start
             if prepared is not None:
-                prepared.abandon()           # lo preparado se suelta SIEMPRE (p. ej. el fd del canal IMAP)
+                prepared.abandon()           # what was prepared is ALWAYS released (e.g. the IMAP channel fd)
             raise McpError("child could not start", kind="connection") from None
         if prepared is not None:
             accepted = False
@@ -156,7 +169,7 @@ class StdioTransport:
                 accepted = True
             except McpError:
                 raise
-            except Exception:  # noqa: BLE001 - cualquier falla al verificar el hijo lo rechaza (falla cerrado)
+            except Exception:  # noqa: BLE001 - any failure while verifying the child rejects it (fail closed)
                 raise McpError("attestation failed", kind="attestation") from None
             finally:
                 if not accepted:
@@ -230,12 +243,12 @@ class StdioTransport:
             try:
                 message = json.loads(line)
             except ValueError:
-                continue  # basura en el stdout del hijo: se ignora
+                continue  # junk on the child's stdout: ignored
             if not isinstance(message, dict):
                 continue
             if message.get("id") == body["id"] and ("result" in message or "error" in message):
                 return {}, line.decode("utf-8", "replace")
-            if "method" in message and "id" in message:  # solicitud del servidor (ping, sampling…)
+            if "method" in message and "id" in message:  # request from the server (ping, sampling...)
                 reply: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
                 if message["method"] == "ping":
                     reply["result"] = {}
@@ -289,13 +302,13 @@ class StdioTransport:
                     pass
 
 
-# --- cliente ------------------------------------------------------------------------------------
+# --- client -------------------------------------------------------------------------------------
 
 def _parse(raw: str) -> dict[str, Any]:
     text = raw.strip()
     if not text:
         return {}
-    if not text.startswith("{"):  # SSE: tomamos el último evento data:
+    if not text.startswith("{"):  # SSE: take the last data: event
         lines = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")]
         if not lines:
             raise McpError("unexpected response format")
@@ -310,7 +323,7 @@ def _parse(raw: str) -> dict[str, Any]:
 
 
 def default_read_only(tool: Mapping[str, Any]) -> bool:
-    """readOnlyHint true y destructiveHint no true."""
+    """readOnlyHint true and destructiveHint not true."""
     annotations = tool.get("annotations")
     if not isinstance(annotations, Mapping):
         return False
@@ -324,13 +337,13 @@ class ReadOnlyMcpClient:
                  sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
                  strict: bool = True, read_only: Callable[[Mapping[str, Any]], bool] = default_read_only,
                  timeout: float = 30, throttle_methods: frozenset[str] | None = None):
-        """min_interval: segundos mínimos entre solicitudes, para no gastar el límite que comparten otros
-        clientes del mismo usuario (p. ej. Hermes). Un 429 se reintenta respetando Retry-After.
+        """min_interval: minimum seconds between requests, so as not to burn the limit shared with other
+        clients of the same user (e.g. Hermes). A 429 is retried honoring Retry-After.
 
-        strict=True: connect() falla si alguna herramienta de la allowlist falta o no es de solo lectura.
-        strict=False (gateway): solo quedan verificadas las que pasan; las demás nunca se llaman.
-        token vacío = sin cabecera Authorization (stdio). throttle_methods: métodos que respetan min_interval
-        (None = todos, como pide un límite por solicitud HTTP; por stdio basta con espaciar tools/call)."""
+        strict=True: connect() fails if any allowlisted tool is missing or is not read-only.
+        strict=False (gateway): only the ones that pass are verified; the rest are never called.
+        Empty token = no Authorization header (stdio). throttle_methods: methods that honor min_interval
+        (None = all, as a per-HTTP-request limit needs; over stdio spacing out tools/call is enough)."""
         self._token = token
         self._allowed = allowed_tools
         self._send = transport or _http_transport(url, timeout)
@@ -399,8 +412,8 @@ class ReadOnlyMcpClient:
         return result if isinstance(result, dict) else {}
 
     def _list_tools(self) -> dict[str, dict[str, Any]]:
-        """tools/list con paginación; para en cuanto aparecen todas las de la allowlist (cada página es una
-        solicitud que cuenta contra el límite compartido)."""
+        """tools/list with pagination; stops as soon as every allowlisted tool has appeared (each page is a
+        request that counts against the shared limit)."""
         tools: dict[str, dict[str, Any]] = {}
         cursor: str | None = None
         for _ in range(MAX_TOOL_PAGES):
@@ -414,7 +427,7 @@ class ReadOnlyMcpClient:
         return tools
 
     def connect(self) -> dict[str, dict[str, Any]]:
-        """initialize + tools/list. Verifica la allowlist y devuelve lo que ofrece el servidor."""
+        """initialize + tools/list. Checks the allowlist and returns what the server offers."""
         self._session = None
         self._protocol_version = None
         init_result: dict[str, Any] | None = None
@@ -462,7 +475,7 @@ class ReadOnlyMcpClient:
         return tools
 
     def reset(self) -> None:
-        """Olvida la sesión (y cierra el hijo si es stdio): lo siguiente vuelve a hacer initialize."""
+        """Forget the session (and close the child if stdio): the next call runs initialize again."""
         self._session = None
         self._protocol_version = None
         self._verified = False
@@ -472,7 +485,7 @@ class ReadOnlyMcpClient:
             close()
 
     def call_raw(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Resultado MCP tal cual (content, structuredContent, isError) de una herramienta verificada."""
+        """Raw MCP result (content, structuredContent, isError) of a verified tool."""
         if name not in self._allowed:
             raise ToolNotAllowed(f"tool {name} is not in the read-only allowlist")
         if not self._verified:

@@ -1,6 +1,6 @@
-"""De punta a punta: el binario real `diego-os-mcp` por stdio con DIEGO_OS_GATEWAY_CONFIG apuntando a una config
-de prueba (remotos = tests/fake_mcp_server.py). Una sola conexión lista nativas + namespaced, nunca escrituras,
-y un remoto colgado o muerto no tumba al resto."""
+"""End to end: the real `diego-os-mcp` binary over stdio with DIEGO_OS_GATEWAY_CONFIG pointing at a test
+config (remotes = tests/fake_mcp_server.py). A single connection lists native + namespaced, never writes,
+and a hung or dead remote does not bring down the rest."""
 
 from __future__ import annotations
 
@@ -24,14 +24,14 @@ def gateway_session(dsns, tmp_path):
         tmp_path,
         stdio_stanza("fake", pidfile=pids),
         stdio_stanza("dead", ["get_weather"], mode="die"),
-        stdio_stanza("stuck", ["get_weather"], mode="hang", timeout=20),  # su timeout > tope de descubrimiento
+        stdio_stanza("stuck", ["get_weather"], mode="hang", timeout=20),  # its timeout > discovery cap
         discovery=2, extra=kasa_extra(kasa_db(tmp_path)))
     env = {**os.environ, "DIEGO_OS_GATEWAY_CONFIG": str(config)}
     s = Session(env)
     init = s.send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                  "clientInfo": {"name": "test", "version": "0"}})
     assert init["result"]["serverInfo"]["name"] == "diego-os"
-    assert "<namespace>.<herramienta>" in init["result"]["instructions"]
+    assert "<namespace>.<tool>" in init["result"]["instructions"]
     s.send("notifications/initialized", notify=True)
     yield s, tmp_path, pids
     s.close()
@@ -41,7 +41,7 @@ def test_one_connection_lists_native_and_namespaced_tools_but_never_writes(gatew
     s, _, _ = gateway_session
     start = time.monotonic()
     tools = s.send("tools/list", {})["result"]["tools"]
-    assert time.monotonic() - start < 6  # tope de 2 s; Hermes espera 30 s y un remoto colgado no lo bloquea
+    assert time.monotonic() - start < 6  # 2 s cap; Hermes waits 30 s and a hung remote does not block it
     names = {t["name"] for t in tools}
     assert set(mcp_server.TOOL_NAMES) <= names
     assert {"fake.get_weather", "fake.list_items", "kasa.realtime", "kasa.day", "gateway_status",
@@ -62,12 +62,12 @@ def test_calls_through_the_binary_and_failures_stay_isolated(gateway_session, au
     s.send("tools/list", {})
     _, data = s.call("fake.get_weather", {"city": "Zapopan"})
     assert data["arguments"] == {"city": "Zapopan"} and data["server"] == "fake"
-    result, _ = s.call("fake.delete_item", {})                    # escritura: no existe para el gateway
+    result, _ = s.call("fake.delete_item", {})                    # write: does not exist for the gateway
     assert result["isError"] is True
-    for name in ("fake.pay_rent_SENTINEL", "SENTINEL texto libre"):  # nombres inventados: fuera de la bitácora
+    for name in ("fake.pay_rent_SENTINEL", "SENTINEL free text"):  # made-up names: kept out of the log
         reply = s.send("tools/call", {"name": name, "arguments": {}})
         assert "error" in reply or reply["result"]["isError"] is True
-    _, data = s.call("get_source_status", {})                      # nativas intactas
+    _, data = s.call("get_source_status", {})                      # native tools intact
     assert data["sources"]
     _, data = s.call("kasa.day", {"day": "2026-12-10"})
     assert data["on_hours"]["Monitor"] == 0.75
@@ -75,16 +75,16 @@ def test_calls_through_the_binary_and_failures_stay_isolated(gateway_session, au
     by_ns = {r["namespace"]: r for r in data["remotes"]}
     assert by_ns["fake"]["reachable"] is True and by_ns["dead"]["reachable"] is False
     assert by_ns["fake"]["excluded"]["delete_item"] == "write_name"
-    assert data["audit"] == {"sealed": True}                       # el hijo heredó DIEGO_OS_AUDIT_RECIPIENTS
+    assert data["audit"] == {"sealed": True}                       # the child inherited DIEGO_OS_AUDIT_RECIPIENTS
     _, data = s.call("get_day_full", {"day": "2026-11-15"})
     assert "salud" in data["timeline"]["domains"] and data["source_status"]["sources"]
     log = tmp_path / AUDIT
-    raw = log.read_bytes()                                         # sellada: nada en claro
+    raw = log.read_bytes()                                         # sealed: nothing in the clear
     assert b"Zapopan" not in raw and b"SENTINEL" not in raw and b"get_weather" not in raw
     records = audit_keys.records(log)
     assert "Zapopan" not in json.dumps(records) and "SENTINEL" not in json.dumps(records)
     assert {r["tool"] for r in records} >= {"fake.get_weather", "get_source_status", "fake:unknown", "unknown"}
-    assert {r["via"] for r in records} == {"stdio"}                # nativas y del gateway, por stdio
+    assert {r["via"] for r in records} == {"stdio"}                # native and gateway tools, over stdio
     assert not list(tmp_path.rglob("*.jsonl"))
 
 

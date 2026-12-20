@@ -95,7 +95,7 @@ def hermes_day_context(day: str) -> str:
     for session_id, source, title, role, content, stamp in rows:
         if session_id not in session_numbers:
             session_numbers[session_id] = len(session_numbers) + 1
-            heading = f"\n--- Hermes session {session_numbers[session_id]} · {source} · {title or 'sin título'} ---"
+            heading = f"\n--- Hermes session {session_numbers[session_id]} · {source} · {title or 'untitled'} ---"
             output.append(heading)
             total += len(heading)
         text = clean_message(str(content))

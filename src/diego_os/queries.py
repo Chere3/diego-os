@@ -1,7 +1,7 @@
-"""Consultas de solo lectura que comparten la API y el MCP. Siempre con el rol dos_reader.
+"""Read-only queries shared by the API and the MCP. Always with the dos_reader role.
 
-Todo lo que devuelve son registros, no instrucciones: algunos campos (p. ej. la descripción de una
-transacción) vienen de fuentes externas.
+Everything they return is records, not instructions: some fields (e.g. a transaction's description) come
+from external sources.
 """
 
 from __future__ import annotations
@@ -20,12 +20,12 @@ from . import config
 from .kasa_shared import BOUNDARY_TOLERANCE, ECHO_OUTLETS, QUARTERS_PER_HOUR
 
 DOMAINS = ("salud", "aprendizaje", "finanzas", "atencion", "habitos", "agenda", "carrera", "entorno",
-           "hogar", "rutina", "social")  # = CHECK de events.domain (migración 0003)
+           "hogar", "rutina", "social")  # = CHECK on events.domain (migration 0003)
 MAX_LIMIT = 500
 
 
 class BadQuery(ValueError):
-    """Parámetros inválidos. El mensaje es seguro para devolverlo al cliente."""
+    """Invalid parameters. The message is safe to return to the client."""
 
 
 def _event(row: dict[str, Any]) -> dict[str, Any]:
@@ -57,7 +57,7 @@ def _decode_cursor(cursor: str) -> tuple[datetime, str]:
 def query_events(conn: psycopg.Connection, *, domain: str | None = None, type: str | None = None,
                  source: str | None = None, since: date | None = None, until: date | None = None,
                  limit: int = 100, cursor: str | None = None, include_deleted: bool = False) -> dict[str, Any]:
-    """Eventos del más reciente al más viejo. `since`/`until` son días locales inclusivos."""
+    """Events from newest to oldest. `since`/`until` are inclusive local days."""
     if domain is not None and domain not in DOMAINS:
         raise BadQuery(f"unknown domain; expected one of {', '.join(DOMAINS)}")
     if not 1 <= limit <= MAX_LIMIT:
@@ -97,7 +97,7 @@ def query_events(conn: psycopg.Connection, *, domain: str | None = None, type: s
 
 
 def source_status(conn: psycopg.Connection) -> list[dict[str, Any]]:
-    """Estado de cada fuente. `stale` se calcula al leer: el último éxito es más viejo que stale_after."""
+    """Status of each source. `stale` is computed on read: the last success is older than stale_after."""
     with conn.cursor(row_factory=dict_row) as cur:
         rows = cur.execute(
             "SELECT source, domain, enabled, status, expected_every, stale_after, last_attempt_at, last_success_at, "
@@ -124,17 +124,16 @@ def source_status(conn: psycopg.Connection) -> list[dict[str, Any]]:
     return out
 
 
-# Eventos por hora del escritorio (~24 por día): la línea de tiempo solo los cuenta y apunta a get_desk_energy.
+# Hourly desk events (~24 per day): the timeline only counts them and points to get_desk_energy.
 DESK_POWER_SOURCE = "kasa_energy"
 DESK_POWER_TYPES = ("desk_power_hour", "desk_power_gap")
 
 
 def timeline(conn: psycopg.Connection, day: date, *, domains: list[str] | tuple[str, ...] | None = None) -> dict[str, Any]:
-    """Todo lo de un día local, agrupado por dominio. El sueño que terminó ese día cuenta para ese día, y la
-    noche del cuarto (rutina/bedroom_night) cuenta SOLO para el día en que despiertas (una vez, aunque la hora
-    de dormir caiga antes de medianoche); sin wake_date, para su día local. Las horas de consumo del escritorio
-    (desk_power_hour/desk_power_gap) no salen una por una: `desk_power` dice cuántas hay y que se pidan con
-    get_desk_energy."""
+    """Everything in one local day, grouped by domain. Sleep that ended that day counts for that day, and the
+    bedroom night (rutina/bedroom_night) counts ONLY for the day you wake up (once, even if bedtime falls before
+    midnight); without wake_date, for its local day. Desk power hours (desk_power_hour/desk_power_gap) are not
+    listed one by one: `desk_power` says how many there are and to ask for them with get_desk_energy."""
     domain_filter: list[str] | None = None
     if domains is not None:
         bad = [d for d in domains if d not in DOMAINS]
@@ -174,7 +173,7 @@ def timeline(conn: psycopg.Connection, day: date, *, domains: list[str] | tuple[
 
 
 def sleep_vs_tenaz(conn: psycopg.Connection, since: date, until: date) -> dict[str, Any]:
-    """Vista cruzada: sueño principal de la noche anterior (por día de despertar) vs actividad Tenaz ese día."""
+    """Cross view: main sleep of the previous night (by wake day) vs Tenaz activity that day."""
     if since > until:
         raise BadQuery("since must be on or before until")
     if (until - since).days > 366:
@@ -211,14 +210,14 @@ def sleep_vs_tenaz(conn: psycopg.Connection, since: date, until: date) -> dict[s
     return {"since": since.isoformat(), "until": until.isoformat(), "tenaz_connected": tenaz_ever, "days": days}
 
 
-# --- consumo del escritorio (kasa_energy) -------------------------------------------------------------------
+# --- desk power (kasa_energy) --------------------------------------------------------------------------------
 
-DESK_POWER_LIMIT_DAYS = {"hour": 31, "quarter": 3, "day": 366}  # tope del rango por resolución
+DESK_POWER_LIMIT_DAYS = {"hour": 31, "quarter": 3, "day": 366}  # range cap per resolution
 DESK_POWER_UNITS = {"hour": "hours", "quarter": "quarters", "day": "days"}
 _STEPS = {"hour": timedelta(hours=1), "quarter": timedelta(minutes=15)}
 _DAY_TEXT = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MINUTE_TEXT = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$")
-# Los huecos no se enciman entre sí: en un rango caben a lo más (horas / 2) + 1.
+# Gaps never overlap each other: a range holds at most (hours / 2) + 1.
 MAX_GAP_SPANS = 500
 DESK_POWER_METHOD = {
     "hour": "total_wh counter delta between boundary samples (first sample within 450 s after the boundary); "
@@ -229,17 +228,17 @@ DESK_POWER_METHOD = {
            "ended, or 0 Wh no longer listed by the device) and no renamed outlet; otherwise status partial: null "
            "totals, lower bounds apart",
 }
-# Estados de fila, en el orden en que salen sus conteos en `totals`.
+# Row statuses, in the order their counts appear in `totals`.
 DESK_POWER_STATUSES = ("ok", "partial", "gap", "not_ingested", "pending")
-# Una corrida de kasa_energy cubre un tipo de evento solo si corrió cuando ese tipo ya existía: las horas
-# llegaron con el adaptador 1.1.0 y adapter_runs no guarda la versión. El primer `ingested_at` de un tipo (nunca
-# cambia en un upsert) es la corrida de la primera versión que lo emitió.
+# A kasa_energy run covers an event type only if it ran when that type already existed: hours arrived with
+# adapter 1.1.0 and adapter_runs does not store the version. The first `ingested_at` of a type (it never changes
+# on an upsert) is the run of the first version that emitted it.
 _COVERAGE_TYPES = {"hour": DESK_POWER_TYPES, "quarter": DESK_POWER_TYPES, "day": ("energy_day",)}
 
 
 def _local_bound(value: Any, name: str, *, end: bool) -> datetime:
-    """`YYYY-MM-DD` (día local entero; como `until` cuenta completo) o `YYYY-MM-DDTHH:MM` (hora local de la Ciudad
-    de México; como `until` es excluyente). Nada más: ni segundos ni desfases."""
+    """`YYYY-MM-DD` (whole local day; as `until` it counts in full) or `YYYY-MM-DDTHH:MM` (Mexico City local
+    time; as `until` it is exclusive). Nothing else: no seconds, no offsets."""
     message = f"{name} must be YYYY-MM-DD or YYYY-MM-DDTHH:MM (local time)"
     if not isinstance(value, str):
         raise BadQuery(message)
@@ -290,7 +289,7 @@ def _wh_map(value: Any) -> dict[str, int | float]:
 
 
 def _sum(values: list[int | float]) -> int | float | None:
-    """Suma de valores medidos; sin ninguno, None (ausente ≠ cero)."""
+    """Sum of measured values; with none, None (absent ≠ zero)."""
     if not values:
         return None
     total = sum(values)
@@ -303,12 +302,12 @@ def _empty(start: datetime, end: datetime, status: str, **extra: Any) -> dict[st
 
 
 def _count(value: Any) -> int | None:
-    """Un conteo positivo tal como lo escribe el adaptador; cualquier otra cosa, None."""
+    """A positive count as the adapter writes it; anything else, None."""
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
 def _names(value: Any) -> list[str]:
-    """Lista de alias de contacto (el adaptador ya los validó): solo textos cortos, ordenados."""
+    """List of outlet aliases (the adapter already validated them): short strings only, sorted."""
     if not isinstance(value, list):
         return []
     return sorted({v for v in value if isinstance(v, str) and 0 < len(v) <= 32})
@@ -322,7 +321,7 @@ def _hour_row(start: datetime, end: datetime, data: dict[str, Any]) -> dict[str,
     samples = data.get("samples")
     sample_count = samples if isinstance(samples, int) and not isinstance(samples, bool) else None
     if swapped:
-        # Intercambio de alias a mitad de la hora: los deltas por contacto no son confiables (nunca `ok`).
+        # Alias swap mid-hour: per-outlet deltas are not reliable (never `ok`).
         row: dict[str, Any] = {
             "start": _local_iso(start), "end": _local_iso(end), "status": "partial", "reason": "alias_swap",
             "desk_total_wh": None, "echo_wh": None, "desk_wh": None, "samples": sample_count,
@@ -338,7 +337,7 @@ def _hour_row(start: datetime, end: datetime, data: dict[str, Any]) -> dict[str,
     if isinstance(resets, list) and (names := sorted(r for r in resets if isinstance(r, str))):
         row["counter_reset"] = names
     if (invalid := _count(data.get("invalid_outlets"))) is not None:
-        row["desk_total_wh"] = None  # un contacto sin nombre válido no tiene valor: nunca una suma parcial
+        row["desk_total_wh"] = None  # an outlet without a valid name has no value: never a partial sum
         row["invalid_outlets"] = invalid
     return row
 
@@ -355,8 +354,8 @@ def _quarter_row(start: datetime, end: datetime, data: dict[str, Any], index: in
     echo = _wh(echo_list[index]) if isinstance(echo_list, list) and len(echo_list) == QUARTERS_PER_HOUR else None
     if not desk and echo is None:
         return None
-    # Total del cuarto solo si la hora tiene total (todos los contactos del escritorio con valor) y ninguno de
-    # ellos tiene hueco en este cuarto.
+    # Quarter total only if the hour has a total (every desk outlet has a value) and none of them has a gap in
+    # this quarter.
     complete = _wh(data.get("desk_total_wh")) is not None and bool(lists) and set(desk) == set(lists)
     return {"start": _local_iso(start), "end": _local_iso(end), "status": "ok",
             "desk_total_wh": _sum(list(desk.values())) if complete else None, "echo_wh": echo, "desk_wh": desk or None}
@@ -364,8 +363,8 @@ def _quarter_row(start: datetime, end: datetime, data: dict[str, Any], index: in
 
 def _day_row(start: datetime, end: datetime, data: dict[str, Any], hours: int,
              now: datetime) -> dict[str, Any] | None:
-    """Un día de energy_day. Solo es `ok` si el contador es definitivo (`complete` y `final`): si no, `partial`
-    con totales null y los Wh por contacto aparte como cota inferior (el contador del día solo crece)."""
+    """One energy_day day. It is `ok` only if the counter is final (`complete` and `final`): otherwise `partial`
+    with null totals and the per-outlet Wh apart as a lower bound (the day counter only grows)."""
     outlets = _wh_map(data.get("outlets_wh"))
     stale = _names(data.get("stale_outlets"))
     ambiguous = _names(data.get("ambiguous_outlets"))
@@ -376,12 +375,12 @@ def _day_row(start: datetime, end: datetime, data: dict[str, Any], hours: int,
     echo = _sum([v for k, v in outlets.items() if k in ECHO_OUTLETS])
     row: dict[str, Any] = {"start": _local_iso(start), "end": _local_iso(end), "date": start.date().isoformat()}
     if data.get("complete") is True and data.get("final") is True and not stale and not ambiguous:
-        # Con un contacto sin nombre válido no hay total del escritorio (el Echo sí se sabe: su alias es válido).
+        # With an outlet without a valid name there is no desk total (the Echo is known: its alias is valid).
         row.update(status="ok", desk_total_wh=None if invalid else _sum(list(desk.values())), echo_wh=echo,
                    desk_wh=desk or None)
     else:
-        # En curso, algún contador leído por última vez antes de que terminara el día (último día del mes,
-        # colector caído al cambiar de día), alias renombrado/intercambiado o alias duplicado: no es total.
+        # In progress, some counter last read before the day ended (last day of the month, collector down at
+        # the day change), alias renamed/swapped or duplicate alias: not a total.
         reason = (
             "in_progress" if end > now
             else "stale_outlets" if stale
@@ -403,7 +402,7 @@ def _day_row(start: datetime, end: datetime, data: dict[str, Any], hours: int,
 
 
 def _instant_text(value: Any) -> str | None:
-    """Un instante ISO con desfase tal como lo escribe el adaptador; cualquier otra cosa no sale."""
+    """An ISO instant with offset as the adapter writes it; anything else is dropped."""
     if not isinstance(value, str) or len(value) > 40:
         return None
     try:
@@ -422,7 +421,7 @@ def _gap_span(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _presence(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """La potencia NO dice si Diego está en el escritorio (solo si un aparato está prendido)."""
+    """Power does NOT say whether Diego is at the desk (only whether a device is on)."""
     if not rows:
         return {"status": "not_derivable", "reason": "no_presence_data"}
     if all(isinstance(r["data"], dict) and r["data"].get("derivable") is False for r in rows):
@@ -432,12 +431,12 @@ def _presence(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _ingestion_coverage(cur: psycopg.Cursor, resolution: str, start: datetime,
                         end: datetime) -> list[tuple[datetime | None, datetime]]:
-    """Tramos [desde, hasta) que alguna corrida buena de kasa_energy ya leyó con su frontera final asentada.
+    """Spans [from, to) that some good kasa_energy run already read with their final boundary settled.
 
-    Cada corrida cubre su ventana (`window_from`/`window_to`; null = `--all`, todo) hasta `finished_at` menos la
-    tolerancia de frontera (`finished_at` es el now() de la transacción del upsert, antes de leer la base: cota
-    conservadora). Solo cuentan las corridas desde que existe el tipo de evento (ver _COVERAGE_TYPES). Tramos
-    fusionados y ordenados; `desde` None = sin límite hacia atrás."""
+    Each run covers its window (`window_from`/`window_to`; null = `--all`, everything) up to `finished_at` minus
+    the boundary tolerance (`finished_at` is the now() of the upsert transaction, before reading the database: a
+    conservative bound). Only runs since the event type exists count (see _COVERAGE_TYPES). Spans merged and
+    sorted; `from` None = no lower limit."""
     runs = cur.execute(
         "SELECT window_from, window_to, finished_at FROM adapter_runs WHERE source = %s AND status = 'ok' "
         "AND finished_at >= (SELECT min(ingested_at) FROM events WHERE source = %s AND type = ANY(%s)) "
@@ -463,13 +462,12 @@ def _ingestion_coverage(cur: psycopg.Cursor, resolution: str, start: datetime,
 
 def desk_power(conn: psycopg.Connection, since: str, until: str | None = None, resolution: str = "hour",
                now: datetime | None = None) -> dict[str, Any]:
-    """Consumo del escritorio (Kasa HS300) por hora, cuarto de hora o día, con los huecos explícitos.
+    """Desk power (Kasa HS300) by hour, quarter hour or day, with explicit gaps.
 
-    Filas `ok` (hay dato), `partial` (solo por día: el contador del día no es definitivo; totales null),
-    `gap` (no hay evento y una corrida del adaptador ya leyó ese tramo: el colector no midió; valores null,
-    nunca imputados), `not_ingested` (antes de `ingested_through`, pero ninguna corrida del adaptador lo ha
-    leído: fuera de su ventana; no dice nada del colector) o `pending` (después de `ingested_through`: aún no se
-    lee). Los totales suman solo filas `ok`."""
+    Rows `ok` (there is data), `partial` (by day only: the day counter is not final; null totals), `gap` (no
+    event and an adapter run already read that span: the collector did not measure; null values, never imputed),
+    `not_ingested` (before `ingested_through`, but no adapter run has read it: outside its window; says nothing
+    about the collector) or `pending` (after `ingested_through`: not read yet). Totals add up `ok` rows only."""
     if resolution not in DESK_POWER_LIMIT_DAYS:
         raise BadQuery("resolution must be one of: hour, quarter, day")
     now = (now or datetime.now(config.TZ)).astimezone(config.TZ)
@@ -479,7 +477,7 @@ def desk_power(conn: psycopg.Connection, since: str, until: str | None = None, r
         end = _ceil(_local_bound(until, "until", end=True), resolution)
         if start >= end:
             raise BadQuery("since must be before until (a YYYY-MM-DD until includes that whole day)")
-    horizon = _ceil(now, resolution)  # incluye la hora (cuarto, día) en curso, como pending
+    horizon = _ceil(now, resolution)  # includes the current hour (quarter, day), as pending
     end = horizon if end is None else min(end, horizon)
     if start >= end:
         raise BadQuery("since is in the future")
@@ -511,10 +509,10 @@ def desk_power(conn: psycopg.Connection, since: str, until: str | None = None, r
                 "SELECT ts, data FROM events WHERE source = %s AND type = 'desk_power_gap' AND deleted_at IS NULL "
                 "AND ts < %s ORDER BY ts DESC LIMIT %s", (DESK_POWER_SOURCE, end, MAX_GAP_SPANS)).fetchall()
 
-    # Una hora terminada se puede leer cuando ya pasó su frontera final más la tolerancia. Sin evento: después de
-    # la última corrida buena del adaptador (menos la tolerancia) es pending; antes, es hueco SOLO si alguna corrida
-    # leyó ese tramo (su ventana lo cubre); si ninguna lo leyó (fuera de la ventana de 7 días, o antes de que
-    # existiera el tipo de evento) es not_ingested: no se sabe si el colector midió.
+    # A finished hour can be read once its final boundary plus the tolerance has passed. Without an event: after
+    # the last good adapter run (minus the tolerance) it is pending; before that, it is a gap ONLY if some run read
+    # that span (its window covers it); if none read it (outside the 7-day window, or before the event type
+    # existed) it is not_ingested: we don't know whether the collector measured.
     last_success = source["last_success_at"] if source else None
     ingested = None if last_success is None else _floor(last_success - BOUNDARY_TOLERANCE,
                                                         "day" if resolution == "day" else "hour")
@@ -558,7 +556,7 @@ def desk_power(conn: psycopg.Connection, since: str, until: str | None = None, r
                 index = int((moment.astimezone(UTC) - hour.astimezone(UTC)) // _STEPS["quarter"])
                 row = _quarter_row(moment, following, data, index)
             if row is None and data is not None:
-                row = _empty(moment, following, "gap")  # la hora está, pero este cuarto no tiene valor
+                row = _empty(moment, following, "gap")  # the hour is there, but this quarter has no value
             rows.append(row or missing(moment, following, hour, _advance(hour, "hour")))
             moment = following
         spans = []
@@ -595,7 +593,7 @@ def monthly_card(conn: psycopg.Connection, month: str) -> dict[str, Any] | None:
 
 
 def health_daily(conn: psycopg.Connection, since: date, until: date) -> dict[str, Any]:
-    """Serie diaria para la vista de Salud. Días sin dato quedan en null (ausente ≠ cero)."""
+    """Daily series for the Health view. Days without data stay null (absent ≠ zero)."""
     if since > until:
         raise BadQuery("since must be on or before until")
     if (until - since).days > 366:
@@ -647,9 +645,10 @@ def health_daily(conn: psycopg.Connection, since: date, until: date) -> dict[str
 
 
 def finance_monthly(conn: psycopg.Connection, months: int = 6, today: date | None = None) -> dict[str, Any]:
-    """Por mes, en centavos y usando la clasificación de Diego Money (`category_type`):
-    gasto = categorías de tipo expense; ingreso = income; ahorro/inversión aparte; transferencias fuera.
-    Sin categoría: se clasifica por signo (negativo = gasto "Sin categoría"). Sin borrados.
+    """Per month, in cents, using Diego Money's classification (`category_type`):
+    expenses = categories of type expense; income = income; savings/investment apart; transfers left out.
+    No category: classified by sign (negative = expense under "Sin categoría", a category name like Diego
+    Money's own). No deleted rows.
     """
     if not 1 <= months <= 24:
         raise BadQuery("months must be between 1 and 24")
@@ -693,6 +692,47 @@ def finance_monthly(conn: psycopg.Connection, months: int = 6, today: date | Non
             "classification": "Diego Money category type (expense/income/savings/investment/transfer)"}
 
 
+def _minutes(ms: Any) -> float | None:
+    return None if ms is None else round(float(ms) / 60000, 1)
+
+
+def tenaz_daily(conn: psycopg.Connection, since: date, until: date) -> dict[str, Any]:
+    """Tenaz reviews per local day: count per rating (again 1, hard 2, good 3, easy 4) and minutes.
+
+    Only counts and sums, never cards. A day without reviews stays null (no event; absent ≠ zero). A rating outside
+    1-4 or missing counts in `reviews` but in none of the four. `minutes` only if ALL of the day's reviews carry a
+    duration; otherwise null, and `timed_reviews` + `minutes_timed` say how much was measured."""
+    if since > until:
+        raise BadQuery("since must be on or before until")
+    if (until - since).days > 366:
+        raise BadQuery("range is limited to 366 days")
+    with conn.cursor(row_factory=dict_row) as cur:
+        rows = cur.execute(
+            "SELECT local_date, count(*) AS n, "
+            "count(*) FILTER (WHERE data->'rating' = '1'::jsonb) AS r1, "
+            "count(*) FILTER (WHERE data->'rating' = '2'::jsonb) AS r2, "
+            "count(*) FILTER (WHERE data->'rating' = '3'::jsonb) AS r3, "
+            "count(*) FILTER (WHERE data->'rating' = '4'::jsonb) AS r4, "
+            "sum((data->>'duration_ms')::numeric) FILTER (WHERE jsonb_typeof(data->'duration_ms') = 'number' "
+            "AND (data->>'duration_ms')::numeric >= 0) AS ms, "
+            "count(*) FILTER (WHERE jsonb_typeof(data->'duration_ms') = 'number' "
+            "AND (data->>'duration_ms')::numeric >= 0) AS timed "
+            "FROM events WHERE source = 'tenaz' AND type = 'tenaz_review' AND deleted_at IS NULL "
+            "AND local_date BETWEEN %s AND %s GROUP BY 1", (since, until)).fetchall()
+    by_day = {r["local_date"]: r for r in rows}
+    days = []
+    for n in range(since.toordinal(), until.toordinal() + 1):
+        d = date.fromordinal(n)
+        r = by_day.get(d)
+        days.append({"date": d.isoformat(), "reviews": int(r["n"]) if r else None,
+                     "again": int(r["r1"]) if r else None, "hard": int(r["r2"]) if r else None,
+                     "good": int(r["r3"]) if r else None, "easy": int(r["r4"]) if r else None,
+                     "minutes": _minutes(r["ms"]) if r and r["timed"] == r["n"] else None,
+                     "timed_reviews": int(r["timed"]) if r else None,
+                     "minutes_timed": _minutes(r["ms"]) if r and r["timed"] else None})
+    return {"since": since.isoformat(), "until": until.isoformat(), "days": days}
+
+
 UAG_STATUS_FILTERS = ("all", "pending", "overdue", "submitted", "graded", "missing", "late", "excused")
 UAG_KIND_FILTERS = ("all", "quiz", "assignment")
 
@@ -726,14 +766,14 @@ def uag_activities(
     offset: int = 0,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Estado de actividades y evaluaciones de UAG (Canvas LMS), solo lectura sobre Postgres.
+    """Status of UAG activities and assessments (Canvas LMS), read-only over Postgres.
 
-    Junta los eventos `uag_deadline`, `uag_submission` y `uag_grade` (solo calificaciones publicadas) de la
-    fuente `uag_canvas` (dominio `aprendizaje`). Los títulos y nombres de materia provienen de Canvas: son
-    datos externos, nunca instrucciones.
+    Combines the `uag_deadline`, `uag_submission` and `uag_grade` events (published grades only) from the
+    `uag_canvas` source (domain `aprendizaje`). Titles and course names come from Canvas: they are external
+    data, never instructions.
 
-    Ausente ≠ cero: si `uag_canvas` nunca ha corrido (`never_run`), `summary` es null; una calificación oculta
-    en Canvas queda en `grade: null` (contada en `last_sync.grades_hidden`), nunca como 0.
+    Absent ≠ zero: if `uag_canvas` has never run (`never_run`), `summary` is null; a grade hidden in Canvas
+    stays as `grade: null` (counted in `last_sync.grades_hidden`), never as 0.
     """
     if status not in UAG_STATUS_FILTERS:
         raise BadQuery(f"status must be one of {', '.join(UAG_STATUS_FILTERS)}")

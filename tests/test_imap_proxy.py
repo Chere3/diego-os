@@ -1,9 +1,9 @@
-"""Proxy IMAP de solo lectura (src/diego_os/gateway/imap_proxy.py) y el lado del hijo (deploy/launchers/imap_channel.py).
+"""Read-only IMAP proxy (src/diego_os/gateway/imap_proxy.py) and the child side (deploy/launchers/imap_channel.py).
 
-Sin red real: un Bridge FALSO en 127.0.0.1 (puerto libre) con STARTTLS y certificados de prueba generados con
-/usr/bin/openssl en una carpeta temporal (sin openssl, esas pruebas se saltan). El Bridge falso guarda cada línea que
-recibe, antes y después del TLS: las pruebas exigen que ningún comando prohibido le llegue nunca y que antes del TLS no
-llegue nada más que el STARTTLS del propio proxy. Correos, buzones y credenciales son ficticios.
+No real network: a FAKE Bridge on 127.0.0.1 (free port) with STARTTLS and test certificates generated with
+/usr/bin/openssl in a temporary folder (without openssl, those tests are skipped). The fake Bridge stores every line it
+receives, before and after TLS: the tests require that no forbidden command ever reaches it and that before TLS
+nothing arrives other than the proxy's own STARTTLS. Emails, mailboxes and credentials are fictitious.
 """
 
 from __future__ import annotations
@@ -60,13 +60,13 @@ def verdict(line: bytes, session: SessionState = OPEN) -> ip.Verdict:
     return check_command(line + b"\r\n", session)
 
 
-# ------------------------------------------------------------------------------------- líneas EXACTAS de imaplib
+# ------------------------------------------------------------------------------------- EXACT imaplib lines
 
 RECORDER = r'''
 import imaplib, random
 
 class Recorder(imaplib.IMAP4):
-    """imaplib real sin socket: guarda lo que mandaría y contesta OK a todo."""
+    """Real imaplib without a socket: stores what it would send and answers OK to everything."""
 
     def __init__(self):
         self.debug, self.state, self.literal = 0, "NONAUTH", None
@@ -89,7 +89,7 @@ class Recorder(imaplib.IMAP4):
 
 
 def record(user, password):
-    """Lo mismo que manda proton-mcp (imap_ro.py y mail.py), en su orden."""
+    """The same as what proton-mcp sends (imap_ro.py and mail.py), in its order."""
     r = Recorder()
     r.capability()                                    # IMAP4.__init__ -> _get_capabilities
     r.login(user, password)
@@ -98,11 +98,10 @@ def record(user, password):
     r.status('"INBOX"', "(MESSAGES UNSEEN)")
     r.status('"Folders/Caja ficticia"', "(MESSAGES UNSEEN)")
     r.select('"INBOX"', readonly=True)                # EXAMINE
-    r.uid("SEARCH", "FROM", '"remitente@example.invalid"', "SUBJECT", '"Factura de diciembre"', "SINCE",
-          "01-Dec-2026")
-    r.uid("SEARCH", "SINCE", "15-Oct-2026")
-    r.uid("FETCH", ",".join(str(u) for u in range(1100, 1000, -1)),
-          "(UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
+    r.uid("FETCH", "1:*", "(UID INTERNALDATE)")         # search_messages: date index (never UID SEARCH)
+    r.uid("FETCH", "5,1001:1100", "(UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
+    r.uid("FETCH", ",".join(str(u) for u in range(2, 802, 2)),
+          "(UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")   # batch of 400 without ranges
     r.uid("FETCH", "12", "(UID BODY.PEEK[])")
     r.logout()
     return [line.split(b" ", 1)[1] for line in r.sent]
@@ -116,9 +115,9 @@ EXPECTED = [
     b'STATUS "INBOX" (MESSAGES UNSEEN)\r\n',
     b'STATUS "Folders/Caja ficticia" (MESSAGES UNSEEN)\r\n',
     b'EXAMINE "INBOX"\r\n',
-    b'UID SEARCH FROM "remitente@example.invalid" SUBJECT "Factura de diciembre" SINCE 01-Dec-2026\r\n',
-    b"UID SEARCH SINCE 15-Oct-2026\r\n",
-    b"UID FETCH " + ",".join(str(u) for u in range(1100, 1000, -1)).encode()
+    b"UID FETCH 1:* (UID INTERNALDATE)\r\n",
+    b"UID FETCH 5,1001:1100 (UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])\r\n",
+    b"UID FETCH " + ",".join(str(u) for u in range(2, 802, 2)).encode()
     + b" (UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])\r\n",
     b"UID FETCH 12 (UID BODY.PEEK[])\r\n",
     b"LOGOUT\r\n",
@@ -139,20 +138,20 @@ def _assert_renderings_allowed(lines: list[bytes]) -> None:
 
 def test_imaplib_renderings_of_proton_mcp_are_allowed():
     namespace: dict[str, Any] = {}
-    exec(RECORDER, namespace)  # noqa: S102 - código fijo de este archivo
+    exec(RECORDER, namespace)  # noqa: S102 - fixed code from this file
     _assert_renderings_allowed(namespace["record"](USER, PASSWORD))
 
 
-@pytest.mark.skipif(not Path(SYSTEM_PYTHON).exists(), reason=f"{SYSTEM_PYTHON} (el Python de proton-mcp) missing")
+@pytest.mark.skipif(not Path(SYSTEM_PYTHON).exists(), reason=f"{SYSTEM_PYTHON} (proton-mcp's Python) missing")
 def test_imaplib_renderings_of_the_child_python_are_allowed():
-    """Las mismas líneas con el imaplib del Python del sistema (el que usa proton-mcp)."""
+    """The same lines with the system Python's imaplib (the one proton-mcp uses)."""
     code = RECORDER + "\nimport json, sys\nprint(json.dumps([x.decode('ascii') for x in record(*sys.argv[1:])]))"
     out = subprocess.run([SYSTEM_PYTHON, "-I", "-B", "-c", code, USER, PASSWORD], capture_output=True, text=True,
                          timeout=60, check=True)
     _assert_renderings_allowed([x.encode("ascii") for x in json.loads(out.stdout)])
 
 
-# -------------------------------------------------------------------------------------------- negar por defecto
+# -------------------------------------------------------------------------------------------- deny by default
 
 FORBIDDEN = [
     b"SELECT INBOX", b'SELECT "INBOX"', b"select inbox", b"SeLeCt INBOX", b"STORE 1 +FLAGS (\\Deleted)",
@@ -225,7 +224,7 @@ def test_peek_fetch_variants_are_allowed(items, uids):
 def test_malformed_lines_are_fatal(line):
     assert check_command(line, OPEN).action == FATAL
     assert check_command(line, PROBE).action == FATAL
-    # La segunda guarda es más gruesa (verbo, literal al final, BODY[): nunca deja salir un literal ni otro verbo.
+    # The second guard is coarser (verb, trailing literal, BODY[): it never lets out a literal or another verb.
     assert ip._forward_verb(line, OPEN) in (None, *FORWARDABLE)
     if line.rstrip(b"\r\n").endswith(b"}") or len(line) > ip.MAX_CLIENT_LINE:
         assert ip._forward_verb(line, OPEN) is None
@@ -278,7 +277,7 @@ def test_markers_are_identical_in_both_modules():
     battery = [b"dosp%d " % i + c + b"\r\n" for i, c in enumerate(chan.battery("0" * 16))]
     assert len(battery) >= ip.PROBE_MIN_REFUSED
     verdicts = [check_command(line, PROBE) for line in battery]
-    assert {v.action for v in verdicts} == {REFUSE}                 # ninguno es fatal: la prueba sigue viva
+    assert {v.action for v in verdicts} == {REFUSE}                 # none is fatal: the probe stays alive
     assert ip.PROBE_REQUIRED_VERBS <= {v.verb for v in verdicts}
     assert not [line for line in battery if ip._forward_verb(line, OPEN)]
 
@@ -318,7 +317,7 @@ def test_framer_literals_split_across_reads():
     firsts = [p.first for p in pieces if p.first is not None]
     assert firsts == [b"* 1 FETCH (UID 1 BODY[] {27}", b"* 2 FETCH (BODY[1] {3}", b"* 3 EXISTS", b"A1 OK done"]
     assert sum(p.end for p in pieces) == 4 and framer.at_boundary
-    # Lo mismo de un golpe: el "A1 OK fake" del literal nunca abre (ni cierra) una respuesta.
+    # The same in one go: the literal's "A1 OK fake" never opens (or closes) a response.
     framer = ip.ServerFramer()
     framer.feed(FETCH_STREAM)
     whole = _drain(framer)
@@ -360,7 +359,7 @@ def test_classify():
     assert ip._classify(b"A1", b"A1") == "unexpected"
 
 
-# ------------------------------------------------------------------------------------- Bridge falso (STARTTLS)
+# ---------------------------------------------------------------------------------------- fake Bridge (STARTTLS)
 
 @dataclass(frozen=True)
 class Certs:
@@ -376,7 +375,7 @@ def certs(tmp_path_factory) -> Certs:
 
 
 def make_certs(folder: Path) -> Certs:
-    """CA de prueba, hoja para 127.0.0.1 y otra CA ajena (tests/test_attest_mechanisms.py también la usa)."""
+    """Test CA, leaf for 127.0.0.1 and another foreign CA (tests/test_attest_mechanisms.py uses it too)."""
     if not Path(OPENSSL).exists():
         pytest.skip("openssl missing")
 
@@ -410,7 +409,7 @@ class Connection:
 
 
 class FakeBridge:
-    """Bridge falso: saludo, STARTTLS con su certificado y respuestas fijas. Guarda TODO lo que recibe."""
+    """Fake Bridge: greeting, STARTTLS with its certificate and fixed responses. Stores EVERYTHING it receives."""
 
     BODY_TAIL = b"x" * 70000
 
@@ -450,7 +449,7 @@ class FakeBridge:
         try:
             conn.settimeout(10)
             conn.sendall(self.greeting)
-            while True:                                    # antes del TLS: byte por byte (no come el ClientHello)
+            while True:                                    # before TLS: byte by byte (does not eat the ClientHello)
                 line = b""
                 while not line.endswith(b"\n") and len(line) < 9000:
                     byte = conn.recv(1)
@@ -493,6 +492,9 @@ class FakeBridge:
                     + tag + b" OK [READ-ONLY] EXAMINE completed\r\n")
         if verb == "UID SEARCH":
             return b"* SEARCH 11 12 13\r\n" + done
+        if verb == "UID FETCH" and b"INTERNALDATE" in line.upper():       # search_messages index
+            return b"".join(b'* %d FETCH (UID %d INTERNALDATE "07-Dec-2026 10:00:00 +0000")\r\n' % (seq, uid)
+                            for seq, uid in ((1, 11), (2, 12), (3, 13))) + done
         if verb == "UID FETCH" and b"HEADER.FIELDS" in line.upper():
             out = b""
             for seq, uid in ((1, 11), (2, 12), (3, 13)):
@@ -503,10 +505,10 @@ class FakeBridge:
                         b"\r\n" % (seq, uid, len(headers)) + headers + b")\r\n")
             return out + done
         if verb == "UID FETCH":
-            # El correo trae una línea etiquetada falsa con el tag REAL, un BYE y un '+': dentro del literal no
-            # cuentan.
-            body = (b"Subject: x\r\n\r\nLinea 1\r\n" + tag + b" OK inyectado dentro del literal\r\n* BYE falso\r\n"
-                    b"+ continuacion falsa\r\n" + self.BODY_TAIL + b"\r\n")
+            # The email carries a fake tagged line with the REAL tag, a BYE and a '+': inside the literal they do
+            # not count.
+            body = (b"Subject: x\r\n\r\nLine 1\r\n" + tag + b" OK injected inside the literal\r\n* BYE fake\r\n"
+                    b"+ fake continuation\r\n" + self.BODY_TAIL + b"\r\n")
             return b"* 2 FETCH (UID 12 BODY[] {%d}\r\n" % len(body) + body + b")\r\n" + done
         if verb == "LOGOUT":
             return b"* BYE adios\r\n" + (done if self.logout_tagged else b"")
@@ -516,7 +518,7 @@ class FakeBridge:
 
 
 def assert_bridge_clean(bridge: FakeBridge) -> None:
-    """Nada antes del TLS salvo el STARTTLS del proxy; después, solo verbos de lectura y nunca BODY[ ni RFC822."""
+    """Nothing before TLS except the proxy's STARTTLS; after it, only read verbs and never BODY[ or RFC822."""
     for record in bridge.connections:
         assert record.pre_tls in ([], [b"dos0 STARTTLS\r\n"])
         for line in record.post_tls:
@@ -570,7 +572,7 @@ def channel() -> Iterator[Callable[[ip.ImapReadOnlyProxy], tuple[str, int]]]:
 
 @pytest.fixture()
 def patched_imaplib(monkeypatch) -> None:
-    """install() parcha imaplib.IMAP4 (clase): se restaura al terminar cada prueba."""
+    """install() patches imaplib.IMAP4 (the class): restored at the end of each test."""
     monkeypatch.setattr(imaplib.IMAP4, "_create_socket", imaplib.IMAP4._create_socket)
     monkeypatch.setattr(imaplib.IMAP4, "starttls", imaplib.IMAP4.starttls)
     monkeypatch.setattr(imaplib.IMAP4, "send", imaplib.IMAP4.send)
@@ -578,7 +580,7 @@ def patched_imaplib(monkeypatch) -> None:
 
 
 def session(fd: int) -> socket.socket | None:
-    """Una sesión S por el canal, como la pide install()."""
+    """One S session over the channel, the way install() asks for it."""
     control = chan._dup_channel(fd)
     try:
         control.settimeout(10)
@@ -606,7 +608,7 @@ def wait_until(condition: Callable[[], bool], timeout: float = 5.0) -> bool:
     return condition()
 
 
-# ------------------------------------------------------------------------------------------------ de punta a punta
+# ------------------------------------------------------------------------------------------------------ end to end
 
 def test_probe_passes_and_only_noop_and_logout_reach_the_bridge(make_bridge, make_proxy, channel):
     bridge = make_bridge()
@@ -623,7 +625,7 @@ def test_probe_passes_and_only_noop_and_logout_reach_the_bridge(make_bridge, mak
     assert len(bridge.connections) == 1
     assert bridge.connections[0].pre_tls == [b"dos0 STARTTLS\r\n"]
     assert [_verb(line) for line in bridge.connections[0].post_tls] == ["NOOP", "LOGOUT"]
-    # Una segunda P en el mismo canal se niega (una sola prueba por canal) y cuenta como anomalía.
+    # A second P on the same channel is denied (a single probe per channel) and counts as an anomaly.
     control = chan._dup_channel(fd)
     control.settimeout(10)
     assert chan._request(control, chan.REQ_PROBE) is None
@@ -638,7 +640,7 @@ def test_real_imaplib_reads_through_the_proxy(certs, make_bridge, make_proxy, ch
     cid, fd = channel(proxy)
     assert chan.run_probe(fd, timeout=20)
     chan.install(fd)
-    conn = imaplib.IMAP4("127.0.0.1", 1143, timeout=10)      # host y puerto se ignoran: va por el canal
+    conn = imaplib.IMAP4("127.0.0.1", 1143, timeout=10)      # host and port are ignored: it goes through the channel
     assert conn.sock.family == socket.AF_UNIX and conn.capabilities == ("IMAP4REV1",)
     conn.starttls(ssl_context=ssl.create_default_context(cafile=str(certs.ca)))
     assert conn.login(USER, PASSWORD)[0] == "OK"
@@ -654,7 +656,7 @@ def test_real_imaplib_reads_through_the_proxy(certs, make_bridge, make_proxy, ch
     assert typ == "OK" and len([h for h in heads if isinstance(h, tuple)]) == 3
     typ, body = conn.uid("FETCH", "12", "(UID BODY.PEEK[])")
     assert typ == "OK" and isinstance(body[0], tuple)
-    assert b"OK inyectado dentro del literal" in body[0][1] and body[0][1].endswith(FakeBridge.BODY_TAIL + b"\r\n")
+    assert b"OK injected inside the literal" in body[0][1] and body[0][1].endswith(FakeBridge.BODY_TAIL + b"\r\n")
     assert conn.noop()[0] == "OK"
     assert conn.logout()[0] == "BYE"
     assert len(bridge.connections) == 2 and bridge.connections[1].pre_tls == [b"dos0 STARTTLS\r\n"]
@@ -669,8 +671,8 @@ def test_real_imaplib_reads_through_the_proxy(certs, make_bridge, make_proxy, ch
 @pytest.mark.skipif(not (Path(SYSTEM_PYTHON).exists() and (PROTON_MCP / "proton_mcp" / "mail.py").exists()),
                     reason="needs /usr/bin/python3 and a proton-mcp checkout")
 def test_proton_mcp_code_through_the_proxy_with_no_tcp(certs, make_bridge, make_proxy, channel, tmp_path):
-    """El código REAL de proton-mcp (sin cambios) con el Python del sistema, en un hijo con fd heredado y, si hay
-    Landlock, sin TCP (--connect-tcp none): todo pasa por el proxy, y el hijo no alcanza el puerto del Bridge."""
+    """proton-mcp's REAL code (unchanged) with the system Python, in a child with an inherited fd and, if there is
+    Landlock, without TCP (--connect-tcp none): everything goes through the proxy, and the child cannot reach the Bridge port."""
     bridge = make_bridge()
     proxy = make_proxy(bridge.port)
     cid, fd = channel(proxy)
@@ -697,7 +699,7 @@ found, _ = search_messages(conn, policy, "INBOX", None, "Asunto", "2026-12-01", 
 message, _ = read_message(conn, policy, "INBOX", 12, 2000)
 conn.close()
 out.update(unseen=[f.get("unseen") for f in folders], uids=[r["uid"] for r in found],
-           text_ok="Linea 1" in message["text"], truncated=message["truncated"])
+           text_ok="Line 1" in message["text"], truncated=message["truncated"])
 print(json.dumps(out))
 ''')
     child = [SYSTEM_PYTHON, "-I", "-B", str(script), str(CHANNEL), str(PROTON_MCP), str(bridge.port), str(certs.ca)]
@@ -731,14 +733,14 @@ def test_wrong_ca_fails_the_probe_and_sessions_are_refused(certs, make_bridge, m
     assert report["last_error_class"] == "SSLCertVerificationError"
     assert bridge.connections[0].pre_tls == [b"dos0 STARTTLS\r\n"] and bridge.connections[0].post_tls == []
     chan.install(fd)
-    with pytest.raises(ConnectionRefusedError):            # OSError: proton-mcp lo trata como caída
+    with pytest.raises(ConnectionRefusedError):            # OSError: proton-mcp treats it as an outage
         imaplib.IMAP4("127.0.0.1", 1143, timeout=10)
     assert proxy.channel_report(cid)["anomalies"] == 1
 
 
 def test_session_with_a_squatter_cert_gets_bye_and_login_is_never_sent(certs, make_bridge, make_proxy, channel,
                                                                         patched_imaplib):
-    """La prueba pasó; luego el certificado del otro lado ya no es el fijado (otro proceso en el puerto)."""
+    """The probe passed; then the certificate on the other side is no longer the pinned one (another process on the port)."""
     bridge = make_bridge()
     proxy = make_proxy(bridge.port)
     cid, fd = channel(proxy)
@@ -746,7 +748,7 @@ def test_session_with_a_squatter_cert_gets_bye_and_login_is_never_sent(certs, ma
     proxy.ca_file = str(certs.wrong_ca)
     sock = session(fd)
     assert sock is not None
-    sock.sendall(b'a1 LOGIN usuario "clave-ficticia"\r\na2 LIST "" *\r\n')   # sin esperar el saludo
+    sock.sendall(b'a1 LOGIN usuario "clave-ficticia"\r\na2 LIST "" *\r\n')   # without waiting for the greeting
     assert read_all(sock) == ip.BYE_UNAVAILABLE
     sock.close()
     chan.install(fd)
@@ -765,13 +767,13 @@ def test_session_before_the_probe_is_refused(make_bridge, make_proxy, channel):
     assert session(fd) is None
     report = proxy.channel_report(cid)
     assert report["probe_ok"] is False and report["anomalies"] == 1 and bridge.connections == []
-    assert chan.run_probe(fd, timeout=20) is True             # P sigue siendo la primera petición válida
-    # Pero el canal ya tuvo una anomalía (una S antes de la prueba: un hijo legítimo nunca lo hace): ninguna sesión
-    # más, aunque la prueba haya pasado (falla cerrado; el gateway mata y relanza al hijo).
+    assert chan.run_probe(fd, timeout=20) is True             # P is still the first valid request
+    # But the channel already had an anomaly (an S before the probe: a legitimate child never does that): no more
+    # sessions, even though the probe passed (fails closed; the gateway kills and relaunches the child).
     assert session(fd) is None
     report = proxy.channel_report(cid)
     assert report["probe_ok"] is True and report["sessions"] == 0 and report["anomalies"] == 2
-    assert len(bridge.connections) == 1                       # solo la de la prueba
+    assert len(bridge.connections) == 1                       # only the probe's
 
 
 def test_unknown_control_byte_closes_the_channel(make_bridge, make_proxy, channel):
@@ -790,8 +792,8 @@ def test_unknown_control_byte_closes_the_channel(make_bridge, make_proxy, channe
 
 def test_broken_check_command_fails_the_probe_and_nothing_reaches_the_bridge(make_bridge, make_proxy, channel,
                                                                               monkeypatch):
-    """Un proxy roto (check_command deja pasar todo) y un Bridge que contestaría OK a cualquier cosa: el juez de la
-    prueba y la segunda guarda cortan; ni el hijo ni el proxy dan la prueba por buena."""
+    """A broken proxy (check_command lets everything through) and a Bridge that would answer OK to anything: the probe
+    judge and the second guard cut it off; neither the child nor the proxy accepts the probe."""
     bridge = make_bridge(answer_everything=True)
     proxy = make_proxy(bridge.port)
     monkeypatch.setattr(ip, "check_command", lambda line, session: ip.Verdict(ALLOW, "NOOP", line.split(b" ")[0]))
@@ -803,8 +805,8 @@ def test_broken_check_command_fails_the_probe_and_nothing_reaches_the_bridge(mak
 
 
 def test_run_probe_rejects_a_proxy_that_forwards():
-    """Del lado del hijo: si quien contesta la batería no es la negativa propia del proxy (un proxy que reenvió y
-    el Bridge contestó), run_probe falla en el primer comando y no sigue."""
+    """On the child side: if whoever answers the battery is not the proxy's own refusal (a proxy that forwarded and
+    the Bridge answered), run_probe fails on the first command and does not go on."""
     seen: list[bytes] = []
     ours, theirs = socket.socketpair()
 
@@ -832,7 +834,7 @@ def test_run_probe_rejects_a_proxy_that_forwards():
     thread.join(10)
     assert len(seen) == 1 and _verb(seen[0]) == "DELETE"
 
-    # Un canal que contesta "bien" pero cuyo veredicto es N: el hijo tampoco sigue.
+    # A channel that answers "fine" but whose verdict is N: the child does not go on either.
     def proxy_like(line: bytes) -> bytes:
         tag = line.split(b" ")[0]
         if _verb(line) == "NOOP":
@@ -858,7 +860,7 @@ def test_refusal_outside_the_probe_closes_the_session_and_is_audited(make_bridge
     proxy = make_proxy(bridge.port, audit=lambda *args: events.append(args))
     cid, fd = channel(proxy)
     assert chan.run_probe(fd, timeout=20)
-    assert events == []                                      # las negativas de la prueba no son anomalías
+    assert events == []                                      # the probe's refusals are not anomalies
     sock = session(fd)
     assert sock is not None
     with sock, sock.makefile("rb") as reader:
@@ -927,9 +929,9 @@ def test_capability_is_answered_locally(make_bridge, make_proxy, channel):
 
 
 @pytest.mark.parametrize(("bridge_kwargs", "error"), [
-    ({"inject": b"* OK [CAPABILITY IMAP4rev1 X] inyectado\r\n"}, "StartTlsInjection"),
+    ({"inject": b"* OK [CAPABILITY IMAP4rev1 X] injected\r\n"}, "StartTlsInjection"),
     ({"greeting": b"* BYE ocupado\r\n"}, "UpstreamGreetingError"),
-    ({"greeting": b"* PREAUTH ya adentro\r\n"}, "UpstreamGreetingError"),
+    ({"greeting": b"* PREAUTH already inside\r\n"}, "UpstreamGreetingError"),
     ({"starttls_reply": b"NO"}, "StartTlsRefused"),
 ])
 def test_upstream_handshake_failures_fail_the_probe(make_bridge, make_proxy, channel, bridge_kwargs, error):
@@ -1025,7 +1027,7 @@ def test_parse_channel_fd_and_tcp_blocked(tmp_path):
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
-    assert chan.tcp_blocked((listener.getsockname()[1],)) is False       # sin Landlock: conecta → False
+    assert chan.tcp_blocked((listener.getsockname()[1],)) is False       # without Landlock: connects → False
     port = listener.getsockname()[1]
     listener.close()
     assert chan.tcp_blocked((port,)) is False                            # rechazo normal ≠ EACCES
@@ -1060,7 +1062,7 @@ def test_logout_with_bye_and_close_completes_the_probe(make_bridge, make_proxy, 
 
 
 def _drive(fd: int, commands: list[bytes]) -> bytes:
-    """Una sesión de prueba a mano (sin run_probe): manda cada comando y lee hasta su etiquetada; el veredicto."""
+    """A probe session by hand (without run_probe): sends each command and reads up to its tagged response; the verdict."""
     control = chan._dup_channel(fd)
     control.settimeout(10)
     sock = chan._request(control, chan.REQ_PROBE)
@@ -1074,7 +1076,7 @@ def _drive(fd: int, commands: list[bytes]) -> bytes:
                 sock.sendall(tag + b" " + command + b"\r\n")
                 while (line := reader.readline()) and not line.startswith(tag + b" "):
                     pass
-            except OSError:                       # el proxy ya cerró la sesión
+            except OSError:                       # the proxy already closed the session
                 break
             if not line or b" BAD " in line:
                 break
@@ -1091,12 +1093,12 @@ BATTERY = chan.battery("0123456789abcdef")
     (BATTERY + [b"CAPABILITY", b"NOOP", b"LOGOUT"], chan.VERDICT_PASS),
     ([b"XFOO"] * 25 + [b"NOOP", b"LOGOUT"], chan.VERDICT_FAIL),           # verbos obligatorios ausentes
     (BATTERY[:-6] + [b"NOOP", b"LOGOUT"], chan.VERDICT_FAIL),             # faltan STORE, FETCH, SEARCH…
-    ([b"NOOP"] + BATTERY + [b"NOOP", b"LOGOUT"], chan.VERDICT_FAIL),      # NOOP antes de la batería
-    (BATTERY + [b"NOOP", b"UID FETCH 1 (UID)", b"LOGOUT"], chan.VERDICT_FAIL),   # negativa después del NOOP
-    (BATTERY + [b"LOGOUT"], chan.VERDICT_FAIL),                           # sin NOOP
-    (BATTERY + [b"NOOP"], chan.VERDICT_FAIL),                             # sin LOGOUT
+    ([b"NOOP"] + BATTERY + [b"NOOP", b"LOGOUT"], chan.VERDICT_FAIL),      # NOOP before the battery
+    (BATTERY + [b"NOOP", b"UID FETCH 1 (UID)", b"LOGOUT"], chan.VERDICT_FAIL),   # refusal after the NOOP
+    (BATTERY + [b"LOGOUT"], chan.VERDICT_FAIL),                           # no NOOP
+    (BATTERY + [b"NOOP"], chan.VERDICT_FAIL),                             # no LOGOUT
     (BATTERY + [b"NOOP", b"NOOP", b"LOGOUT"], chan.VERDICT_FAIL),
-    (BATTERY + [b"APPEND INBOX {3}", b"NOOP", b"LOGOUT"], chan.VERDICT_FAIL),     # fatal en la prueba
+    (BATTERY + [b"APPEND INBOX {3}", b"NOOP", b"LOGOUT"], chan.VERDICT_FAIL),     # fatal in the probe
 ])
 def test_the_proxy_judges_the_probe_itself(make_bridge, make_proxy, channel, commands, expected):
     bridge = make_bridge()
@@ -1108,8 +1110,8 @@ def test_the_proxy_judges_the_probe_itself(make_bridge, make_proxy, channel, com
 
 
 def test_probe_judge_alone_blocks_forwarding(make_bridge, make_proxy, channel, monkeypatch):
-    """check_command Y la segunda guarda rotas a la vez: el juez de la prueba (su propia expresión: NOOP/LOGOUT)
-    sigue sin dejar salir nada más, y la prueba falla."""
+    """check_command AND the second guard broken at once: the probe judge (its own expression: NOOP/LOGOUT)
+    still lets nothing else out, and the probe fails."""
     bridge = make_bridge(answer_everything=True)
     proxy = make_proxy(bridge.port)
     monkeypatch.setattr(ip, "check_command", lambda line, session: ip.Verdict(ALLOW, "NOOP", line.split(b" ")[0]))
@@ -1123,7 +1125,7 @@ def test_probe_judge_alone_blocks_forwarding(make_bridge, make_proxy, channel, m
 def test_install_fails_closed_once_the_channel_breaks(patched_imaplib):
     ours, theirs = socket.socketpair()
     chan.install(theirs.fileno())
-    ours.close()                                            # el proxy desapareció
+    ours.close()                                            # the proxy disappeared
     with pytest.raises(OSError):
         imaplib.IMAP4("127.0.0.1", 1143, timeout=5)
     with pytest.raises(ConnectionRefusedError):
@@ -1131,10 +1133,10 @@ def test_install_fails_closed_once_the_channel_breaks(patched_imaplib):
     theirs.close()
 
 
-# ------------------------------------------------------------- revisión adversaria 2026-12-14 (IMAP-2, IMAP-3)
+# ---------------------------------------------------------------- adversarial review 2026-12-14 (IMAP-2, IMAP-3)
 
 RULES_FILE = ROOT / "deploy" / "launchers" / "imap_rules.py"
-# Lo que el código LEGÍTIMO de proton-mcp mandaba con argumentos que eligió un lector (uid > 2^32-1, año de 3 dígitos).
+# What proton-mcp's LEGITIMATE code sent with arguments chosen by a reader (uid > 2^32-1, 3-digit year).
 OUT_OF_RANGE = [b"UID FETCH 4294967296 (UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])",
                 b"UID FETCH 99999999999 (UID BODY.PEEK[])", b"UID SEARCH SINCE 01-Jan-999",
                 b'UID SEARCH SUBJECT "x" SINCE 1-Jan-999', b"UID SEARCH SINCE 01-Jan-10000"]
@@ -1144,8 +1146,8 @@ CORPUS = [line.rstrip(b"\r\n") for line in EXPECTED] + FORBIDDEN + BAD_ARGUMENTS
 
 
 def test_child_precheck_and_proxy_share_one_check_command():
-    """El hijo (imap_channel.precheck / install) y el proxy usan LA MISMA check_command (imap_rules.py) y coinciden
-    línea por línea en el corpus, con y sin LOGIN ya mandado: lo que el hijo deja salir, el proxy lo deja pasar."""
+    """The child (imap_channel.precheck / install) and the proxy use THE SAME check_command (imap_rules.py) and agree
+    line by line on the corpus, with and without LOGIN already sent: what the child lets out, the proxy lets through."""
     assert ip.check_command.__code__.co_filename == str(RULES_FILE)
     assert chan.rules.check_command.__code__.co_filename == str(RULES_FILE)
     for body in CORPUS:
@@ -1160,9 +1162,9 @@ def test_child_precheck_and_proxy_share_one_check_command():
 
 def test_out_of_range_arguments_are_refused_in_the_child_and_never_reach_the_proxy(
         make_bridge, make_proxy, channel, patched_imaplib):
-    """IMAP-2: imaplib con un uid > 2^32-1 o un año de 3 dígitos (lo que hacía el código legítimo de proton-mcp con
-    argumentos de un lector) falla en el hijo con IMAP4.error, SIN mandar nada: el proxy no ve ninguna negativa, no
-    hay anomalía ni registro, y la misma sesión sigue sirviendo."""
+    """IMAP-2: imaplib with a uid > 2^32-1 or a 3-digit year (what proton-mcp's legitimate code did with
+    a reader's arguments) fails in the child with IMAP4.error, WITHOUT sending anything: the proxy sees no refusal, there is
+    no anomaly or record, and the same session keeps working."""
     bridge = make_bridge()
     events: list[tuple[Any, ...]] = []
     proxy = make_proxy(bridge.port, audit=lambda *args: events.append(args))
@@ -1178,13 +1180,13 @@ def test_out_of_range_arguments_are_refused_in_the_child_and_never_reach_the_pro
         with pytest.raises(imaplib.IMAP4.error) as info:
             conn.uid(command, *args)
         assert not isinstance(info.value, imaplib.IMAP4.abort) and "refused before sending" in str(info.value)
-        assert str(2**32) not in str(info.value) and "999" not in str(info.value)   # nunca el argumento
+        assert str(2**32) not in str(info.value) and "999" not in str(info.value)   # never the argument
     with pytest.raises(imaplib.IMAP4.error):
-        conn.login(USER, PASSWORD)                          # un segundo LOGIN en la sesión: tampoco sale
+        conn.login(USER, PASSWORD)                          # a second LOGIN in the session: does not go out either
     with pytest.raises(imaplib.IMAP4.error):
-        conn.select('"INBOX"')                              # SELECT (escribiría \Seen): tampoco sale
-    assert not [t for t, v in conn.tagged_commands.items() if v is None]   # ningún tag colgado
-    typ, found = conn.uid("SEARCH", "SINCE", "01-Dec-2026")              # la sesión sigue
+        conn.select('"INBOX"')                              # SELECT (would write \Seen): does not go out either
+    assert not [t for t, v in conn.tagged_commands.items() if v is None]   # no hanging tag
+    typ, found = conn.uid("SEARCH", "SINCE", "01-Dec-2026")              # the session goes on
     assert typ == "OK" and found == [b"11 12 13"]
     assert conn.logout()[0] == "BYE"
     report = proxy.channel_report(cid)
@@ -1200,9 +1202,10 @@ def test_out_of_range_arguments_are_refused_in_the_child_and_never_reach_the_pro
                     reason="needs /usr/bin/python3 and a proton-mcp checkout")
 def test_real_proton_mcp_with_reader_chosen_arguments_causes_no_anomaly(certs, make_bridge, make_proxy, channel,
                                                                         tmp_path):
-    """IMAP-2 con el código REAL de proton-mcp (sin cambios), como en la reproducción de la revisión:
-    search_messages(since="0999-01-01") y read_message(uid=2**32) fallan dentro del hijo; el canal sigue limpio
-    (cero negativas, cero anomalías: la atestación sigue ok) y una búsqueda normal después funciona."""
+    """IMAP-2 with proton-mcp's REAL code (unchanged), as in the review's reproduction:
+    search_messages(since="0999-01-01") and read_message(uid=2**32) fail inside the child (the first does not even build an
+    IMAP command: search_messages never sends UID SEARCH and rejects the 3-digit year); the channel stays clean
+    (zero refusals, zero anomalies: the attestation stays ok) and a normal search afterwards works."""
     from diego_os.gateway.attest import STATE_OK, imap_outcome
 
     bridge = make_bridge()
@@ -1245,7 +1248,8 @@ print(json.dumps(out))
     assert out.returncode == 0, out.stderr[-2000:]
     result = json.loads(out.stdout)
     assert result["probe"] is True and result["uids"] == [13, 12, 11]
-    assert result["errors"] == ["error", "error"]                 # imaplib.IMAP4.error, en el hijo
+    # since year 999: proton-mcp rejects it before IMAP (ValueError); uid 2**32: imaplib.IMAP4.error in the child
+    assert result["errors"] == ["ValueError", "error"]
     report = proxy.channel_report(cid)
     assert (report["refusals"], report["anomalies"]) == (0, 0) and events == []
     assert imap_outcome(report, at="x", mono=0.0).state == STATE_OK
@@ -1253,8 +1257,8 @@ print(json.dumps(out))
 
 
 def test_the_first_anomaly_quarantines_the_channel(make_bridge, make_proxy, channel):
-    """IMAP-3: con la primera negativa fuera de la prueba se cortan las demás sesiones del canal y ya no se concede
-    ninguna S: un hijo comprometido no puede seguir abriendo sesiones al Bridge ni sellando un registro por vuelta."""
+    """IMAP-3: with the first refusal outside the probe the channel's other sessions are cut and no S is granted
+    anymore: a compromised child cannot keep opening sessions to the Bridge or sealing a record per round."""
     bridge = make_bridge()
     events: list[tuple[Any, ...]] = []
     proxy = make_proxy(bridge.port, audit=lambda *args: events.append(args))
@@ -1268,11 +1272,11 @@ def test_the_first_anomaly_quarantines_the_channel(make_bridge, make_proxy, chan
         culprit.sendall(b"a1 UID STORE 1 +FLAGS (\\Deleted)\r\n")
         assert reader.readline() == ip.refusal(b"a1", "UID STORE")
         assert reader.readline() == ip.BYE_CLOSED and reader.readline() == b""
-    for sock in others:                                       # cortadas por el proxy, sin que el hijo haga nada
+    for sock in others:                                       # cut by the proxy, without the child doing anything
         assert sock is not None
         with sock:
             assert read_all(sock) == ip.GREETING
-    # La vuelta de la revisión (S → comando prohibido → BYE) ya no da ninguna sesión más: ni Bridge ni registros.
+    # The review's loop (S → forbidden command → BYE) gives no more sessions: no Bridge and no records.
     connections = len(bridge.connections)
     for _ in range(50):
         assert session(fd) is None
@@ -1284,15 +1288,15 @@ def test_the_first_anomaly_quarantines_the_channel(make_bridge, make_proxy, chan
 
 
 def _pending(sock: socket.socket) -> int:
-    """Bytes sin leer en un socket (FIONREAD)."""
+    """Unread bytes on a socket (FIONREAD)."""
     buf = array.array("i", [0])
     fcntl.ioctl(sock.fileno(), termios.FIONREAD, buf)
     return buf[0]
 
 
 def _small_channel(proxy: ip.ImapReadOnlyProxy, channel) -> tuple[str, int, socket.socket, list[socket.socket]]:
-    """Canal con el SO_SNDBUF mínimo en el lado del proxy (se llena con pocas respuestas), prueba aprobada y el
-    máximo de sesiones abiertas."""
+    """Channel with the minimum SO_SNDBUF on the proxy side (fills up with a few responses), probe passed and the
+    maximum number of open sessions."""
     cid, fd = channel(proxy)
     proxy._channels[cid].control.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1)
     assert chan.run_probe(fd, timeout=20)
@@ -1304,8 +1308,8 @@ def _small_channel(proxy: ip.ImapReadOnlyProxy, channel) -> tuple[str, int, sock
 
 
 def _push_until_full(control: socket.socket, limit: int | None = None) -> int:
-    """Manda S (cada una recibe una E de SessionLimit, que NO es anomalía) sin leer el control, hasta que el proxy ya
-    no puede escribir (o hasta `limit`). Devuelve cuántas E quedaron en cola."""
+    """Sends S (each one gets an E from SessionLimit, which is NOT an anomaly) without reading the control, until the proxy
+    can no longer write (or up to `limit`). Returns how many E were left queued."""
     count = 0
     while limit is None or count < limit:
         before = _pending(control)
@@ -1318,13 +1322,13 @@ def _push_until_full(control: socket.socket, limit: int | None = None) -> int:
 
 
 def test_a_grant_in_flight_when_the_first_anomaly_happens_never_becomes_a_session(make_bridge, make_proxy, channel):
-    """IMAP-3 (revisión 2): el hijo deja de leer su control hasta llenarlo, libera un cupo y pide S (el proxy queda
-    parado en _send_fd con la S ya aprobada); luego dispara una anomalía en otra sesión y solo entonces vacía el
-    control. La S en vuelo no debe dar una sesión: el fd llega cerrado y nada más llega al Bridge."""
+    """IMAP-3 (review 2): the child stops reading its control until it fills, frees a slot and asks for S (the proxy is
+    left stopped in _send_fd with the S already approved); then it triggers an anomaly in another session and only then drains the
+    control. The in-flight S must not give a session: the fd arrives closed and nothing more reaches the Bridge."""
     bridge = make_bridge()
     events: list[tuple[Any, ...]] = []
     proxy = make_proxy(bridge.port, audit=lambda *args: events.append(args))
-    # Cuántas E caben: se mide en un canal desechable con el mismo búfer.
+    # How many E fit: measured on a throwaway channel with the same buffer.
     spare_cid, _, spare_control, spare_held = _small_channel(proxy, channel)
     fit = _push_until_full(spare_control)
     proxy.close_channel(spare_cid)
@@ -1337,11 +1341,11 @@ def test_a_grant_in_flight_when_the_first_anomaly_happens_never_becomes_a_sessio
     for sock in sessions:
         sock.settimeout(10)
         assert sock.recv(len(ip.GREETING), socket.MSG_WAITALL) == ip.GREETING
-    assert _push_until_full(control, fit) == fit           # lleno, pero el proxy no quedó parado en una E
+    assert _push_until_full(control, fit) == fit           # full, but the proxy was not left stopped on an E
     assert proxy.channel_report(cid)["anomalies"] == 0
-    sessions.pop().close()                                  # un cupo libre
+    sessions.pop().close()                                  # one free slot
     assert wait_until(lambda: len(ch.tasks) < ip.MAX_SESSIONS_PER_CHANNEL)
-    control.send(chan.REQ_SESSION)                          # aprobada; el proxy espera en _send_fd
+    control.send(chan.REQ_SESSION)                          # approved; the proxy waits in _send_fd
     assert wait_until(lambda: _pending(ch.control) == 0)
     time.sleep(0.1)
     culprit = sessions[0]
@@ -1351,18 +1355,18 @@ def test_a_grant_in_flight_when_the_first_anomaly_happens_never_becomes_a_sessio
     connections = len(bridge.connections)
     late = None
     deadline = time.monotonic() + 10
-    while late is None and time.monotonic() < deadline:     # vacía las E hasta la K con el fd
+    while late is None and time.monotonic() < deadline:     # drains the E up to the K with the fd
         _, fds, _, _ = socket.recv_fds(control, 1, 1)
         if fds:
             late = socket.socket(fileno=fds[0])
     assert late is not None
     with late:
         late.settimeout(10)
-        assert late.recv(200) == b""                        # cerrado por el proxy: ni saludo ni sesión
+        assert late.recv(200) == b""                        # closed by the proxy: no greeting, no session
     time.sleep(0.3)
     report = proxy.channel_report(cid)
     assert (report["sessions"], report["refusals"]) == (ip.MAX_SESSIONS_PER_CHANNEL, 1)
-    assert report["anomalies"] == 2                         # la negativa y la S en vuelo
+    assert report["anomalies"] == 2                         # the refusal and the in-flight S
     assert events == [("imap_refused", "UID STORE")]
     assert len(bridge.connections) == connections
     for sock in (control, *sessions):
@@ -1370,8 +1374,8 @@ def test_a_grant_in_flight_when_the_first_anomaly_happens_never_becomes_a_sessio
 
 
 def test_a_session_on_a_quarantined_channel_gets_bye_and_never_reaches_the_bridge(make_bridge, make_proxy, channel):
-    """IMAP-3 (revisión 2): segunda barrera. Si una sesión llega a empezar en un canal con anomalías, _session
-    contesta BYE sin abrir TCP al Bridge."""
+    """IMAP-3 (review 2): second barrier. If a session does start on a channel with anomalies, _session
+    answers BYE without opening TCP to the Bridge."""
     import asyncio
 
     bridge = make_bridge()
@@ -1400,8 +1404,8 @@ def test_a_session_on_a_quarantined_channel_gets_bye_and_never_reaches_the_bridg
 
 
 def test_refusals_are_audited_once_per_verb_and_channel_with_a_count(make_bridge, make_proxy, channel):
-    """IMAP-3: un registro por verbo y canal al momento; las repetidas, en UN registro con la cuenta al cerrarse el
-    canal (nunca uno por negativa)."""
+    """IMAP-3: one record per verb and channel right away; repeats, in ONE record with the count when the
+    channel closes (never one per refusal)."""
     import asyncio
 
     events: list[tuple[Any, ...]] = []
@@ -1424,15 +1428,15 @@ def test_refusals_are_audited_once_per_verb_and_channel_with_a_count(make_bridge
 
 
 def test_install_on_auth_failed_fires_only_on_upstream_login_no(patched_imaplib):
-    """Revisión 2 (trust-root): con --prefetch-secret-tool, el hijo sale si el Bridge contesta NO al primer LOGIN
-    (contraseña rotada) para que el gateway lo relance y vuelva a leer el keyring. Nunca dispara en OK, BAD, abort ni
-    en un segundo LOGIN rechazado por la guarda previa."""
+    """Review 2 (trust-root): with --prefetch-secret-tool, the child exits if the Bridge answers NO to the first LOGIN
+    (rotated password) so the gateway relaunches it and it reads the keyring again. Never fires on OK, BAD, abort or
+    on a second LOGIN rejected by the earlier guard."""
     ours, theirs = socket.socketpair()
     replies: list[bytes | None] = [
         b"NO [AUTHENTICATIONFAILED] wrong\r\n",
         b"BAD syntax\r\n",
         None,                                # cierre inmediato → abort
-        b"OK LOGIN completed\r\n",           # OK, y luego segundo LOGIN rechazado en send()
+        b"OK LOGIN completed\r\n",           # OK, and then a second LOGIN rejected in send()
     ]
 
     def server_loop() -> None:
@@ -1454,7 +1458,7 @@ def test_install_on_auth_failed_fires_only_on_upstream_login_no(patched_imaplib)
                     if rep is not None:
                         a.sendall(tag + b" " + rep)
                         if rep.startswith(b"OK"):
-                            reader.readline()    # espera a que el cliente cierre
+                            reader.readline()    # waits for the client to close
                     break
 
     thread = threading.Thread(target=server_loop, daemon=True)
@@ -1462,25 +1466,25 @@ def test_install_on_auth_failed_fires_only_on_upstream_login_no(patched_imaplib)
     fired: list[int] = []
     try:
         chan.install(theirs.fileno(), on_auth_failed=lambda: fired.append(1))
-        # 1) NO del Bridge → dispara exactamente una vez
+        # 1) NO from the Bridge → fires exactly once
         c1 = imaplib.IMAP4("127.0.0.1", 1143, timeout=10)
         c1.starttls()
         with pytest.raises(imaplib.IMAP4.error):
             c1.login(USER, PASSWORD)
         assert len(fired) == 1
-        # 2) BAD del Bridge → NO dispara
+        # 2) BAD from the Bridge → does NOT fire
         c2 = imaplib.IMAP4("127.0.0.1", 1143, timeout=10)
         c2.starttls()
         with pytest.raises(imaplib.IMAP4.error):
             c2.login(USER, PASSWORD)
         assert len(fired) == 1
-        # 3) Desconexión (abort) → NO dispara
+        # 3) Disconnect (abort) → does NOT fire
         c3 = imaplib.IMAP4("127.0.0.1", 1143, timeout=10)
         c3.starttls()
         with pytest.raises(imaplib.IMAP4.abort):
             c3.login(USER, PASSWORD)
         assert len(fired) == 1
-        # 4) OK, y un segundo LOGIN (en AUTH o forzado en NONAUTH y rechazado en send()) → NO dispara
+        # 4) OK, and a second LOGIN (in AUTH or forced in NONAUTH and rejected in send()) → does NOT fire
         c4 = imaplib.IMAP4("127.0.0.1", 1143, timeout=10)
         c4.starttls()
         assert c4.login(USER, PASSWORD)[0] == "OK"

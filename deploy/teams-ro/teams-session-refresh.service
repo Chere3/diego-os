@@ -1,0 +1,48 @@
+# Diego OS: renews the read-only proxy's Microsoft Teams (UAG) session (deploy/teams-ro/session_refresh.py).
+# Why it exists and what it does: docs/diego-os/14-teams-session.md. Triggered by teams-session-refresh.timer (every 30 min).
+#
+# Least privilege:
+# - Files: only writes ~/.teams-mcp-server (canonical session, atomic 0600 replace), the state folder
+#   ~/.local/state/diego-os/teams-session and the proxy's copy ~/.local/state/diego-os/teams-ro; its /tmp is private.
+#   $HOME and /run/user are NOT visible (no D-Bus, no systemd socket, no agents): only what is mounted below.
+# - Network: the launcher restricts itself with Landlock (TCP connect() only to 443, no bind()/listen(), no UDP: DNS
+#   via nss-resolve) and its CONNECT proxy (UNIX socket) only lets through login.microsoftonline.com and
+#   authsvc.teams.microsoft.com to public IPs. The Node helper has no TCP or UDP: only that UNIX socket.
+# - No Chrome: the refresh token is renewed with MSAL's silent flow (prompt=none + SSO cookie).
+# Before the first start: install -d -m 700 ~/.local/state/diego-os/teams-session ~/.local/state/diego-os/teams-ro
+[Unit]
+Description=Diego OS: renews the Microsoft Teams (UAG) session for teams-mcp-ro
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/user/proyectos/diego-os
+ExecStart=/home/user/proyectos/diego-os/.venv/bin/python -I /home/user/proyectos/diego-os/deploy/teams-ro/session_refresh.py
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+Nice=10
+TimeoutStartSec=300
+MemoryMax=512M
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+# ~/.teams-mcp-server is optional ("-"): `msteams login --forceNew` deletes it; without it the run gives SessionMissing
+# (re-login alert) instead of failing to mount.
+BindPaths=-%h/.teams-mcp-server %h/.local/state/diego-os/teams-session %h/.local/state/diego-os/teams-ro
+BindReadOnlyPaths=%h/proyectos/diego-os %h/.pyenv/versions/3.12.12 %h/proyectos/msteams-mcp %h/.local/share/fnm/node-versions/v20.19.6
+TemporaryFileSystem=%t:ro
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=

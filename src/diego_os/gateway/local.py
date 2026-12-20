@@ -1,27 +1,21 @@
-"""Herramientas propias del gateway (sin MCP detrás), de solo lectura.
+"""The gateway's own read-only tools (no MCP behind them).
 
-- kasa.*: ~/.local/share/kasa-energy/energy.sqlite3 abierto con `mode=ro` (lo escribe kasa-energy cada
-  15 min; presence cada 5). Ausente ≠ cero: un día sin filas dice no_data, nunca ceros; y en un día
-  parcial las horas en uso van con las horas observadas (lo no observado es desconocido, no "apagado"). Una
-  lectura sin voltaje (el emeter no respondió: collect.py escribe 0 W y 0 V) no es una observación.
-  Si toda la presencia del día es `unknown` y ninguna fila trae minutos de la Mac (Tivra no responde),
-  `presence_derivable: false` con `presence_reason: mac_activity_unavailable`: no se sabe, no es "ausente".
-- smartlife.device_states: `devices.py list` del proyecto smartlife (nunca `export-local`). Solo nombre,
-  categoría, producto, en línea y códigos de estado enum/numéricos; jamás ids, llaves locales ni IPs.
-  devices.py puede reescribir su token renovado (~/.config/hermes/smartlife.json): el gateway nunca corre
-  dos a la vez (flock en un archivo propio), para no pisarse a sí mismo.
+- kasa.*: ~/.local/share/kasa-energy/energy.sqlite3 opened with `mode=ro` (kasa-energy writes it every
+  15 min; presence every 5). Absent ≠ zero: a day without rows says no_data, never zeros; and on a
+  partial day the in-use hours come with the observed hours (what was not observed is unknown, not "off"). A
+  reading without voltage (the emeter did not answer: collect.py writes 0 W and 0 V) is not an observation.
+  If all of the day's presence is `unknown` and no row has Mac minutes (Tivra not answering),
+  `presence_derivable: false` with `presence_reason: mac_activity_unavailable`: unknown, not "absent".
+- smartlife.*: live in gateway/smartlife.py (they read the snapshot; the gateway never runs devices.py). They use
+  the value cleaning from here (_name, _ENUM, _STATUS_CODE, _status_value).
 """
 
 from __future__ import annotations
 
-import fcntl
 import json
 import math
-import os
 import re
 import sqlite3
-import subprocess
-import time
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
@@ -31,7 +25,6 @@ from urllib.parse import quote
 
 from .. import config
 from ..kasa_shared import ECHO_OUTLETS, PRESENCE_UNAVAILABLE
-from .store import private_dir
 
 
 class LocalSourceUnavailable(RuntimeError):
@@ -42,15 +35,15 @@ class BadArguments(ValueError):
     pass
 
 
-# Umbral de "en uso" por enchufe (W). Cada lectura de 15 min por encima cuenta 0.25 h.
+# Per-outlet "in use" threshold (W). Each 15-min reading above it counts 0.25 h.
 ON_THRESHOLDS_W = {"Monitor": 10.0, "Bocinas": 9.5, "Mac": 15.0}
 READING_HOURS = 0.25
-READINGS_PER_DAY = round(24 / READING_HOURS)  # CDMX no tiene horario de verano: 96 siempre
+READINGS_PER_DAY = round(24 / READING_HOURS)  # CDMX has no daylight saving time: always 96
 PRESENCE_ROW_HOURS = 5 / 60
 PRESENCE_STATES = ("desk", "room", "none", "unknown")
 DECISION_ACTIONS = frozenset({"turn_on", "turn_off", "turn_off_failed", "would_turn_on", "would_turn_off",
                               "manual_override_snooze"})
-OUTLET_NOTES = {name: "enchufe del Echo (bocina Alexa)" for name in ECHO_OUTLETS}
+OUTLET_NOTES = {name: "Echo outlet (Alexa speaker)" for name in ECHO_OUTLETS}
 MAX_DECISIONS = 200
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -106,10 +99,10 @@ def _connect_ro(path: Path) -> sqlite3.Connection:
 
 
 def kasa_realtime(path: Path) -> dict[str, Any]:
-    """Última lectura de cada enchufe."""
+    """Latest reading of each outlet."""
     conn = _connect_ro(path)
     try:
-        # SQLite: con max() las columnas sueltas vienen de la fila del máximo.
+        # SQLite: with max() the bare columns come from the row of the maximum.
         rows = conn.execute(
             "SELECT outlet, ts, on_state, power_w, voltage_v, current_a, total_wh, max(julianday(ts)) "
             "FROM readings GROUP BY outlet").fetchall()
@@ -126,7 +119,7 @@ def kasa_realtime(path: Path) -> dict[str, Any]:
         if isinstance(on_state, int) and not isinstance(on_state, bool) and on_state in (0, 1):
             item["on"] = bool(on_state)
         volts = _finite(voltage_v, 3)
-        # collect.py escribe 0 W y 0 V cuando el emeter no respondió; nunca exponer 0.0 como consumo real.
+        # collect.py writes 0 W and 0 V when the emeter did not answer; never expose 0.0 as real consumption.
         if volts is None or volts <= 0:
             item["power_w"] = None
             item["voltage_v"] = None
@@ -161,14 +154,14 @@ def _decisions(raw: Any) -> list[tuple[str, str]]:
         outlet, action = _outlet(item[0]), item[1]
         if not isinstance(action, str):
             continue
-        action = "turn_off_failed" if action.startswith("turn_off_failed") else action  # sin el texto del error
+        action = "turn_off_failed" if action.startswith("turn_off_failed") else action  # without the error text
         if outlet and action in DECISION_ACTIONS:
             out.append((outlet, action))
     return out
 
 
 def kasa_day(path: Path, day: date) -> dict[str, Any]:
-    """Wh por enchufe, horas en uso, horas de presencia en el escritorio y decisiones automáticas de un día."""
+    """Wh per outlet, in-use hours, desk presence hours and automatic decisions for one day."""
     window = ((day - timedelta(days=1)).isoformat(), (day + timedelta(days=2)).isoformat())
     conn = _connect_ro(path)
     try:
@@ -200,7 +193,7 @@ def kasa_day(path: Path, day: date) -> dict[str, Any]:
 
     above: dict[str, set[int]] = defaultdict(set)
     seen: dict[str, set[int]] = defaultdict(set)
-    attempted: set[str] = set()  # enchufes con alguna fila ese día, aunque ninguna lectura sea válida
+    attempted: set[str] = set()  # outlets with any row that day, even if no reading is valid
     day_start = datetime.combine(day, dt_time.min, tzinfo=config.TZ)
     slot_seconds = int(READING_HOURS * 3600)
     for ts, outlet, power, voltage in readings:
@@ -209,11 +202,11 @@ def kasa_day(path: Path, day: date) -> dict[str, Any]:
             continue
         attempted.add(outlet)
         watts, volts = _finite(power, 3), _finite(voltage, 3)
-        # collect.py escribe 0 W y 0 V cuando el emeter no respondió; un contacto apagado sigue midiendo ~127 V.
-        # Sin voltaje no hay lectura: no cuenta como vista ni como "apagado" (y el día queda partial_day).
+        # collect.py writes 0 W and 0 V when the emeter did not answer; a switched-off socket still measures ~127 V.
+        # No voltage means no reading: it counts neither as seen nor as "off" (and the day becomes partial_day).
         if watts is None or volts is None or volts <= 0:
             continue
-        # Deduplicar por bloque de 15 min: una corrida extra no tapa otro bloque que falló.
+        # Deduplicate per 15-min block: an extra run does not cover another block that failed.
         slot = int((local - day_start).total_seconds()) // slot_seconds
         if not 0 <= slot < READINGS_PER_DAY:
             continue
@@ -222,7 +215,7 @@ def kasa_day(path: Path, day: date) -> dict[str, Any]:
             above[outlet].add(slot)
     if seen:
         result["on_hours"] = {o: round(len(above[o]) * READING_HOURS, 2) for o in sorted(seen)}
-        # Horas con lectura: lo que falta para 24 no se observó (no es "apagado").
+        # Hours with a reading: what is missing up to 24 was not observed (it is not "off").
         result["observed_hours"] = {o: round(len(seen[o]) * READING_HOURS, 2) for o in sorted(seen)}
         result["on_thresholds_w"] = {o: ON_THRESHOLDS_W[o] for o in sorted(seen)}
         if any(len(seen[o]) < READINGS_PER_DAY for o in attempted):
@@ -270,72 +263,7 @@ def _status_value(value: Any) -> Any:
         return value if math.isfinite(value) else None
     if isinstance(value, str) and _ENUM.fullmatch(value):
         return value
-    return None  # textos largos, base64 de horarios, JSON de áreas de cámara…: fuera
-
-
-def _wait_flock(fd: int, deadline: float) -> None:
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                raise LocalSourceUnavailable("devices.py busy") from None
-            time.sleep(0.1)
-
-
-def smartlife_devices(python: str, script: str, timeout: float, lock_path: Path | None = None) -> dict[str, Any]:
-    """timeout cubre la espera del candado y la corrida. lock_path: archivo propio del gateway (nunca uno de
-    smartlife) que serializa las corridas entre hilos y procesos de diego-os-mcp."""
-    deadline = time.monotonic() + timeout
-    env = {k: os.environ[k] for k in ("HOME", "PATH", "LANG") if k in os.environ}
-    fd: int | None = None
-    try:
-        if lock_path is not None:
-            private_dir(lock_path.parent)
-            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-            _wait_flock(fd, deadline)
-        proc = subprocess.run([python, script, "list"], stdin=subprocess.DEVNULL, capture_output=True,
-                              timeout=max(0.1, deadline - time.monotonic()), env=env,
-                              cwd=os.path.dirname(script), check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        raise LocalSourceUnavailable("devices.py failed") from None
-    finally:
-        if fd is not None:
-            os.close(fd)  # suelta el flock
-    if proc.returncode != 0:
-        raise LocalSourceUnavailable("devices.py failed")
-    devices = []
-    for line in proc.stdout.decode("utf-8", "replace").splitlines()[:500]:
-        try:
-            raw = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(raw, dict):
-            continue
-        device: dict[str, Any] = {}
-        if (name := _name(raw.get("name"))) is not None:
-            device["name"] = name
-        if isinstance(raw.get("category"), str) and _ENUM.fullmatch(raw["category"]):
-            device["category"] = raw["category"]
-        if (product := _name(raw.get("product"))) is not None:
-            device["product"] = product
-        if isinstance(raw.get("online"), bool):
-            device["online"] = raw["online"]
-        status = raw.get("status")
-        if isinstance(status, dict):
-            clean = {}
-            for code, value in list(status.items())[:60]:
-                if isinstance(code, str) and _STATUS_CODE.fullmatch(code) and (v := _status_value(value)) is not None:
-                    clean[code] = v
-            if clean:
-                device["status"] = dict(sorted(clean.items()))
-        if "name" in device:
-            devices.append(device)
-    if not devices:
-        raise LocalSourceUnavailable("no devices")
-    devices.sort(key=lambda d: d["name"])
-    return {"devices": devices, "count": len(devices)}
+    return None  # long texts, base64 schedules, camera area JSON…: dropped
 
 
 def today() -> date:

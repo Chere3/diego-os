@@ -1,11 +1,11 @@
-# Postgres de Diego OS. Datos en el volumen cifrado; solo escucha en 127.0.0.1.
-# Lo arranca diego-os-vault.service después de montar /srv/diego-os (no tiene [Install] a propósito).
+# Diego OS Postgres. Data on the encrypted volume; listens only on 127.0.0.1.
+# Started by diego-os-vault.service after mounting /srv/diego-os (it has no [Install] on purpose).
 [Unit]
 Description=Diego OS Postgres 16 (data on the encrypted vault)
 
 [Container]
 ContainerName=diego-os-postgres
-# postgres:16 = 16.16, fijado por digest (2026-11-12). Para actualizar: cambiar el digest y probar backup/restore.
+# postgres:16 = 16.16, pinned by digest (2026-11-12). To update: change the digest and test backup/restore.
 Image=docker.io/library/postgres@sha256:2d5c77ae9b0e0944ffb92f8d8fc2fa2edb215cb0976da8bac34df917af417e87
 PublishPort=127.0.0.1:15432:5432
 Volume=/srv/diego-os/pgdata:/var/lib/postgresql/data
@@ -13,7 +13,7 @@ Environment=PGDATA=/var/lib/postgresql/data/pg16
 Environment=TZ=UTC
 
 [Service]
-# Sin volumen montado no arranca: nunca crea un directorio de datos fuera del cifrado.
+# Without the volume mounted it does not start: it never creates a data directory outside the encrypted volume.
 ExecStartPre=/usr/bin/mountpoint -q /srv/diego-os
 Restart=on-failure
 RestartSec=10

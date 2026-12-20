@@ -1,29 +1,29 @@
 #!/bin/bash
-# Diego Money, fase 2: arranque de la instancia MCP de SOLO LECTURA. Reemplaza al /entrypoint.sh de la imagen
-# (compose.mcp-ro.yml lo monta de solo lectura en /mcp-ro/entrypoint.sh). Escrito a partir del /entrypoint.sh del
-# contenedor en marcha (imagen 479c2f85, leído con `podman exec … cat` el 2026-12-14); lo que importa es lo que
-# NO hace:
-# - nada de `php artisan migrate`: el esquema es de la app principal (y wm_mcp_ro no podría);
-# - nada de `passport:keys` ni `key:generate`: sin OAuth aquí, y sin APP_KEY se niega a arrancar (el original
-#   genera una llave nueva y la IMPRIME en el log);
-# - nada de config:cache (dejaría la contraseña de la base en bootstrap/cache/config.php) ni de storage:link;
-# - supervisord SOLO con nginx, php-fpm y redis (mcp-ro-supervisord.conf): sin colas, scheduler ni SSR.
+# Diego Money, phase 2: startup of the READ-ONLY MCP instance. Replaces the image's /entrypoint.sh
+# (compose.mcp-ro.yml mounts it read-only at /mcp-ro/entrypoint.sh). Written from the running container's
+# /entrypoint.sh (image 479c2f85, read with `podman exec … cat` on 2026-12-14); what matters is what it
+# does NOT do:
+# - no `php artisan migrate`: the schema belongs to the main app (and wm_mcp_ro could not anyway);
+# - no `passport:keys` or `key:generate`: no OAuth here, and without APP_KEY it refuses to start (the original
+#   generates a new key and PRINTS it to the log);
+# - no config:cache (it would leave the database password in bootstrap/cache/config.php) and no storage:link;
+# - supervisord ONLY with nginx, php-fpm and redis (mcp-ro-supervisord.conf): no queues, scheduler or SSR.
 set -euo pipefail
 umask 0002
 
-echo "=== Diego Money MCP (solo lectura) ==="
+echo "=== Diego Money MCP (read-only) ==="
 
 APP_ROOT=/app
 
-# Falla cerrado si le dieron otra cuenta (p. ej. la de la app principal, que tiene ALL PRIVILEGES).
+# Fail closed if it was given another account (e.g. the main app's, which has ALL PRIVILEGES).
 if [ "${DB_USERNAME:-}" != "wm_mcp_ro" ]; then
     echo "ERROR: DB_USERNAME must be wm_mcp_ro" >&2
     exit 1
 fi
-# ...o si Laravel pudiera conectarse con otra cuenta que la de DB_USERNAME: una url (pisa usuario y contraseña), un
-# socket, otra conexión (DB_CONNECTION; la `prod` usa PROD_DB_URL), una config cacheada o un .env que agregue
-# variables. Las del entorno son las mismas que hace `diego-os attest money` (PHP_GRANTS); aquí, además, nunca debe
-# haber config cacheada (dejaría la contraseña en disco). Solo se imprimen nombres, nunca valores.
+# ...or if Laravel could connect with an account other than DB_USERNAME's: a url (overrides user and password), a
+# socket, another connection (DB_CONNECTION; `prod` uses PROD_DB_URL), a cached config or a .env that adds
+# variables. The environment checks are the same ones `diego-os attest money` does (PHP_GRANTS); here, also, there
+# must never be a cached config (it would leave the password on disk). Only names are printed, never values.
 for var in DB_URL DATABASE_URL PROD_DB_URL DB_SOCKET APP_CONFIG_CACHE; do
     if [ -n "${!var:-}" ]; then
         echo "ERROR: $var must be empty (Laravel would not connect as DB_USERNAME)" >&2
@@ -38,7 +38,7 @@ if [ -e "$APP_ROOT/bootstrap/cache/config.php" ]; then
     echo "ERROR: bootstrap/cache/config.php exists (cached config would override the environment)" >&2
     exit 1
 fi
-# Laravel carga .env o .env.<APP_ENV> (los .env*.example de la imagen no).
+# Laravel loads .env or .env.<APP_ENV> (not the image's .env*.example files).
 if [ -e "$APP_ROOT/.env" ] || { [ -n "${APP_ENV:-}" ] && [ -e "$APP_ROOT/.env.${APP_ENV}" ]; }; then
     echo "ERROR: a .env file Laravel would load exists (it could add DB_URL or other settings)" >&2
     exit 1
@@ -48,7 +48,7 @@ if [[ ! "${APP_KEY:-}" =~ ^base64: ]]; then
     exit 1
 fi
 
-# /app/storage es tmpfs (compose): carpetas que Laravel espera.
+# /app/storage is tmpfs (compose): folders Laravel expects.
 mkdir -p /app/storage/app/public /app/storage/framework/cache/data /app/storage/framework/sessions \
          /app/storage/framework/views /app/storage/logs
 chown -R www-data:www-data /app/storage
@@ -76,7 +76,7 @@ until php -r '
 done
 echo "MySQL is ready."
 
-# Solo cachés sin secretos, en el sistema de archivos del contenedor (se va con `down`).
+# Only caches without secrets, on the container's filesystem (gone with `down`).
 php artisan route:cache
 php artisan event:cache
 chown -R www-data:www-data /app/storage /app/bootstrap/cache

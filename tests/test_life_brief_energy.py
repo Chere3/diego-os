@@ -1,4 +1,4 @@
-"""Pruebas de `_energy_section` en deploy/hermes/life_brief_context.py (guardas DP-2, DP-3 y ausente ≠ cero)."""
+"""Tests for `_energy_section` in deploy/hermes/life_brief_context.py (guards DP-2, DP-3 and absent ≠ zero)."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def make_db(path: Path, readings: list[tuple], daily: list[tuple]) -> Path:
 def test_energy_section_guards_rename_swap_duplicate_and_zero_emeter_failure(tmp_path):
     now = datetime(2026, 12, 12, 20, 0, tzinfo=load_lbc(tmp_path / "x", datetime.now()).TZ)
 
-    # 1) Renombre (DP-2): Plug 6 renombrado a Lampara -> sin doble conteo, total_wh=None.
+    # 1) Rename (DP-2): Plug 6 renamed to Lampara -> no double count, total_wh=None.
     before, after = "2026-12-10T06:15:31-06:00", "2026-12-10T18:15:31-06:00"
     p_rename = make_db(
         tmp_path / "rename.sqlite3",
@@ -55,7 +55,7 @@ def test_energy_section_guards_rename_swap_duplicate_and_zero_emeter_failure(tmp
     assert out["day_final"] is False and out["stale_outlets"] == ["Plug 6"]
     assert sorted(out["by_outlet_wh"]) == ["Lampara", "Mac", "Monitor"]
 
-    # 2) Swap de alias: ambos vigentes, pero Lamp quedó atrasada en daily > 20 min.
+    # 2) Alias swap: both current, but Lamp lags in daily by > 20 min.
     p_swap = make_db(
         tmp_path / "swap.sqlite3",
         [(after, "Monitor", 20.0, 127.0, 900.0), (after, "Desk", 10.0, 127.0, 400.0),
@@ -67,7 +67,7 @@ def test_energy_section_guards_rename_swap_duplicate_and_zero_emeter_failure(tmp
     assert out["total_wh"] is None and out["total_wh_reason"] == "stale_outlets"
     assert out["stale_outlets"] == ["Lamp"]
 
-    # 3) Alias duplicado en la misma corrida -> ambiguous_outlets, total_wh=None.
+    # 3) Duplicate alias in the same run -> ambiguous_outlets, total_wh=None.
     p_dup = make_db(
         tmp_path / "dup.sqlite3",
         [(after, "Monitor", 20.0, 127.0, 900.0), (after, "Lampara", 10.0, 127.0, 400.0),
@@ -78,7 +78,7 @@ def test_energy_section_guards_rename_swap_duplicate_and_zero_emeter_failure(tmp
     assert out["total_wh"] is None and out["total_wh_reason"] == "ambiguous_outlets"
     assert out["ambiguous_outlets"] == ["Lampara"]
 
-    # 4) DP-3: 0 Wh con emeter fallido el resto del mes (cruce de fin de mes) -> not_final, total_wh=None.
+    # 4) DP-3: 0 Wh with a failed emeter for the rest of the month (month boundary) -> not_final, total_wh=None.
     n29, n30, d01 = "2026-11-29T09:15:31-06:00", "2026-11-30T21:15:31-06:00", "2026-12-01T06:15:31-06:00"
     p_zero = make_db(
         tmp_path / "zero.sqlite3",
@@ -105,10 +105,10 @@ def test_energy_section_normal_fifo_null_in_progress_and_slot_dedup(tmp_path):
         daily.append((f"2026-12-{d:02d}", "Monitor", 300.0, latest))
         daily.append((f"2026-12-{d:02d}", "O5", 110.0, latest))
     readings = [
-        # Día 3: dos corridas en el mismo bloque de 15 min + una lectura fallida (0 V)
+        # Day 3: two runs in the same 15 min block + one failed reading (0 V)
         ("2026-12-03T10:00:31-06:00", "Monitor", 40.0, 127.0, 100.0),
         ("2026-12-03T10:07:10-06:00", "Monitor", 40.0, 127.0, 105.0),
-        ("2026-12-03T10:15:31-06:00", "Monitor", 40.0, 0.0, None),   # sin voltaje: ignorada
+        ("2026-12-03T10:15:31-06:00", "Monitor", 40.0, 0.0, None),   # no voltage: ignored
         (latest, "Monitor", 20.0, 127.0, 900.0), (latest, "O5", 15.0, 127.0, 700.0),
         (latest, "Plug 6", 0.0, 127.0, 0.0),
     ]
@@ -117,7 +117,7 @@ def test_energy_section_normal_fifo_null_in_progress_and_slot_dedup(tmp_path):
     dec3 = lbc._energy_section(date(2026, 12, 3))
     assert dec3["day_complete"] is True and dec3["day_final"] is True
     assert dec3["total_wh"] == 420.0 and "total_wh_reason" not in dec3
-    assert dec3["hours_in_use"] == {"Monitor": 0.25}   # deduplicado por bloque de 15 min y sin la lectura con 0 V
+    assert dec3["hours_in_use"] == {"Monitor": 0.25}   # deduplicated per 15 min block and without the 0 V reading
 
     dec11 = lbc._energy_section(date(2026, 12, 11))
     assert dec11["total_wh"] is None and dec11["total_wh_reason"] == "not_final"

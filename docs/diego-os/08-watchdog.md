@@ -1,35 +1,38 @@
-# Vigilante (solo "dejó de llegar")
+# Watchdog ("stopped arriving" only)
 
-- **Código:** `src/diego_os/watchdog.py`
-- **Comando:** `diego-os watchdog`. Su stdout es el mensaje de WhatsApp; vacío si no cambió nada.
+- **Code:** `src/diego_os/watchdog.py`
+- **Command:** `diego-os watchdog`. Its stdout is the WhatsApp message; empty if nothing changed.
 
-| Revisa | Avisa si | Notas |
+| Checks | Alerts if | Notes |
 |---|---|---|
-| Datos de una fuente | el último dato (`last_event_ts`) es más viejo que su `stale_after` (tabla abajo) | **Diego Money no:** su frescura ya la vigila la tarea existente `whisper_money_stale_alert`, y no se duplica |
-| Adaptador | no tiene una corrida exitosa en 2 × `expected_every` + 1 h (25 h para todas las fuentes nuevas) | Las fuentes `never_run` (una fuente nueva antes de su primera corrida) y las deshabilitadas (`tivra`) nunca avisan |
-| Respaldo | el último falló o tiene más de 36 h | Lee `backup-status.json` |
+| A source's data | the latest data point (`last_event_ts`) is older than its `stale_after` (table below) | **Not Diego Money:** its freshness is already watched by the existing `whisper_money_stale_alert` job, and it is not duplicated |
+| Adapter | it has no successful run in 2 × `expected_every` + 1 h (25 h for all the new sources) | `never_run` sources (a new source before its first run) and disabled ones (`tivra`) never alert |
+| Backup | the last one failed or is more than 36 h old | Reads `backup-status.json` |
+| 1Password Connect (`secrets:connect`) | it is configured (`op-connect-token` exists) and does not read `dos_reader` (down, token expired, no access to the vault) | `secrets.probe_connect()`: Connect only, never the service account. With no Connect configured it does not alert |
+| 1Password daily limit (`secrets:quota`) | the **account** bucket goes over 80 % (`op service-account ratelimit`) | Rolling 24 h window shared with the Hermes crons. The numbers are queried at most every 30 min |
+| UAG Teams session (`teams:relogin`) | `teams-session-refresh` concluded that Microsoft no longer renews without signing in (`needs_relogin` in `~/.local/state/diego-os/teams-session/status.json`) | ONE line with the exact steps (`setup/teams-relogin.md`). A network failure does not alert. See `14-teams-session.md` |
 
-## `stale_after` por fuente
+## `stale_after` per source
 
-| Fuente | `stale_after` | Por qué |
+| Source | `stale_after` | Why |
 |---|---|---|
-| `fitbit` | 36 h | Dos colectas al día |
-| `diego_money` | 8 días | No se revisa aquí (ver arriba) |
+| `fitbit` | 36 h | Two collections a day |
+| `diego_money` | 8 days | Not checked here (see above) |
 | `tenaz` | 48 h | — |
-| `diego_money_balances` | 36 h | Una foto por día con `ts` del día de la corrida: mide que el adaptador corra, no que Diego importe movimientos |
-| `oralb` | 96 h | La nube de Oral-B se llena cuando el teléfono sincroniza: días sin sesiones nuevas son normales |
-| `kasa_energy` | 36 h | El colector corre cada 15 min |
-| `smart_wake` | 96 h | La alarma solo existe en días hábiles: un fin de semana largo son 72-96 h sin archivo |
+| `diego_money_balances` | 36 h | One snapshot per day with `ts` of the run day: it measures that the adapter runs, not that Diego imports transactions |
+| `oralb` | 96 h | The Oral-B cloud fills up when the phone syncs: days with no new sessions are normal |
+| `kasa_energy` | 36 h | The collector runs every 15 min |
+| `smart_wake` | 96 h | The alarm only exists on weekdays: a long weekend is 72-96 h without a file |
 | `bedroom_ops`, `hidro` | 72 h | — |
-| `career_ops` | 14 días | Las postulaciones no llegan todos los días |
-| `linkedin` | 72 h | El Director escribe `kpi.json` dos o tres veces al día |
-| `whatsapp_bot` | 96 h | El bot escribe todos los días (saludos, decisiones); 4 días en silencio = se cayó |
-| `cuadra` | 45 días | Los estados de cuenta llegan a mano una vez al mes; mide la `date_op` más reciente del libro. Mientras no haya corrido (`never_run`), no avisa |
-| `uag_canvas` | 36 h | Dos corridas al día con latido `uag_sync_day` (`max_ts` acotado a ahora). Además avisa una vez (`token:uag_canvas`) cuando `token_expires_in_days ≤ 10` leyendo el último `uag_sync_day` (sin tocar 1Password) |
-| `tivra` | 36 h | Deshabilitada: nunca avisa |
+| `career_ops` | 14 days | Applications do not arrive every day |
+| `linkedin` | 72 h | The Director writes `kpi.json` two or three times a day |
+| `whatsapp_bot` | 96 h | The bot writes every day (greetings, decisions); 4 days of silence = it went down |
+| `cuadra` | 45 days | Statements arrive by hand once a month; it measures the most recent `date_op` in the ledger. Until it has run (`never_run`), it does not alert |
+| `uag_canvas` | 36 h | Two runs a day with the `uag_sync_day` heartbeat (`max_ts` capped at now). It also alerts once (`token:uag_canvas`) when `token_expires_in_days ≤ 10`, reading the latest `uag_sync_day` (without touching 1Password) |
+| `tivra` | 36 h | Disabled: never alerts |
 
-- Los valores viven en la tabla `sources` (`0001_init.sql`, `0003_life_sources.sql`, `0004_social_sources.sql`, `0005_cuadra_source.sql`, `0006_uag_source.sql`).
-- **Pendiente:** mientras `~/.hermes/scripts/diego_os_sync.py` sea la copia vieja (solo fitbit y diego_money), las fuentes nuevas solo corren a mano. 25 h después de su última corrida, el vigilante dirá "El adaptador de … no ha corrido bien desde …" (ver `10-briefs.md`).
-- **Frecuencia de los avisos:** uno cuando aparece el problema y otro cuando se resuelve. Nunca repite.
-- **Sin valores de salud:** jamás menciona pasos, frecuencia cardiaca, sueño ni ninguna otra cifra (regla "salud sin ansiedad"). Hay una prueba que lo verifica.
-- **Si el vigilante falla** (por ejemplo, porque Postgres está caído), Hermes manda el error como alerta.
+- The values live in the `sources` table (`0001_init.sql`, `0003_life_sources.sql`, `0004_social_sources.sql`, `0005_cuadra_source.sql`, `0006_uag_source.sql`).
+- **Pending:** while `~/.hermes/scripts/diego_os_sync.py` is the old copy (fitbit and diego_money only), the new sources only run by hand. 25 h after their last run, the watchdog will say "The … adapter has not run successfully since …" (see `10-briefs.md`).
+- **Alert frequency:** one when the problem appears and another when it is resolved. It never repeats.
+- **No health values:** it never mentions steps, heart rate, sleep or any other figure (the "health without anxiety" rule). A test checks this.
+- **If the watchdog fails** (for example, because Postgres is down), Hermes sends the error as an alert.

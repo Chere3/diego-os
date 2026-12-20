@@ -1,80 +1,85 @@
-# Briefs ejecutivos con todos los datos (v2, 2026-11-26)
+# Executive briefs with all the data (v2, 2026-11-26)
 
-Diego pidió que los briefs de Alexa (06:50 matutino, 21:10 nocturno) dejen de ser genéricos: insights, cifras explícitas y todos los dominios de su vida. También autorizó decir datos confidenciales (saldos, deudas, comercios, apps) porque el brief es privado y suena solo en su Echo `DIEGO ALEXA`.
+Diego asked that the Alexa briefs (06:50 morning, 21:10 evening) stop being generic: insights, explicit figures and every domain of his life. He also authorized saying confidential data (balances, debts, merchants, apps) because the brief is private and only plays on his Echo `DIEGO ALEXA`.
 
-## Qué cambió
+## What changed
 
-| Pieza | Dónde vive | Cambio |
+| Piece | Where it lives | Change |
 |---|---|---|
-| `life_brief_context.py` (nuevo) | `deploy/hermes/` → `~/.hermes/scripts/` | Junta finanzas completas, atención de la Mac completa, Diego OS longitudinal, rutina de despertar y dormir, y tareas de Hermes que fallaron. |
-| `alexa_morning_context.py` / `alexa_evening_context.py` | `deploy/hermes/` → `~/.hermes/scripts/` | Cambian `financial_kpis_month_to_date` (solo agregados) y `mac_attention_tivra` por `life_previous_day` / `life_today`. Se quitó `cron_health` (4 KB de ruido); ahora va `automation_failures` con solo las que fallan. |
-| `diego-os brief-context` (nuevo) | `src/diego_os/brief.py` | JSON de solo lectura: horas reales de dormir y despertar, regularidad, 14 días contra los 14 anteriores, siestas, días desde fuerza o cardio; gasto a 30 días contra los 30 anteriores por categoría, comercio y día de la semana; 6 meses. |
-| Contratos | `~/proyectos/alexa-mcp-server-secure/docs/alexa-{morning,evening}-brief-cron.md` | Número + comparación + consecuencia, conexiones entre dominios, 2-3 acciones con número o fecha, cobertura mínima (dinero, cuerpo, atención, agenda), 1800-2800 caracteres. |
-| Reproductor | `~/proyectos/alexa-mcp-server-secure/scripts/speak_alexa_*` | Hasta 2800 caracteres como **dos mensajes seguidos** (≤1400 c/u, corte en el último punto que cabe) dentro de UNA secuencia `SerialNode` de Alexa: una sola llamada, un solo recibo. Con ≤1400 caracteres el payload es idéntico al anterior. |
+| `life_brief_context.py` (new) | `deploy/hermes/` → `~/.hermes/scripts/` | Gathers full finances, full Mac attention, longitudinal Diego OS, the wake-up and bedtime routine, and Hermes jobs that failed. |
+| `alexa_morning_context.py` / `alexa_evening_context.py` | `deploy/hermes/` → `~/.hermes/scripts/` | Replace `financial_kpis_month_to_date` (aggregates only) and `mac_attention_tivra` with `life_previous_day` / `life_today`. `cron_health` was removed (4 KB of noise); now `automation_failures` goes in with only the ones that fail. |
+| `diego-os brief-context` (new) | `src/diego_os/brief.py` | Read-only JSON: real sleep and wake times, regularity, 14 days against the previous 14, naps, days since strength or cardio; 30-day spending against the previous 30 by category, merchant and weekday; 6 months. |
+| Contracts | `~/proyectos/alexa-mcp-server-secure/docs/alexa-{morning,evening}-brief-cron.md` | Number + comparison + consequence, links between domains, 2-3 actions with a number or date, minimum coverage (money, body, attention, calendar), 1800-2800 characters. |
+| Player | `~/proyectos/alexa-mcp-server-secure/scripts/speak_alexa_*` | Up to 2800 characters as **two back-to-back messages** (≤1400 each, cut at the last period that fits) inside ONE Alexa `SerialNode` sequence: a single call, a single receipt. With ≤1400 characters the payload is identical to before. |
 
-## Fuentes de `life_brief_context.py`
+## Sources of `life_brief_context.py`
 
-- **Diego Money** (MCP, token `mcp:read`, allowlist de 6 herramientas que deben traer `readOnlyHint: true`, 1.2 s entre llamadas, 9 llamadas):
-  - flujo exacto del mes y su proyección;
-  - presupuestos con ritmo (`exceeded`, `ahead_of_pace`, `spent_with_zero_budget`);
-  - saldo por cuenta y su cambio a 7 días;
-  - liquidez, deuda en tarjetas y préstamos, AFORE, y el patrimonio oficial de Diego Money;
-  - tarjetas: corte, pago, vencimiento, uso y `upcoming_payments` de los próximos 21 días;
-  - gasto del mes por categoría, 6 meses, movimientos de 7 días y los 10 más grandes del mes, metas.
-  - Los préstamos vienen con saldo positivo (lo que se debe). El patrimonio de Diego Money no es la suma simple de saldos, así que el brief usa su cifra tal cual.
-  - Las `notes` nunca salen: son texto libre de personas y agentes.
-- **Tivra:**
-  - apps con minutos y porcentaje, y dominios (solo el host, sin títulos ni URLs);
-  - minutos por hora, primera y última actividad;
-  - bloques del plan con minutos en plan y fuera de plan;
-  - adherencia de hoy y de 7 días.
-  - Descarta spans `seed` y `locked`.
-- **Diego OS:** `diego-os brief-context` (rol `dos_reader`).
-- **Ledgers locales:** `state/smart-wake/days/*.json` (minutos de la alarma al QR del baño) y `state/bedroom-ops/nights/*.json` (hora planeada de dormir).
-- **Hermes:** `cron/jobs.json` (solo las tareas habilitadas que fallan).
+- **Diego Money** (MCP, `mcp:read` token, allowlist of 6 tools that must carry `readOnlyHint: true`, 1.2 s between calls, 9 calls):
+  - exact cash flow for the month and its projection;
+  - budgets with pace (`exceeded`, `ahead_of_pace`, `spent_with_zero_budget`);
+  - balance per account and its 7-day change;
+  - liquidity, card debt and loans, AFORE, and Diego Money's official net worth;
+  - cards: statement date, payment, due date, usage and `upcoming_payments` for the next 21 days;
+  - month spending by category, 6 months, 7-day transactions and the 10 largest of the month, goals.
+  - Loans come with a positive balance (what is owed). Diego Money's net worth is not the simple sum of balances, so the brief uses its figure as is.
+  - `notes` never come out: they are free text from people and agents.
+- **Tivra** (since 2026-12-19, only through the Diego OS gateway: a stdio session with `diego-os-mcp` and the `tivra.*` tools, which read tivra-server's read-only `/mcp` on zephyr; it no longer uses `tivra_context.py` or the Mac's old MCP, and Hermes keeps no Tivra token):
+  - first `tivra_health`: locked = `{"status":"unavailable","reason":"locked"}` without asking for anything else;
+  - Tivra locked (`locked`) or with no derived data from the Mac (`no_derived_data`): these are server states, so the whole section is a single gap even if only one tool says so;
+  - stanza off (`not_published`), withheld by `drop_keys` (`withheld`) or down: gap with that reason in `data_gaps`, never zeros. If the spans fail halfway, `status: "partial"` and no totals;
+  - apps with minutes and percentage, and domains (only from `captured_domain`, validated; a URL is never read);
+  - minutes per hour, first and last activity;
+  - plan blocks with minutes on plan and off plan;
+  - adherence today and over 7 days.
+  - It drops `seed` and `locked` spans (tivra-server already removes them for the read token; `filtered_spans` counts the ones it removed).
+  - Up to 60 pages of 100 spans; if the cap is hit, `spans_truncated: true` (the minutes are a minimum).
+  - Tests: `tests/test_life_brief_tivra.py`.
+- **Diego OS:** `diego-os brief-context` (`dos_reader` role).
+- **Local ledgers:** `state/smart-wake/days/*.json` (minutes from the alarm to the bathroom QR) and `state/bedroom-ops/nights/*.json` (planned bedtime).
+- **Hermes:** `cron/jobs.json` (only the enabled jobs that fail).
 
-Cada sección corre en su propio hilo y falla sola (`status: unavailable`). Medido el 2026-11-26: unos 15 s y unos 30 KB de contexto adicional.
+Each section runs in its own thread and fails on its own (`status: unavailable`). Measured on 2026-11-26: about 15 s and about 30 KB of extra context.
 
-## Verificación hecha
+## Verification done
 
-- `pytest`: 83 pruebas pasan, entre ellas `tests/test_brief.py` (ausente ≠ cero, borrados fuera, texto hostil tratado como dato).
-- Pruebas del reproductor en `alexa-mcp-server-secure/scripts/test_speak_alexa_*.py`: corte en una oración, `SerialNode`, rechazo de más de 2800 caracteres o sin punto para cortar.
-- Corrida real de los dos colectores con el venv de Hermes: todas las secciones `available`.
-- Dry-run de los dos reproductores con un guion de 1621 caracteres: `parts` = [1302, 318].
-- **No probado en vivo:** que Amazon acepte la secuencia `SerialNode` de dos `Alexa.Speak`. Es el formato que usa alexa-remote2 y el primer brief lo prueba. Si falla, el ledger queda `uncertain_or_failed`, el watchdog de recibos avisa y no hay reintento. Cómo volver atrás: pedir al contrato máximo 1400 caracteres; el payload de un solo mensaje no cambió.
+- `pytest`: 83 tests pass, including `tests/test_brief.py` (missing ≠ zero, deletes excluded, hostile text treated as data).
+- Player tests in `alexa-mcp-server-secure/scripts/test_speak_alexa_*.py`: cut at a sentence, `SerialNode`, rejection of more than 2800 characters or of text with no period to cut at.
+- Real run of both collectors with the Hermes venv: every section `available`.
+- Dry run of both players with a 1621-character script: `parts` = [1302, 318].
+- **Not tested live:** that Amazon accepts the `SerialNode` sequence of two `Alexa.Speak`. It is the format alexa-remote2 uses and the first brief tests it. If it fails, the ledger stays `uncertain_or_failed`, the receipt watchdog alerts and there is no retry. How to roll back: ask the contract for at most 1400 characters; the single-message payload did not change.
 
-## Integraciones que darían más detalle
+## Integrations that would add more detail
 
-Pendientes: Tenaz (lado zephyr + G7), sincronización bancaria automática, nutrición, agua y peso (nulos en Fitbit), presión arterial (sin medidor). El brief los nombra en voz desde `data_gaps`. Hechos: Tivra ya incluye el Pixel (`by_device`); Oral-B conectado el 2026-11-26 (fix de SECRET_HASH con `auth_username`, 127 sesiones), sincronizado por `oralb_sync.py`.
+Pending: Tenaz (zephyr side + G7), automatic bank sync, nutrition, water and weight (null in Fitbit), blood pressure (no meter). The brief names them out loud from `data_gaps`. Done: Tivra already includes the Pixel (`by_device`); Oral-B connected on 2026-11-26 (SECRET_HASH fix with `auth_username`, 127 sessions), synced by `oralb_sync.py`.
 
-## Tendencia de la deuda y huecos de todas las fuentes (2026-12-13)
+## Debt trend and gaps for every source (2026-12-13)
 
-### `debt_trend` en `diego-os brief-context`
+### `debt_trend` in `diego-os brief-context`
 
-Sale de las fotos diarias de `diego_money_balances` (`finance_history.py`): usa la foto más reciente entre 30 días antes y el día del brief. Montos en pesos MXN; `status` es `available` o `unavailable`.
+It comes from the daily `diego_money_balances` snapshots (`finance_history.py`): it uses the most recent snapshot between 30 days before and the brief day. Amounts in MXN pesos; `status` is `available` or `unavailable`.
 
-| Campo | Qué es |
+| Field | What it is |
 |---|---|
-| `snapshot_date`, `complete` | Día de la foto usada; `complete: false` = falta el saldo de alguna deuda (desconocida, no cero) |
-| `total_debt_mxn` | Tarjetas según el saldo de la cuenta + préstamos |
-| `credit_card_debt_mxn`, `loan_debt_mxn` | Las dos partes del total |
-| `card_module_used_mxn` | `used` del módulo de tarjetas, aparte: no entra al total |
-| `change_7d_mxn`, `change_30d_mxn` | Total contra la foto de 7 y 30 días antes de `snapshot_date`; negativo = la deuda bajó |
-| `days_with_snapshot_30d` | Días con foto en la ventana |
-| `cards_not_matching_card_module` | Cuántas tarjetas no cuadran entre las dos vistas (`get_finance_consistency`) |
+| `snapshot_date`, `complete` | Day of the snapshot used; `complete: false` = the balance of some debt is missing (unknown, not zero) |
+| `total_debt_mxn` | Cards according to the account balance + loans |
+| `credit_card_debt_mxn`, `loan_debt_mxn` | The two parts of the total |
+| `card_module_used_mxn` | The cards module's `used`, separately: it does not go into the total |
+| `change_7d_mxn`, `change_30d_mxn` | Total against the snapshot 7 and 30 days before `snapshot_date`; negative = the debt went down |
+| `days_with_snapshot_30d` | Days with a snapshot in the window |
+| `cards_not_matching_card_module` | How many cards do not match between the two views (`get_finance_consistency`) |
 
-- **Null, no cero:** un cambio es null si no hay foto justo 7 (o 30) días antes, o si uno de los dos totales es null; un total es null si no hay ninguna cifra conocida. Sin fotos: `{"status":"unavailable","reason":"no_snapshots"}`.
-- **Historia corta:** la primera foto es del 2026-12-13, así que los dos cambios son null al empezar. Con fotos diarias, el de 7 días aparece el 2026-12-20 y el de 30 días el 2027-01-12.
+- **Null, not zero:** a change is null if there is no snapshot exactly 7 (or 30) days before, or if one of the two totals is null; a total is null if there is no known figure at all. With no snapshots: `{"status":"unavailable","reason":"no_snapshots"}`.
+- **Short history:** the first snapshot is from 2026-12-13, so both changes are null at the start. With daily snapshots, the 7-day one appears on 2026-12-20 and the 30-day one on 2027-01-12.
 
-### `_data_gaps` con todas las fuentes de Diego OS
+### `_data_gaps` with every Diego OS source
 
-- `life_brief_context.py` ya no revisa solo `fitbit` y `diego_money`: cualquier fuente de Diego OS en `failed` o `stale` sale por nombre ("Diego OS no está recibiendo el cepillado (Oral-B)"), en el área `sistemas`, prioridad media, con `since` = último éxito.
-- `stale` aquí es el de `get_source_status`: el último éxito del adaptador es más viejo que `stale_after`.
-- `disabled` (Tivra) y `never_run` (una fuente que aún no corre) no son huecos. Tenaz conserva su propio aviso.
+- `life_brief_context.py` no longer checks only `fitbit` and `diego_money`: any Diego OS source in `failed` or `stale` comes out by name ("Diego OS is not receiving brushing (Oral-B)"), in the `systems` area, medium priority, with `since` = last success.
+- `stale` here is the one from `get_source_status`: the adapter's last success is older than `stale_after`.
+- `disabled` (Tivra) and `never_run` (a source that has not run yet) are not gaps. Tenaz keeps its own alert.
 
-### Despliegue en Hermes (pendiente)
+### Deployment in Hermes (pending)
 
-- Hermes corre copias en `~/.hermes/scripts/` de `deploy/hermes/life_brief_context.py` y `deploy/hermes/diego_os_sync.py`. El 2026-12-13 las dos copias siguen siendo las viejas: **falta copiar las nuevas.**
-- `life_brief_context.py` ahora también protege `_energy_section` con las mismas guardas que `KasaEnergyAdapter` (`total_wh: null` + `total_wh_reason` si el día sigue en curso, tiene alias renombrados/intercambiados/duplicados, NULL o contadores `not_final`; `hours_in_use` exige voltaje > 0 y deduplica bloques de 15 min).
-- `debt_trend` ya llega al contexto del brief aun con la copia vieja: sale de `diego-os brief-context`, que corre desde el repo (instalación editable). Lo que falta es copiar `life_brief_context.py` (`_data_gaps` y `_energy_section`) y `diego_os_sync.py`.
-- Hasta entonces, los adaptadores nuevos solo corren a mano. Cuando se venzan (25 h después de su última corrida), el vigilante los reportará como "no ha corrido bien" (ver `08-watchdog.md`).
+- Hermes runs copies in `~/.hermes/scripts/` of `deploy/hermes/life_brief_context.py` and `deploy/hermes/diego_os_sync.py`. On 2026-12-13 both copies are still the old ones: **the new ones still need to be copied.**
+- `life_brief_context.py` now also protects `_energy_section` with the same guards as `KasaEnergyAdapter` (`total_wh: null` + `total_wh_reason` if the day is still in progress, has renamed/swapped/duplicate aliases, NULL or `not_final` counters; `hours_in_use` requires voltage > 0 and deduplicates 15-min blocks).
+- `debt_trend` already reaches the brief context even with the old copy: it comes from `diego-os brief-context`, which runs from the repo (editable install). What is missing is copying `life_brief_context.py` (`_data_gaps` and `_energy_section`) and `diego_os_sync.py`.
+- Until then, the new adapters only run by hand. When they go stale (25 h after their last run), the watchdog will report them as "has not run successfully" (see `08-watchdog.md`).

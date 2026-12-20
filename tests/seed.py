@@ -1,4 +1,4 @@
-"""Eventos sintéticos para probar lecturas (no son datos de Diego)."""
+"""Synthetic events to test reads (not Diego's data)."""
 
 from __future__ import annotations
 

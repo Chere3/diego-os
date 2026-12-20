@@ -1,25 +1,26 @@
-"""Adaptador `career_ops` (dominio carrera): postulaciones del tracker de career-ops.
+"""`career_ops` adapter (carrera domain): applications from the career-ops tracker.
 
-Solo lectura: abre archivos en modo lectura; nunca escribe, bloquea ni renombra nada de career-ops (su
-escritor reemplaza el tracker con tmp + rename atómico, así que una lectura ve una versión completa).
+Read only: opens files read-only; never writes, locks or renames anything in career-ops (its writer
+replaces the tracker with tmp + atomic rename, so a read sees a complete version).
 
-- `data/applications.md`: tabla `# | Date | Company | Role | Score | Status | PDF | Report | Notes`.
-  Las columnas se ubican por encabezado (como `tracker-parse.mjs`), no por posición.
-- `data/status-log.tsv` (opcional): bitácora append-only de transiciones `#, fecha, de, a, origen, nota`.
-  Solo se leen las 4 primeras columnas; la nota nunca.
-- `data/staged/*.json` (opcional): postulaciones preparadas. Solo se leen `reportPath`, `company`, `role`,
-  `ats`, `appliedAt`, `requisitionId`/`reqId` y `eightfoldJobId`; nunca `fields`, respuestas, avisos ni CV.
+- `data/applications.md`: table `# | Date | Company | Role | Score | Status | PDF | Report | Notes`.
+  Columns are located by header (like `tracker-parse.mjs`), not by position.
+- `data/status-log.tsv` (optional): append-only log of transitions `#, date, from, to, origin, note`.
+  Only the first 4 columns are read; never the note.
+- `data/staged/*.json` (optional): staged applications. Only `reportPath`, `company`, `role`, `ats`,
+  `appliedAt`, `requisitionId`/`reqId` and `eightfoldJobId` are read; never `fields`, answers, notices or CV.
 
-Privacidad: las notas son texto libre de agentes (hablan de huecos del CV) y NUNCA entran. De ellas solo
-salen hechos por regex estricta: fecha/hora de postulación, fecha de rechazo, requisición, job id y portal
-(enum fijo). La celda Status tampoco sale tal cual: `status_label` solo si es exactamente un alias.
+Privacy: the notes are free text written by agents (they discuss CV gaps) and NEVER get in. Only facts
+matched by strict regexes come out of them: application date/time, rejection date, requisition, job id and
+portal (fixed enum). The Status cell does not come out as is either: `status_label` only if it is exactly
+an alias.
 
-Eventos:
-- `application`: uno por fila; `source_id` = `#`, `ts` = medianoche local de `Date` (día de la evaluación).
-- `status_change` (en reconcile): cuando el status difiere del último registrado; la primera vez registra
-  el status actual. `source_id` = `#:seq:status`; una vez escrito nunca se reescribe (ni su `ts`).
-Sin borrados suaves (así lo pide la especificación). Limitación conocida: `dedup-tracker.mjs` de career-ops
-sí quita filas duplicadas; sus eventos `application` se quedan con el último status visto.
+Events:
+- `application`: one per row; `source_id` = `#`, `ts` = local midnight of `Date` (evaluation day).
+- `status_change` (in reconcile): when the status differs from the last recorded one; the first time it
+  records the current status. `source_id` = `#:seq:status`; once written it is never rewritten (nor its `ts`).
+No soft deletes (the spec asks for that). Known limitation: career-ops' `dedup-tracker.mjs` does remove
+duplicate rows; their `application` events keep the last status seen.
 """
 
 from __future__ import annotations
@@ -51,7 +52,7 @@ MAX_MALFORMED_FRACTION = 0.2
 COMPANY_MAX = 80
 ROLE_MAX = 120
 
-# Vocabulario de career-ops (templates/states.yml + normalize-statuses.mjs) -> id canónico.
+# career-ops vocabulary (templates/states.yml + normalize-statuses.mjs) -> canonical id.
 STATUS_ALIASES = {
     "evaluated": "evaluated", "evaluada": "evaluated", "evaluado": "evaluated", "condicional": "evaluated",
     "hold": "evaluated", "evaluar": "evaluated", "verificar": "evaluated",
@@ -66,7 +67,7 @@ STATUS_ALIASES = {
     "skip": "skip", "no aplicar": "skip", "no_aplicar": "skip", "monitor": "skip",
     "hired": "hired", "contratado": "hired", "contratada": "hired", "accepted": "hired", "accept": "hired",
 }
-# Reglas de prefijo/patrón de normalize-statuses.mjs, en su orden. Su texto nunca sale como etiqueta.
+# Prefix/pattern rules from normalize-statuses.mjs, in their order. Their text never comes out as a label.
 STATUS_RULES = (
     (re.compile(r"^(?:duplicado|dup\b)"), "discarded"),
     (re.compile(r"^cancelada"), "discarded"),
@@ -76,10 +77,10 @@ STATUS_RULES = (
     (re.compile(r"^repost"), "discarded"),
     (re.compile(r"^[-—–]$"), "discarded"),
 )
-# Status que nacen con la evaluación: sin transición en la bitácora, su fecha es la del tracker.
+# Statuses born with the evaluation: with no transition in the log, their date is the tracker's.
 INITIAL_STATUSES = {"evaluated", "skip"}
-# Status que implican haber postulado: solo con ellos (o con bitácora/JSON) cuenta un "Applied <fecha>"
-# de las notas.
+# Statuses that imply having applied: only with them (or with the log/JSON) does an "Applied <date>"
+# in the notes count.
 APPLIED_OR_LATER = {"applied", "responded", "interview", "offer", "rejected", "hired"}
 
 HEADER_ALIASES = {
@@ -89,9 +90,9 @@ HEADER_ALIASES = {
 }
 REQUIRED_COLUMNS = ("num", "date", "company", "role", "status")
 
-# Portales: (id, es ATS, patrón, distingue mayúsculas). Un ATS gana a una bolsa; dentro de cada clase, la
-# primera mención. Las palabras comunes en inglés (Lever, Workable, Indeed...) solo cuentan con mayúscula
-# en las notas.
+# Portals: (id, is ATS, pattern, case-sensitive). An ATS wins over a job board; within each class, the
+# first mention. Common English words (Lever, Workable, Indeed...) only count when capitalized in the
+# notes.
 PORTALS: tuple[tuple[str, bool, str, bool], ...] = (
     ("greenhouse", True, r"\bgreenhouse\b", False),
     ("eightfold", True, r"\beightfold\b", False),
@@ -136,7 +137,7 @@ _MD_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _URL_OR_EMAIL = re.compile(r"https?://\S+|\S+@\S+")
 _LINK_TARGET = re.compile(r"\]\(([^)\s]+)\)")
 
-# Notas: solo fechas/ids adyacentes a una palabra clave. Nada de texto alrededor.
+# Notes: only dates/ids next to a keyword. No surrounding text.
 _APPLIED = re.compile(
     r"(?i:\b(?:applied|aplicad[oa]|postulad[oa])\b)(?:\s+(?i:on|el))?\s*:?\s*(\d{4}-\d{2}-\d{2})"
     r"(?:[ T]+(\d{1,2}):(\d{2})(?::\d{2}(?:\.\d+)?)?(?:\s*(CST|CDT|UTC|GMT|Z)\b)?)?")
@@ -147,17 +148,17 @@ _APPLIED_MONTH = re.compile(
     r"(?i:\bapplied(?:\s+on)?)\s+(?i:(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec))[a-z]*\.?\s+(\d{1,2}),?\s+"
     r"(\d{4})")
 _ZONES = {"CST": -6, "CDT": -5, "UTC": 0, "GMT": 0, "Z": 0}
-# Rechazo: "2026-12-10 Rechazo..." (la fecha no puede ser la de "Applied <fecha>") o "rejected ... <fecha>"
-# con un hueco corto que no cruza paréntesis ni habla de otra fecha (postulación, publicación, cierre...).
+# Rejection: "2026-12-10 Rechazo..." (the date cannot be the one in "Applied <date>") or "rejected ... <date>"
+# with a short gap that crosses no parenthesis and mentions no other date (application, posting, close...).
 _REJECTED_BEFORE = re.compile(r"(\d{4}-\d{2}-\d{2})\s*[:\-–—]?\s*(?i:\b(?:rechaz\w*|reject\w*))")
 _REJECTED_AFTER = re.compile(
     r"(?i:\b(?:rejected|rejection|rechazad[oa]|rechazo)\b)([^;|.\n()]{0,24}?)(\d{4}-\d{2}-\d{2})")
 _GAP_OTHER_DATE = re.compile(r"(?i)appl|aplic|postul|post|publi|eval|deadline|cierr|clos|open|abiert")
-# Una fecha es de esta postulación si su cláusula no la niega ni remite a otra fila (`#42`).
+# A date belongs to this application if its clause does not negate it or point to another row (`#42`).
 _CLAUSE_END = re.compile(r"[;|\n]|\.\s")
 _NEGATED = re.compile(r"(?i)(?:\b(?:not|never|no|nunca|sin|yet\s+to)|n't)(?:\s+\w+)?\s*$")
 _OTHER_ROW = re.compile(r"#\s?\d+")
-# Ids: nunca el año de una fecha ("req 2026-12-01"); una requisición solo numérica pide 5+ dígitos.
+# Ids: never the year of a date ("req 2026-12-01"); a numeric-only requisition needs 5+ digits.
 _REQ = re.compile(
     r"(?i:\breq(?:uisition)?(?:\s+id)?)\s*[:#]?\s*([A-Z]{1,4}[-_]?\d{3,10}|\d{5,10})\b(?![-/.:]\d)")
 _REQ_JOB_ID = re.compile(r"(?i:\bjob\s?id)\s*[:#]?\s*(R-\d{4,8})\b")
@@ -177,7 +178,7 @@ def day_start(day: date) -> datetime:
 
 
 def _cells(line: str) -> list[str] | None:
-    """Celdas de una fila markdown; tolera `\\|` escapado. None si no es fila de tabla."""
+    """Cells of a markdown row; tolerates escaped `\\|`. None if it is not a table row."""
     text = line.strip()
     if not text.startswith("|"):
         return None
@@ -207,7 +208,7 @@ def _iso_date(value: str) -> date | None:
 
 
 def _name(value: str, cap: int) -> str | None:
-    """Nombre corto (empresa/puesto): sin markdown, URLs, correos ni caracteres de control; con tope."""
+    """Short name (company/role): no markdown, URLs, emails or control characters; capped."""
     text = _MD_LINK.sub(r"\1", value).replace("**", "").replace("`", "")
     text = _URL_OR_EMAIL.sub(" ", text)
     text = "".join(" " if unicodedata.category(ch).startswith("C") else ch for ch in text)
@@ -232,13 +233,13 @@ def normalize_status(label: str) -> str | None:
     for pattern, status in STATUS_RULES:
         if pattern.search(text):
             return status
-    # "Applied 2026-10-06": la fecha sobra (normalize-statuses.mjs).
+    # "Applied 2026-10-06": the date is dropped (normalize-statuses.mjs).
     stripped = re.sub(r"\s+\d{4}-\d{2}-\d{2}$", "", text)
     return STATUS_ALIASES.get(stripped)
 
 
 def _label(value: str) -> str | None:
-    """Etiqueta original solo si es exactamente un alias del vocabulario (enum cerrado); nunca texto libre."""
+    """Original label only if it is exactly an alias in the vocabulary (closed enum); never free text."""
     text = " ".join(value.replace("**", "").split())
     return text if _LABEL.match(text) and text.lower() in STATUS_ALIASES else None
 
@@ -264,7 +265,7 @@ _SCORE_SENTINELS = _EMPTY_CELLS | {"n/a", "na", "dup", "?", "tbd"}
 
 
 def _aligned(cells: list[str], header: dict[str, int]) -> bool:
-    """Las columnas fijas tienen la forma esperada (o están vacías): la fila no viene corrida."""
+    """The fixed columns have the expected shape (or are empty): the row is not shifted."""
     checks = {
         "score": lambda v: _score(v) is not None or v.replace("**", "").strip().lower() in _SCORE_SENTINELS,
         "status": lambda v: normalize_status(v) is not None or v.strip() == "",
@@ -279,15 +280,15 @@ def _local_minute(instant: datetime) -> datetime:
 
 
 def _own_fact(notes: str, start: int) -> bool:
-    """La cláusula previa a `start` no niega el hecho ("never applied") ni remite a otra fila ("#42")."""
+    """The clause before `start` does not negate the fact ("never applied") or point to another row ("#42")."""
     clause = _CLAUSE_END.split(notes[:start])[-1]
     return not _NEGATED.search(clause) and not _OTHER_ROW.search(clause)
 
 
 def applied_at(notes: str) -> tuple[datetime, bool] | None:
-    """Primera fecha de postulación en las notas ("Applied 2026-12-11 09:13 CST", "Applied 2026-11-28").
+    """First application date in the notes ("Applied 2026-12-11 09:13 CST", "Applied 2026-11-28").
 
-    Devuelve (instante local, trae hora). Sin zona, la hora es local; CST = UTC-6 = America/Mexico_City.
+    Returns (local instant, has time). With no zone, the time is local; CST = UTC-6 = America/Mexico_City.
     """
     for match in _APPLIED.finditer(notes):
         day = _iso_date(match.group(1))
@@ -310,7 +311,7 @@ def applied_at(notes: str) -> tuple[datetime, bool] | None:
 
 
 def rejected_on(notes: str) -> date | None:
-    """Fecha de rechazo solo si la nota la fecha claramente ("2026-12-10 Rechazo", "rejected ... <fecha>")."""
+    """Rejection date only if the note dates it clearly ("2026-12-10 Rechazo", "rejected ... <date>")."""
     days = [
         _iso_date(m.group(1)) for m in _REJECTED_BEFORE.finditer(notes)
         if _own_fact(notes, m.start(1)) and not _APPLIED_TAIL.search(notes[:m.start(1)])
@@ -333,7 +334,7 @@ def job_id(notes: str) -> str | None:
 
 
 def portal(text: str, staged: bool = False) -> str | None:
-    """ATS antes que bolsa de trabajo; dentro de cada clase, la primera mención."""
+    """ATS before job board; within each class, the first mention."""
     best: tuple[bool, int, str] | None = None
     for pid, is_ats, pattern in _STAGED_PORTALS if staged else _NOTES_PORTALS:
         match = pattern.search(text)
@@ -361,7 +362,7 @@ class Row:
 
 @dataclass
 class Staged:
-    """Solo los campos permitidos de un JSON de data/staged."""
+    """Only the allowed fields of a data/staged JSON."""
 
     report: str | None
     company: str | None
@@ -404,7 +405,7 @@ def _key(value: str | None) -> str:
 
 
 def load_staged(directory: Path, counts: Counter) -> list[Staged] | None:
-    """None si no hay carpeta (no se sabe qué está preparado)."""
+    """None if there is no folder (unknown what is staged)."""
     if not directory.is_dir():
         return None
     items = []
@@ -436,13 +437,13 @@ def load_staged(directory: Path, counts: Counter) -> list[Staged] | None:
 
 
 def load_ledger(path: Path, counts: Counter) -> dict[int, list[Transition]]:
-    """Bitácora de career-ops (`status-log.tsv`); opcional. La columna de nota nunca se lee."""
+    """career-ops log (`status-log.tsv`); optional. The note column is never read."""
     if not path.is_file():
         return {}
     ledger: dict[int, list[Transition]] = {}
     with path.open("rb") as handle:
         text = handle.read(MAX_BYTES).decode("utf-8", errors="replace")
-    for line in text.split("\n"):  # igual que el tracker: solo \n separa filas
+    for line in text.split("\n"):  # same as the tracker: only \n separates rows
         parts = line.split("\t")
         if len(parts) < 4 or not _NUM.match(parts[0].strip()):
             if line.strip():
@@ -463,7 +464,7 @@ def parse_tracker(text: str) -> Parsed:
     width = 0
     seen: set[int] = set()
     table_rows = 0
-    for line in text.split("\n"):  # splitlines() también corta en \x0c o \u2028: una nota partiría la fila
+    for line in text.split("\n"):  # splitlines() also splits on \x0c or \u2028: a note would split the row
         cells = _cells(line)
         if cells is None:
             continue
@@ -478,8 +479,8 @@ def parse_tracker(text: str) -> Parsed:
             parsed.counts["malformed"] += 1
             continue
         if len(cells) > width:
-            # Un `|` sin escapar dentro de la última columna (notas) no corre las demás. Si el `|` estaba en
-            # una celda interior (empresa, puesto), las columnas fijas quedan corridas: fila mal formada.
+            # An unescaped `|` inside the last column (notes) does not shift the others. If the `|` was in
+            # an inner cell (company, role), the fixed columns end up shifted: malformed row.
             if header.get("notes") != width - 1:
                 parsed.counts["malformed"] += 1
                 continue
@@ -539,8 +540,8 @@ def _row(cells: list[str], header: dict[str, int]) -> Row | None:
 
 
 def _apply_staged(rows: list[Row], staged: list[Staged] | None, counts: Counter) -> dict[int, Staged]:
-    """Regla: coincide si `reportPath` del JSON = archivo de la columna Report. Sin `reportPath`, si empresa y
-    puesto normalizados coinciden con exactamente una fila. Lo que no se puede decidir queda sin `staged`."""
+    """Rule: it matches if the JSON's `reportPath` = the file in the Report column. Without `reportPath`, if
+    normalized company and role match exactly one row. What cannot be decided is left without `staged`."""
     matched: dict[int, Staged] = {}
     if staged is None:
         return matched
@@ -614,10 +615,10 @@ class CareerOpsAdapter(Adapter):
         return parsed.rows
 
     def _enrich(self, row: Row, item: Staged | None) -> None:
-        """Notas primero; luego los campos estructurados del JSON preparado y la bitácora.
+        """Notes first; then the structured fields of the staged JSON and the log.
 
-        Un "Applied <fecha>" de notas solo cuenta si algo confirma que se postuló: un status de postulado o
-        posterior, una transición a Applied en la bitácora o `appliedAt` en el JSON preparado.
+        An "Applied <date>" from the notes only counts if something confirms the application: a status of
+        applied or later, a transition to Applied in the log, or `appliedAt` in the staged JSON.
         """
         ledger_applied = [t for t in self._ledger.get(row.num, []) if t.to_status == "applied"]
         staged_at = item.applied_at if item else None
@@ -637,7 +638,7 @@ class CareerOpsAdapter(Adapter):
             row.data["applied_source"] = row.applied_source
         if item:
             if item.portal:
-                row.data["portal"] = item.portal  # campo estructurado: gana a la mención en notas
+                row.data["portal"] = item.portal  # structured field: wins over the mention in notes
             if item.requisition and "requisition" not in row.data:
                 row.data["requisition"] = item.requisition
             if item.job_id and "job_id" not in row.data:
@@ -654,11 +655,11 @@ class CareerOpsAdapter(Adapter):
                         provenance)
 
     def _status_date(self, row: Row, previous_ts: datetime | None) -> tuple[datetime, str]:
-        """Mejor fecha conocida del status: notas/JSON preparado > bitácora > tracker > día de la corrida.
+        """Best known date for the status: notes/staged JSON > log > tracker > day of the run.
 
-        Si ya hubo un cambio anterior, una fecha de un día previo describe otra vuelta del status y no cuenta;
-        una del mismo día pero sin hora (medianoche) se sube al `ts` del cambio anterior: el orden por `ts`
-        nunca retrocede.
+        If there was already an earlier change, a date from a previous day describes another round of the
+        status and does not count; one from the same day but with no time (midnight) is moved up to the
+        earlier change's `ts`: the order by `ts` never goes back.
         """
         ts, date_source = self._best_date(row, previous_ts)
         if previous_ts is not None and ts < previous_ts:
@@ -684,7 +685,7 @@ class CareerOpsAdapter(Adapter):
         return day_start(self.today), "observed"
 
     def status_changes(self, latest: dict[int, tuple[int, str, datetime]]) -> list[Event]:
-        """`latest`: # -> (seq, status, ts) del último status_change ya registrado."""
+        """`latest`: # -> (seq, status, ts) of the last status_change already recorded."""
         events = []
         for row in self._rows:
             if row.status is None:
@@ -720,10 +721,10 @@ class CareerOpsAdapter(Adapter):
         if not events:
             return
         extra = {"adapter": SOURCE, "adapter_version": self.version}
-        run_id = getattr(self, "run_id", None)  # si base.Adapter.run llega a exponerlo, es exacto
+        run_id = getattr(self, "run_id", None)  # if base.Adapter.run exposes it, it is exact
         if run_id is None:
-            # base.run registra la corrida en una transacción previa a esta: now() (inicio de esta
-            # transacción) descarta corridas de career_ops que empezaron después y siguen en curso.
+            # base.run records the run in a transaction before this one: now() (start of this
+            # transaction) rules out career_ops runs that started later and are still running.
             run = conn.execute("SELECT run_id FROM adapter_runs WHERE source = %s AND status = 'running' "
                                "AND started_at <= now() ORDER BY started_at DESC LIMIT 1",
                                (SOURCE,)).fetchone()

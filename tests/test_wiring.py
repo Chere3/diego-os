@@ -1,4 +1,4 @@
-"""Cableado de las fuentes nuevas: registro, CLI, vigilante, timeline y herramientas nativas de deuda."""
+"""Wiring of the new sources: registry, CLI, watchdog, timeline and native debt tools."""
 
 from __future__ import annotations
 
@@ -21,9 +21,9 @@ def test_every_registered_source_has_a_row_label_and_window(dsns):
     with db.connect("dos_reader") as conn:
         rows = {r[0] for r in conn.execute("SELECT source FROM sources")}
     for source, adapter_cls in ADAPTERS.items():
-        assert source in rows, source                       # FK de events.source
+        assert source in rows, source                       # FK of events.source
         assert adapter_cls.source == source
-        assert source in cli.DEFAULT_DAYS                   # contrato de `diego-os run`
+        assert source in cli.DEFAULT_DAYS                   # `diego-os run` contract
         assert "days" in inspect.signature(adapter_cls).parameters
     for source in NEW_SOURCES:
         assert source in ADAPTERS and source in watchdog.LABELS
@@ -39,11 +39,11 @@ def test_sync_job_runs_every_new_source():
 
 def _seed_night_and_routine():
     events = [
-        # Noche del 14: se durmió pasada la medianoche → local_date 15, despierta el 15.
+        # Night of the 14th: fell asleep after midnight → local_date 15, wakes up on the 15th.
         Event("bedroom_ops", "rutina", "bedroom_night", "2026-11-14",
               datetime(2026, 11, 15, 6, 30, tzinfo=UTC),
               {"evening": "2026-11-14", "wake_date": "2026-11-15", "bedtime": "2026-11-15T00:30-06:00"}),
-        # Noche del 13 con hora de dormir antes de medianoche: local_date 13, pero despierta el 14.
+        # Night of the 13th with bedtime before midnight: local_date 13, but wakes up on the 14th.
         Event("bedroom_ops", "rutina", "bedroom_night", "2026-11-13",
               datetime(2026, 11, 14, 5, 30, tzinfo=UTC),
               {"evening": "2026-11-13", "wake_date": "2026-11-14", "bedtime": "2026-11-13T23:30-06:00"}),
@@ -62,10 +62,10 @@ def test_timeline_puts_the_bedroom_night_on_the_wake_day(dsns):
     nights14 = [e["source_id"] for e in day14["domains"].get("rutina", [])]
     nights15 = [e["source_id"] for e in day15["domains"].get("rutina", [])]
     assert "2026-11-13" in nights14 and "2026-11-14" in nights15
-    assert "2026-11-14" not in nights14                     # cada noche sale una sola vez: en su día de despertar
+    assert "2026-11-14" not in nights14                     # each night shows up only once: on its wake-up day
     with db.connect("dos_reader") as conn:
         day13 = queries.timeline(conn, date(2026, 11, 13))
-    assert "rutina" not in day13["domains"]                 # durmió el 13 antes de medianoche, despertó el 14
+    assert "rutina" not in day13["domains"]                 # slept on the 13th before midnight, woke up on the 14th
     assert "hogar" in day14["domains"]
 
 
@@ -81,7 +81,7 @@ def test_native_debt_tools(dsns):
     tools = mcp_server.DiegoOSTools(dsns["dos_reader"])
     history = tools.get_debt_history("2026-11-01", "2026-11-03")
     assert len(history["days"]) == 3
-    for d in history["days"]:                                                 # sin foto → null, no cero
+    for d in history["days"]:                                                 # no snapshot → null, not zero
         assert d["has_snapshot"] is False and "total_debt_minor" in d and d["total_debt_minor"] is None
     tools.get_debt_projection(5000)
     tools.get_finance_consistency()
@@ -102,14 +102,14 @@ def test_audit_commands_and_sealed_defaults_are_wired():
             cli.main([command, "--help"])
         assert exc.value.code == 0
     with pytest.raises(SystemExit):
-        cli.main(["audit-read", "x.sealed"])                         # --identity es obligatorio
-    assert config.AGE_BIN == backup.AGE == "/usr/bin/age"            # un solo age para respaldos y bitácoras
-    assert gconfig.DEFAULT_AUDIT.name == "gateway-audit.sealed"      # nunca más .jsonl en claro
-    assert str(config.AUDIT_RECIPIENTS) == os.environ["DIEGO_OS_AUDIT_RECIPIENTS"]   # nunca la llave real en tests
+        cli.main(["audit-read", "x.sealed"])                         # --identity is required
+    assert config.AGE_BIN == backup.AGE == "/usr/bin/age"            # a single age for backups and logs
+    assert gconfig.DEFAULT_AUDIT.name == "gateway-audit.sealed"      # never plaintext .jsonl again
+    assert str(config.AUDIT_RECIPIENTS) == os.environ["DIEGO_OS_AUDIT_RECIPIENTS"]   # never the real key in tests
 
 
 def test_stdio_entry_point_audits_as_stdio(tmp_path, audit_keys):
-    """diego-os-mcp (Hermes por stdio) llama load_gateway() sin argumentos: via = stdio, bitácora sellada."""
+    """diego-os-mcp (Hermes over stdio) calls load_gateway() without arguments: via = stdio, sealed log."""
     from diego_os.gateway import load_gateway
     from tests.test_gateway import AUDIT, stdio_stanza, write_config
 
@@ -132,8 +132,8 @@ def test_native_desk_power_tool_is_wired(dsns):
     doc = tools.get_desk_energy.__doc__ or ""
     assert "echo_wh" in doc and "gap" in doc and "diego-os://docs/desk-energy" in doc
     out = tools.get_desk_energy("2026-11-14", "2026-11-14")
-    assert len(out["rows"]) == 24 and {r["status"] for r in out["rows"]} == {"pending"}  # nunca corrió: no es hueco
-    assert out["totals"]["desk_total_wh"] is None and out["totals"]["hours_ok"] == 0     # sin datos: null, no 0
+    assert len(out["rows"]) == 24 and {r["status"] for r in out["rows"]} == {"pending"}  # never ran: not a gap
+    assert out["totals"]["desk_total_wh"] is None and out["totals"]["hours_ok"] == 0     # no data: null, not 0
     with pytest.raises(queries.BadQuery, match="resolution"):
         tools.get_desk_energy("2026-11-14", resolution="minute")
 
@@ -145,16 +145,16 @@ def test_timeline_and_day_full_leave_out_power_hours(dsns):
         upsert_events(conn, [
             Event("kasa_energy", "hogar", "desk_power_hour", "2026-11-14T04:00-06:00", hour, {"desk_wh": {"Mac": 1}}),
             Event("kasa_energy", "hogar", "desk_power_gap", "a|b", hour, {"desk_wh": {"Mac": 9}}),
-            # Mismo tipo pero de otra fuente: no es del escritorio y sí sale.
+            # Same type but from another source: not the desk's, and it does show up.
             Event("bedroom_ops", "rutina", "desk_power_hour", "x", hour, {"note": 1}),
         ], RunStats(), {"adapter": "test"})
     tools = mcp_server.DiegoOSTools(dsns["dos_reader"])
-    day = tools.get_timeline("2026-11-14")                              # lo mismo que usa get_day_full
+    day = tools.get_timeline("2026-11-14")                              # the same thing get_day_full uses
     assert day["desk_power"] == {"desk_power_hours": 1, "see": "get_desk_energy", "desk_power_gaps": 1}
     assert [e["type"] for e in day["domains"]["hogar"]] == ["energy_day"]
     assert [e["source_id"] for e in day["domains"]["rutina"] if e["type"] == "desk_power_hour"] == ["x"]
 
-# --- charged_at: orden del job, herramienta de cobertura y reporte en seco ------------------------------------
+# --- charged_at: job order, coverage tool and dry report ------------------------------------------------------
 
 def test_sync_job_runs_cuadra_before_diego_money():
     import runpy
@@ -163,14 +163,14 @@ def test_sync_job_runs_cuadra_before_diego_money():
     module = runpy.run_path(str(Path(__file__).parents[1] / "deploy" / "hermes" / "diego_os_sync.py"))
     sources = list(module["SOURCES"])
     assert len(sources) == len(set(sources))
-    if "cuadra" in sources:                     # activa: siempre antes de diego_money
+    if "cuadra" in sources:                     # active: always before diego_money
         assert sources.index("cuadra") < sources.index("diego_money")
-    else:                                       # pendiente (sin libro en zephyr): documentada, nunca olvidada
+    else:                                       # pending (no workbook on zephyr): documented, never forgotten
         assert "cuadra" in module["PENDING_SOURCES"]
 
 
 def _seed_charge_states():
-    """Transacciones ficticias con su charge_match guardado (y una sin él, de antes de v0.3.0)."""
+    """Fake transactions with their stored charge_match (and one without it, from before v0.3.0)."""
     def tx(sid, day, account, match=None):
         data = {"amount_minor": -424242, "currency": "MXN", "description": "SENTINEL-DESC compra",
                 "account_id": account}
@@ -199,7 +199,7 @@ def test_charge_date_coverage_counts_only(dsns):
     tools = mcp_server.DiegoOSTools(dsns["dos_reader"])
     out = tools.get_charged_at_coverage("2026-09-01", "2026-12-31")
     assert out["totals"] == {"total": 6, "matched": 1, "ambiguous": 1, "no_candidate": 0, "not_covered": 2,
-                             "not_evaluated": 2}                 # b borrada; g fuera; e sin charge_match
+                             "not_evaluated": 2}                 # b deleted; g outside; e without charge_match
     assert [(m["month"], m["total"], m["matched"]) for m in out["months"]] == [("2026-09", 1, 1), ("2026-10", 5, 0)]
     assert [(a["account_id"], a["total"]) for a in out["accounts"]] == [("(invalid_id)", 1), ("w1", 1), ("w2", 3),
                                                                         (None, 1)]
@@ -210,7 +210,7 @@ def test_charge_date_coverage_counts_only(dsns):
         with pytest.raises(queries.BadQuery):
             tools.get_charged_at_coverage(*bad)
     assert "get_charged_at_coverage" in mcp_server.TOOL_NAMES
-    assert mcp_server.CLAUDE_TOOL_NAME.fullmatch("get_charged_at_coverage")       # publicable en el remoto
+    assert mcp_server.CLAUDE_TOOL_NAME.fullmatch("get_charged_at_coverage")       # publishable on the remote
     doc = tools.get_charged_at_coverage.__doc__ or ""
     assert "counts" in doc.lower() and "charged_at" in doc and "diego-os://docs/finance" in doc
 
@@ -218,7 +218,7 @@ def test_charge_date_coverage_counts_only(dsns):
 def test_charge_date_coverage_runs_in_a_read_only_session(dsns):
     import psycopg
 
-    conninfo = db.conninfo("dos_reader")                    # el mismo DSN que usan el MCP y el remoto
+    conninfo = db.conninfo("dos_reader")                    # the same DSN the MCP and the remote use
     assert mcp_server.DiegoOSTools(conninfo).get_charged_at_coverage("2026-09-01")["totals"]["total"] == 0
     with psycopg.connect(conninfo) as conn:
         assert conn.execute("SHOW default_transaction_read_only").fetchone()[0] == "on"
@@ -245,13 +245,13 @@ def test_charge_report_is_a_dry_run_with_counts_only(dsns, monkeypatch, capsys):
                      "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert [w["window_days"] for w in report["windows"]] == [3, 7, 14]
-    for w in report["windows"]:      # sin renglones de cuadra: todo not_covered (la cuenta None también)
+    for w in report["windows"]:      # no cuadra rows: all not_covered (the None account too)
         assert [(m["month"], m["total"], m["not_covered"]) for m in w["months"]] == [("2026-09", 1, 1),
                                                                                      ("2026-10", 5, 5)]
     assert cli.main(["charge-report", "--since", "2026-09-01", "--until", "2026-12-31"]) == 0
     text = capsys.readouterr().out
-    assert "ventana ±7 días" in text and "2026-10" in text and "SENTINEL" not in text and "424242" not in text
-    assert set(roles) == {"dos_reader"}                       # nunca el escritor
+    assert "window ±7 days" in text and "2026-10" in text and "SENTINEL" not in text and "424242" not in text
+    assert set(roles) == {"dos_reader"}                       # never the writer
     with real_connect("dos_reader") as conn:
         after = conn.execute("SELECT count(*), max(updated_at), (SELECT count(*) FROM adapter_runs) "
                              "FROM events").fetchone()
@@ -262,16 +262,16 @@ def test_charge_report_is_a_dry_run_with_counts_only(dsns, monkeypatch, capsys):
 
 
 def test_no_native_tool_name_looks_like_a_write():
-    """La regla del gateway (policy.py, sin cambios) también vale para las nativas: "charge" es un verbo de
-    escritura, por eso la cobertura se llama get_charged_at_coverage y no get_charge_date_coverage, y el consumo
-    del escritorio get_desk_energy y no get_desk_power ("power")."""
+    """The gateway's rule (policy.py, unchanged) also applies to the native tools: "charge" is a write
+    verb, which is why the coverage tool is called get_charged_at_coverage and not get_charge_date_coverage, and the
+    desk consumption one get_desk_energy and not get_desk_power ("power")."""
     from diego_os.gateway import policy
 
     for name in mcp_server.TOOL_NAMES:
         assert not policy.looks_like_write(name), name
         assert mcp_server.CLAUDE_TOOL_NAME.fullmatch(name) and "__" not in name
     assert policy.looks_like_write("get_charge_date_coverage")
-    assert policy.looks_like_write("get_desk_power")                   # la regla sigue igual: falla cerrado
+    assert policy.looks_like_write("get_desk_power")                   # the rule stays the same: fails closed
 
 
 def test_uag_native_tool_and_sync_landlock_wiring(dsns):
@@ -291,7 +291,7 @@ def test_uag_native_tool_and_sync_landlock_wiring(dsns):
     assert any("landlock_exec.py" in part for part in cmd)
     assert "443,15432" in cmd and "--scope" in cmd and "--no-dbus" in cmd and "--confine-fs" in cmd
 
-    # Nunca hay namespace `uag` en el gateway ni en el remoto (el token de Canvas no vive ahí).
+    # There is never a `uag` namespace in the gateway or the remote (the Canvas token does not live there).
     assert 'namespace = "uag"' not in (root / "deploy" / "gateway.toml").read_text()
     assert '"uag"' not in (root / "deploy" / "remote.toml").read_text()
 

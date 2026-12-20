@@ -1,8 +1,8 @@
-# Diego OS: atestación de Diego Money cada 6 h (y 5 min después de que arranca el gestor de usuario). La frescura que
-# acepte el gateway (max_age_seconds) debe ser mayor que 6 h + el retraso aleatorio: 8 h sugerido.
-# NO habilitado: ver README.md.
+# Diego OS: Diego Money attestation every 6 h (and 5 min after the user manager starts). The freshness the
+# gateway accepts (max_age_seconds) must be greater than 6 h + the random delay: 8 h suggested.
+# NOT enabled: see README.md.
 [Unit]
-Description=Diego OS: atestación de solo lectura de Diego Money (cada 6 h y al arrancar)
+Description=Diego OS: read-only attestation of Diego Money (every 6 h and at startup)
 Documentation=file:///home/user/proyectos/diego-os/deploy/money-ro/README.md
 
 [Timer]

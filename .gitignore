@@ -6,12 +6,14 @@ __pycache__/
 *.egg-info/
 build/
 dist/
-# Nunca datos ni secretos en el repo
+# Never data or secrets in the repo
 *.sqlite3
 *.db
 *.dump
 *.age
 .env*
 web/node_modules/
+web/dist-mac/
+*.tsbuildinfo
 web/dist/
 node_modules/

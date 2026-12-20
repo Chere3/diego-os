@@ -1,7 +1,7 @@
-"""Configuración del gateway (deploy/gateway.toml, tomllib). Niega por defecto: lo que no está escrito no
-se publica, y cualquier clave desconocida invalida el archivo (mejor apagado que mal configurado).
+"""Gateway configuration (deploy/gateway.toml, tomllib). Deny by default: what is not written is not
+published, and any unknown key invalidates the file (better off than misconfigured).
 
-Ruta: env DIEGO_OS_GATEWAY_CONFIG; vacía o archivo inexistente = gateway apagado (solo herramientas nativas).
+Path: env DIEGO_OS_GATEWAY_CONFIG; empty or missing file = gateway off (native tools only).
 """
 
 from __future__ import annotations
@@ -23,41 +23,44 @@ from .scrub import normalize_key
 ENV_VAR = "DIEGO_OS_GATEWAY_CONFIG"
 DEFAULT_PATH = Path(__file__).resolve().parents[3] / "deploy" / "gateway.toml"
 DEFAULT_CACHE = dos_config.HOME / ".cache" / "diego-os" / "gateway-tools.json"
-# Sellada con age (sealed_log.py): nunca texto plano. Junto a ella vive el candado de smartlife.
+# Sealed with age (sealed_log.py): never plain text.
 DEFAULT_AUDIT = dos_config.HOME / ".local" / "state" / "diego-os" / "gateway-audit.sealed"
 
-# Únicas variables que un hijo stdio puede heredar (nunca OP_*, tokens ni llaves).
+# The only variables a stdio child may inherit (never OP_*, tokens or keys).
 PASSABLE_ENV = frozenset({"HOME", "PATH", "LANG", "LC_ALL", "TZ", "USER", "LOGNAME",
                           "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"})
 NAMESPACE = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
 LOCAL_NAMESPACES = ("kasa", "smartlife")
+# Written by diego-os-smartlife-snapshot.service, inside the LUKS volume; see gateway/smartlife.py.
+DEFAULT_SMARTLIFE_SNAPSHOT = Path("/srv/diego-os/smartlife")
 KASA_TOOLS = ("realtime", "day")
-SMARTLIFE_TOOLS = ("device_states",)
+SMARTLIFE_TOOLS = ("device_states", "day")
 CROSS_TOOLS = ("gateway_status", "get_day_full")
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
-# drop_keys: nombres simples de clave (ver gateway/scrub.py); 3+ caracteres para que la regla de "texto que
-# menciona una clave" no retenga cualquier cosa.
+# drop_keys: simple key names (see gateway/scrub.py); 3+ characters so the "text that
+# mentions a key" rule does not withhold anything at all.
 DROP_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_]{2,63}$")
 MAX_DROP_KEYS = 64
-# argument_rules (gateway/argrules.py): nombres de argumento simples; el tipo, del registro cerrado de argrules.RULES.
+# argument_rules (gateway/argrules.py): simple argument names; the type comes from the closed registry argrules.RULES.
 ARGUMENT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 MAX_ARGUMENT_RULES = 32
-ArgumentRules = tuple[tuple[str, tuple[tuple[str, str], ...]], ...]   # ((herramienta, ((argumento, tipo), …)), …)
+ArgumentRules = tuple[tuple[str, tuple[tuple[str, str], ...]], ...]   # ((tool, ((argument, type), …)), …)
 
 SERVER_KEYS = {"namespace", "label", "enabled", "transport", "url", "bearer_op_ref", "command", "args", "cwd",
                "env", "timeout_seconds", "min_interval_seconds", "tools", "attest_read_only", "attestation",
                "require_attestation", "attestation_max_age_seconds", "drop_keys", "imap_proxy", "attestation_file",
-               "attestation_layers", "argument_rules"}
+               "attestation_layers", "argument_rules", "value_rules"}
+VALUE_RULE_KEYS = {"host_keys", "forbid", "max_length"}
 IMAP_PROXY_KEYS = {"upstream", "ca_file"}
 
 
 class ConfigError(ValueError):
-    """Config inválida. El mensaje nombra la clave, nunca valores de secretos (la config no los tiene)."""
+    """Invalid config. The message names the key, never secret values (the config has none)."""
 
 
 @dataclass(frozen=True)
 class ImapProxyConfig:
-    """imap_proxy = { upstream = "<IP de loopback>:<puerto>", ca_file = "<ruta absoluta>" } (mecanismo "imap-proxy")."""
+    """imap_proxy = { upstream = "<loopback IP>:<port>", ca_file = "<absolute path>" } ("imap-proxy" mechanism)."""
     host: str
     port: int
     ca_file: str
@@ -81,20 +84,24 @@ class ServerConfig:
     env: tuple[str, ...] = ()
     timeout_seconds: float = 20.0
     min_interval_seconds: float = 0.0
-    # Excepción de policy.py para herramientas SIN anotaciones (gateway_status: annotation_override). No atestigua
-    # nada del backend.
+    # policy.py exception for tools WITHOUT annotations (gateway_status: annotation_override). It attests
+    # nothing about the backend.
     attest_read_only: str | None = None
-    # Atestación del backend (gateway/attest.py; gateway_status: attested_read_only). Registro cerrado.
+    # Backend attestation (gateway/attest.py; gateway_status: attested_read_only). Closed registry.
     attestation: tuple[str, ...] = ()
     require_attestation: bool = False
     attestation_max_age_seconds: int = attest.DEFAULT_MAX_AGE_SECONDS
     drop_keys: tuple[str, ...] = ()
-    # Límites de argumentos por herramienta, revisados ANTES de reenviar (gateway/argrules.py). Vacío = se reenvía
-    # como siempre.
+    # value_rules (gateway/scrub.py): rules on the values; any violation withholds the whole result.
+    value_host_keys: tuple[str, ...] = ()
+    value_forbid: tuple[str, ...] = ()
+    value_max_length: int | None = None
+    # Per-tool argument limits, checked BEFORE forwarding (gateway/argrules.py). Empty = forwarded
+    # as always.
     argument_rules: ArgumentRules = ()
-    # Mecanismo "imap-proxy" (solo stdio): el Bridge al que se conecta el PROXY del gateway (el hijo no tiene TCP).
+    # "imap-proxy" mechanism (stdio only): the Bridge the gateway's PROXY connects to (the child has no TCP).
     imap_proxy: ImapProxyConfig | None = None
-    # Mecanismo "external-file" (solo HTTP): el JSON del verificador fuera de banda y las capas que se exigen.
+    # "external-file" mechanism (HTTP only): the out-of-band verifier's JSON and the layers required.
     attestation_file: str | None = None
     attestation_layers: tuple[str, ...] = ()
 
@@ -108,10 +115,11 @@ class KasaConfig:
 
 @dataclass(frozen=True)
 class SmartLifeConfig:
+    """Only reads the snapshot left by `diego-os smartlife-snapshot` (gateway/smartlife.py): the gateway never runs
+    devices.py, which rewrites its token next to the service account's."""
     enabled: bool
-    python: str
-    script: str
-    timeout_seconds: float
+    snapshot_dir: Path
+    max_age_seconds: float
     tools: tuple[str, ...]
 
 
@@ -187,8 +195,8 @@ def _abs_path(where: str, value: Any, *, required: bool = True) -> str | None:
 
 
 def _attestation(where: str, table: Mapping[str, Any]) -> dict[str, Any]:
-    """attestation (lista del registro cerrado de gateway/attest.py), require_attestation (solo con mecanismos) y
-    attestation_max_age_seconds (entero en MAX_AGE_RANGE; solo con mecanismos)."""
+    """attestation (list from the closed registry in gateway/attest.py), require_attestation (only with mechanisms) and
+    attestation_max_age_seconds (integer in MAX_AGE_RANGE; only with mechanisms)."""
     names = _str_list(f"{where}.attestation", table.get("attestation"))
     for name in names:
         if name in attest.PLANNED_MECHANISMS:
@@ -210,8 +218,8 @@ def _attestation(where: str, table: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _imap_proxy(where: str, value: Any, names: tuple[str, ...]) -> ImapProxyConfig | None:
-    """imap_proxy (mecanismo "imap-proxy"): upstream = IP de loopback LITERAL con puerto (IPv6 entre corchetes; nunca
-    un nombre: el proxy no resuelve DNS) y ca_file absoluto. Va junto con "imap-proxy" en attestation, y al revés."""
+    """imap_proxy ("imap-proxy" mechanism): upstream = LITERAL loopback IP with port (IPv6 in brackets; never
+    a name: the proxy does not resolve DNS) and an absolute ca_file. Goes together with "imap-proxy" in attestation, and vice versa."""
     if value is None:
         if "imap-proxy" in names:
             raise ConfigError(f'{where}.attestation: "imap-proxy" needs imap_proxy = {{upstream, ca_file}}')
@@ -240,8 +248,8 @@ def _imap_proxy(where: str, value: Any, names: tuple[str, ...]) -> ImapProxyConf
 
 
 def _external_file(where: str, table: Mapping[str, Any], names: tuple[str, ...]) -> dict[str, Any]:
-    """attestation_file (absoluto) y attestation_layers (subconjunto no vacío, sin repetidos, de las capas que se
-    pueden exigir; binding va siempre): juntos y solo con "external-file" en attestation, y al revés."""
+    """attestation_file (absolute) and attestation_layers (non-empty subset, no duplicates, of the layers that can
+    be required; binding always applies): together and only with "external-file" in attestation, and vice versa."""
     present = [key for key in ("attestation_file", "attestation_layers") if key in table]
     if "external-file" not in names:
         if present:
@@ -291,9 +299,26 @@ def _drop_keys(where: str, value: Any) -> tuple[str, ...]:
     return keys
 
 
+def _value_rules(where: str, value: Any) -> dict[str, Any]:
+    """value_rules = { host_keys = [...], forbid = [...], max_length = n }. All optional; nothing else is accepted."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not value or set(value) - VALUE_RULE_KEYS:
+        raise ConfigError(f"{where} must be a table with only {sorted(VALUE_RULE_KEYS)}")
+    host_keys = _drop_keys(f"{where}.host_keys", value.get("host_keys"))
+    forbid = _str_list(f"{where}.forbid", value.get("forbid"))
+    if len(forbid) > 16 or not all(0 < len(f) <= 32 for f in forbid):
+        raise ConfigError(f"{where}.forbid must be at most 16 non-empty strings of up to 32 characters")
+    max_length = value.get("max_length")
+    if max_length is not None and (isinstance(max_length, bool) or not isinstance(max_length, int)
+                                   or not 16 <= max_length <= 100_000):
+        raise ConfigError(f"{where}.max_length must be an integer between 16 and 100000")
+    return {"value_host_keys": host_keys, "value_forbid": forbid, "value_max_length": max_length}
+
+
 def _argument_rules(where: str, value: Any, tools: tuple[str, ...]) -> ArgumentRules:
-    """argument_rules = { <herramienta> = { <argumento> = "<tipo>[?]" } }: herramienta de `tools`, argumento con nombre
-    simple, tipo del registro cerrado (gateway/argrules.py). Cualquier otra cosa invalida el archivo."""
+    """argument_rules = { <tool> = { <argument> = "<type>[?]" } }: tool from `tools`, argument with a simple
+    name, type from the closed registry (gateway/argrules.py). Anything else invalidates the file."""
     if value is None:
         return ()
     if not isinstance(value, dict) or not value:
@@ -336,6 +361,7 @@ def _server(index: int, table: Any) -> ServerConfig:
         "namespace": namespace, "enabled": _bool(f"{where}.enabled", table.get("enabled")),
         "transport": transport, "tools": tools, "env": env, "attest_read_only": attest,
         "drop_keys": _drop_keys(f"{where}.drop_keys", table.get("drop_keys")),
+        **_value_rules(f"{where}.value_rules", table.get("value_rules")),
         "argument_rules": _argument_rules(f"{where}.argument_rules", table.get("argument_rules"), tools),
         "label": _str(f"{where}.label", table.get("label"), max_len=300) or "",
         "timeout_seconds": _number(f"{where}.timeout_seconds", table.get("timeout_seconds"), 20.0, 1, 120),
@@ -361,7 +387,7 @@ def _server(index: int, table: Any) -> ServerConfig:
             raise ConfigError(f"{where}.{key} is only for http")
     command = _abs_path(f"{where}.command", table.get("command"))
     assert command is not None
-    # Los argumentos son una lista ordenada: una opción repetida es legítima (p. ej. --landlock-rule de setpriv).
+    # The arguments are an ordered list: a repeated option is legitimate (e.g. setpriv's --landlock-rule).
     args = _str_list(f"{where}.args", table.get("args"), unique=False)
     return _validate_attestation(where, ServerConfig(
         **common, command=(command, *args), cwd=_abs_path(f"{where}.cwd", table.get("cwd"), required=False),
@@ -405,13 +431,12 @@ def load(path: Path) -> GatewayConfig:
     smartlife = None
     if "smartlife" in local:
         t = local["smartlife"]
-        _keys("local.smartlife", t, {"enabled", "python", "script", "timeout_seconds", "tools"})
-        python = _abs_path("local.smartlife.python", t.get("python"))
-        script = _abs_path("local.smartlife.script", t.get("script"))
-        assert python is not None and script is not None
+        _keys("local.smartlife", t, {"enabled", "snapshot_dir", "max_age_seconds", "tools"})
+        snapshot_dir = _abs_path("local.smartlife.snapshot_dir", t.get("snapshot_dir"), required=False)
         smartlife = SmartLifeConfig(
-            enabled=_bool("local.smartlife.enabled", t.get("enabled")), python=python, script=script,
-            timeout_seconds=_number("local.smartlife.timeout_seconds", t.get("timeout_seconds"), 40.0, 1, 120),
+            enabled=_bool("local.smartlife.enabled", t.get("enabled")),
+            snapshot_dir=Path(snapshot_dir) if snapshot_dir else DEFAULT_SMARTLIFE_SNAPSHOT,
+            max_age_seconds=_number("local.smartlife.max_age_seconds", t.get("max_age_seconds"), 900.0, 60, 86400),
             tools=_subset("local.smartlife.tools", _str_list("local.smartlife.tools", t.get("tools")),
                           SMARTLIFE_TOOLS))
 
@@ -422,7 +447,7 @@ def load(path: Path) -> GatewayConfig:
         path=path, servers=servers, kasa=kasa, smartlife=smartlife,
         cross_tools=_subset("gateway.cross_tools", _str_list("gateway.cross_tools", cross), CROSS_TOOLS)
         if cross is not None else CROSS_TOOLS,
-        # Hermes espera la conexión 30 s (connect_timeout): el listado debe terminar mucho antes.
+        # Hermes waits 30 s for the connection (connect_timeout): the listing must finish well before that.
         discovery_timeout_seconds=_number("gateway.discovery_timeout_seconds",
                                           gateway.get("discovery_timeout_seconds"), 12.0, 0.5, 25),
         cache_path=Path(cache) if cache else DEFAULT_CACHE,
@@ -432,9 +457,9 @@ def load(path: Path) -> GatewayConfig:
 
 def restrict(cfg: GatewayConfig, *, namespaces: Iterable[str] | None = None, audit_path: Path | str | None = None,
              cache_path: Path | str | None = None) -> GatewayConfig:
-    """Copia de la config con solo los namespaces pedidos (remotos y locales: kasa, smartlife; las herramientas
-    cruzadas no tienen namespace y siguen a cross_tools) y, si se dan, otras rutas de bitácora/caché (absolutas).
-    Un namespace pedido que no está en la config se ignora: niega por defecto."""
+    """Copy of the config with only the requested namespaces (remote and local: kasa, smartlife; the cross
+    tools have no namespace and follow cross_tools) and, if given, other log/cache paths (absolute).
+    A requested namespace that is not in the config is ignored: deny by default."""
     changes: dict[str, object] = {}
     if namespaces is not None:
         if isinstance(namespaces, str) or not all(isinstance(n, str) for n in namespaces):

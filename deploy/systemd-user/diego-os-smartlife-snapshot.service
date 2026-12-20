@@ -1,0 +1,74 @@
+# Diego OS: Smart Life snapshot (`diego-os smartlife-snapshot`). Runs the smartlife project's `devices.py list`,
+# cleans the result (never ids, local keys or IPs; for the camera and gate only the name and online state) and writes
+# /srv/diego-os/smartlife/ (states.json and history/YYYY-MM-DD.jsonl), inside the LUKS volume. The gateway (Hermes and
+# the claude.ai remote) only READS that folder: see src/diego_os/gateway/smartlife.py and docs/diego-os/11-gateway.md.
+#
+# Why separate: devices.py rewrites its renewed token in ~/.config/hermes/smartlife.json (tmp + replace in that
+# folder). This is the ONLY Diego OS process that can write there, and from a sandbox where
+# ~/.config/hermes/credentials (the 1Password service account token) does not exist.
+#
+# Install: cp deploy/systemd-user/diego-os-smartlife-snapshot.{service,timer} ~/.config/systemd/user/
+#          systemctl --user daemon-reload && systemctl --user enable --now diego-os-smartlife-snapshot.timer
+[Unit]
+Description=Diego OS: Smart Life snapshot (read-only from the Tuya cloud)
+Documentation=file:///home/user/proyectos/diego-os/docs/diego-os/11-gateway.md
+# Does not run without the LUKS volume mounted (it never writes the history in plaintext). Diego creates the folder once:
+#   mkdir -m 700 /srv/diego-os/smartlife
+AssertPathIsMountPoint=/srv/diego-os
+AssertPathIsDirectory=/srv/diego-os/smartlife
+
+[Service]
+Type=oneshot
+UMask=0077
+Nice=10
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Network: Landlock + seccomp from the same launcher. TCP connect() only to 443 (Tuya API) and 53 (truncated DNS); no
+# listeners; --scope: no abstract UNIX sockets and no signals outside its domain. UDP stays (DNS).
+ExecStart=/usr/bin/python3 -I /home/user/proyectos/diego-os/deploy/launchers/landlock_exec.py \
+    --connect-tcp 53,443 --bind-tcp none --scope -- \
+    /home/user/proyectos/diego-os/.venv/bin/diego-os smartlife-snapshot
+TimeoutStartSec=120
+
+# --- Filesystem: ALLOW list ---
+ProtectHome=tmpfs
+# From the LUKS volume only its folder (never inbox/ or pgdata/).
+TemporaryFileSystem=/srv/diego-os:ro
+BindPaths=/srv/diego-os/smartlife
+# Presence (presence.py, docs/diego-os/15-presence.md): which device is the geofence flag, and the PUBLIC keys
+# the home/away changes are sealed to (pinned by fingerprint in config.PRESENCE_AUDIT_PINS).
+BindReadOnlyPaths=-%h/.config/diego-os/presence.toml -%h/.config/diego-os/audit-recipients.txt
+# devices.py: tmp + replace of smartlife.json in this folder (that is why the folder and not the file).
+BindPaths=%h/.config/hermes
+InaccessiblePaths=%h/.config/hermes/credentials -%h/.config/hermes/kasa.env.tpl -%h/.config/hermes/smartlife-local.json
+# Diego OS: only venv, src (editable install) and the launcher; never .git, tests or docs. Its base Python. smartlife:
+# code + venv and its base Python (Hermes').
+BindReadOnlyPaths=%h/proyectos/diego-os/.venv %h/proyectos/diego-os/src %h/proyectos/diego-os/deploy/launchers
+BindReadOnlyPaths=%h/.pyenv/versions/3.12.12
+BindReadOnlyPaths=%h/proyectos/smartlife %h/.hermes/tools/python-3.14.7+20260901-linux-x64
+InaccessiblePaths=-/run/tailscale -/run/dbus -/run/ssh-unix-local
+
+CPUQuota=50%
+MemoryMax=300M
+MemorySwapMax=0
+LimitCORE=0
+TasksMax=32
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

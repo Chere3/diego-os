@@ -1,50 +1,50 @@
-"""Servidor de autorización OAuth 2.1 del MCP remoto de Diego OS (protocolo de proveedor de mcp 2.0.0).
+"""OAuth 2.1 authorization server for the Diego OS remote MCP (mcp 2.0.0 provider protocol).
 
-Origen: ~/proyectos/mcp-common/mcp_common/oauth.py (2026-12-13). Copiado, NO importado: Diego OS se mantiene
-autocontenido y con versiones fijadas. Igual que allá:
-- registro dinámico, código de autorización + PKCE (S256, lo verifica el SDK), rotación del refresh token;
-- /authorize solo crea una solicitud PENDIENTE (10 min). Se aprueba en la página del tailnet (consent.py), nunca en
-  el puerto público. El navegador que pidió /authorize recibe la decisión con un token de espera de un solo uso.
+Origin: ~/proyectos/mcp-common/mcp_common/oauth.py (2026-12-13). Copied, NOT imported: Diego OS stays
+self-contained with pinned versions. Same as there:
+- dynamic registration, authorization code + PKCE (S256, verified by the SDK), refresh token rotation;
+- /authorize only creates a PENDING request (10 min). It is approved on the tailnet page (consent.py), never on the
+  public port. The browser that called /authorize receives the decision with a single-use wait token.
 
-Endurecido para Diego OS:
-- Registro: cada redirect_uri debe estar en una lista exacta (producción: los callbacks de claude.ai y claude.com);
-  grant_types ⊆ {authorization_code, refresh_token}, response_types ⊆ {code}, scope ⊆ {diego-os.read} y método de
-  autenticación ∈ {client_secret_post, client_secret_basic, none}. El nombre se recorta a 60 caracteres imprimibles
-  y no se guarda ninguna otra metadata libre (logo, URIs, contactos, software_*). Tope de clientes; al llenarse se
-  desaloja el cliente más viejo sin códigos ni tokens vivos (una solicitud pendiente NO lo protege): uno que nunca
-  recibió tokens, pasados UNPROVEN_CLIENT_TTL (15 min); uno que sí, pasados client_idle_ttl (claude.ai registra un
-  cliente nuevo cada vez que se agrega el conector).
-- /authorize exige resource == resource_url (RFC 8707: el token solo sirve para este MCP), un code_challenge S256
-  bien formado y tiene tope de solicitudes pendientes: MAX_PENDING_PER_CLIENT por cliente (la nueva reemplaza a la
-  más vieja) y max_pending en total.
-- Códigos: un solo uso, 300 s, atados a client_id, redirect_uri, code_challenge y resource. Presentar otra vez un
-  código ya canjeado revoca la concesión que emitió (RFC 6749 §4.1.2) y se audita "oauth.code_reuse".
-- Tokens: access 1 h; refresh 30 días, rotado en cada uso con DETECCIÓN DE REUSO: los hashes de los
-  MAX_ROTATED_PER_GRANT (32) refresh rotados más recientes se guardan mientras viva su concesión (más viejos se
-  descartan: oauth.json no crece sin tope); si alguien presenta uno otra vez, se revoca la concesión completa
-  (todos sus access y refresh) y se audita "oauth.refresh_reuse". El resource vive en el almacén (en mcp 2.0.0
-  RefreshToken no tiene resource). load_access_token revisa expiración (con tope), resource, scope y que el cliente
-  siga registrado. Revocar cualquier token revoca toda su concesión.
-- Almacén: JSON con flock, archivo 0600, directorio 0700 (solo si lo crea), solo hashes SHA-256 de códigos y
-  tokens, poda lo expirado en cada acceso. Sin línea de tiempo de uso: el refresh expira en un múltiplo del día
-  (refresh_bucket), todos los hashes rotados de una concesión comparten UNA expiración (la de la concesión) y el
-  alta de un cliente que ya recibió tokens se guarda por día. Lo único al segundo es el access vivo (≤ 1 h).
-- Auditoría: solo los campos event, client (8 caracteres del id), ref, by y reason. Nunca tokens, códigos, state,
-  code_challenge ni query strings. El hook (el log sellado con age) es obligatorio en producción: si falla, la
-  operación falla (fail closed). Emitir, rotar, aprobar y registrar se sellan DENTRO de la transacción del
-  almacén: si el sello falla no se guarda nada (el código o el refresh siguen sirviendo para reintentar). Una
-  revocación ya escrita no se deshace. Qué eventos se coalescen (los de tráfico sin autenticar) lo decide el hook
-  (remote/server.py, AuditSink), no este módulo.
-- Nada de esto corre en el loop de eventos: los métodos async del SDK corren su cuerpo completo (almacén con flock
-  + sello con age, la transacción entera) en un hilo de trabajo. Los métodos síncronos (list_pending,
-  get_pending, complete_consent, poll_decision, wait_known) bloquean: quien los llame desde async lo hace con
-  anyio.to_thread. Las solicitudes en memoria tienen su propio candado. Orden de candados, siempre el mismo:
-  memoria → flock del almacén → bitácora (nunca al revés: sin interbloqueos, tampoco con la CLI, que solo toma el
-  flock del almacén y luego, ya suelto, el de la bitácora).
+Hardened for Diego OS:
+- Registration: every redirect_uri must be in an exact list (production: the claude.ai and claude.com callbacks);
+  grant_types ⊆ {authorization_code, refresh_token}, response_types ⊆ {code}, scope ⊆ {diego-os.read} and auth
+  method ∈ {client_secret_post, client_secret_basic, none}. The name is cut to 60 printable characters and no other
+  free-form metadata is stored (logo, URIs, contacts, software_*). Client cap; when full, the oldest client without
+  live codes or tokens is evicted (a pending request does NOT protect it): one that never received tokens, after
+  UNPROVEN_CLIENT_TTL (15 min); one that did, after client_idle_ttl (claude.ai registers a new client every time the
+  connector is added).
+- /authorize requires resource == resource_url (RFC 8707: the token only works for this MCP), a well-formed S256
+  code_challenge, and caps pending requests: MAX_PENDING_PER_CLIENT per client (the new one replaces the oldest)
+  and max_pending in total.
+- Codes: single use, 300 s, bound to client_id, redirect_uri, code_challenge and resource. Presenting an already
+  redeemed code again revokes the grant it issued (RFC 6749 §4.1.2) and "oauth.code_reuse" is audited.
+- Tokens: access 1 h; refresh 30 days, rotated on every use with REUSE DETECTION: the hashes of the
+  MAX_ROTATED_PER_GRANT (32) most recently rotated refresh tokens are kept while their grant lives (older ones are
+  dropped: oauth.json does not grow without bound); if someone presents one again, the whole grant is revoked
+  (all its access and refresh tokens) and "oauth.refresh_reuse" is audited. The resource lives in the store (in
+  mcp 2.0.0 RefreshToken has no resource). load_access_token checks expiry (with a cap), resource, scope and that
+  the client is still registered. Revoking any token revokes its whole grant.
+- Store: JSON with flock, file 0600, directory 0700 (only if it creates it), only SHA-256 hashes of codes and
+  tokens, prunes what expired on every access. No usage timeline: the refresh expires on a multiple of a day
+  (refresh_bucket), all rotated hashes of a grant share ONE expiry (the grant's) and the creation time of a client
+  that already received tokens is stored per day. The only thing stored to the second is the live access token
+  (<= 1 h).
+- Audit: only the fields event, client (8 characters of the id), ref, by and reason. Never tokens, codes, state,
+  code_challenge or query strings. The hook (the age-sealed log) is required in production: if it fails, the
+  operation fails (fail closed). Issuing, rotating, approving and registering are sealed INSIDE the store
+  transaction: if the seal fails nothing is saved (the code or the refresh still work for a retry). A revocation
+  already written is not undone. Which events get coalesced (those from unauthenticated traffic) is decided by the
+  hook (remote/server.py, AuditSink), not by this module.
+- None of this runs on the event loop: the SDK's async methods run their whole body (flock store + age seal, the
+  entire transaction) in a worker thread. The sync methods (list_pending, get_pending, complete_consent,
+  poll_decision, wait_known) block: callers from async code use anyio.to_thread. In-memory requests have their own
+  lock. Lock order, always the same: memory -> store flock -> audit log (never the other way: no deadlocks, not
+  even with the CLI, which only takes the store flock and then, once released, the audit log's).
 
-Lo único que el almacén guarda en claro es el client_secret: el ClientAuthenticator de mcp 2.0.0 lo compara contra
-el registro del cliente y no hay forma de que compare un hash. Sin un refresh vigente ni una aprobación de Diego,
-ese secreto no da acceso a nada.
+The only thing the store keeps in the clear is the client_secret: mcp 2.0.0's ClientAuthenticator compares it
+against the client record and there is no way to make it compare a hash. Without a valid refresh or an approval
+from Diego, that secret gives access to nothing.
 """
 
 from __future__ import annotations
@@ -80,7 +80,7 @@ from mcp.server.auth.provider import (
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
 SCOPE = "diego-os.read"
-# Los únicos callbacks de producción. claude.ai registra el cliente con este redirect_uri exacto.
+# The only production callbacks. claude.ai registers the client with this exact redirect_uri.
 CLAUDE_REDIRECT_URIS = ("https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback")
 GRANT_TYPES = frozenset({"authorization_code", "refresh_token"})
 RESPONSE_TYPES = frozenset({"code"})
@@ -93,24 +93,24 @@ STATE_MAX = 512
 WAIT_MAX = 64
 DAY = 86400
 MAX_PENDING_PER_CLIENT = 2
-MAX_ROTATED_PER_GRANT = 32  # hashes de refresh rotados que se guardan por concesión (los más recientes)
-UNPROVEN_CLIENT_TTL = 900  # un cliente que nunca recibió tokens se puede desalojar a los 15 min
+MAX_ROTATED_PER_GRANT = 32  # rotated refresh hashes kept per grant (the most recent ones)
+UNPROVEN_CLIENT_TTL = 900  # a client that never received tokens can be evicted after 15 min
 _REF = re.compile(r"[0-9A-F]{6}")
-# Metadata libre del registro (RFC 7591) que NO se guarda ni se devuelve.
+# Free-form registration metadata (RFC 7591) that is NOT stored or returned.
 DROPPED_METADATA = ("client_uri", "logo_uri", "contacts", "tos_uri", "policy_uri", "jwks_uri", "jwks", "software_id",
                     "software_version", "application_type")
-_CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}")  # base64url(SHA-256) sin relleno: siempre 43 caracteres
+_CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}")  # base64url(SHA-256) without padding: always 43 characters
 _SECTIONS = ("clients", "codes", "spent_codes", "access", "refresh", "rotated")
 _EXPIRING = ("codes", "spent_codes", "access", "refresh", "rotated")
 
 
 def h(value: str) -> str:
-    """SHA-256 en hex. Los tokens y códigos tienen ≥256 bits de azar: el hash no se puede invertir."""
+    """SHA-256 in hex. Tokens and codes have >=256 bits of randomness: the hash cannot be inverted."""
     return hashlib.sha256(value.encode()).hexdigest()
 
 
 def clean_name(value: str | None, limit: int = NAME_MAX) -> str | None:
-    """Nombre del cliente para mostrarlo: solo caracteres imprimibles, espacios colapsados, máximo `limit`."""
+    """Client name for display: printable characters only, collapsed spaces, at most `limit`."""
     if not value:
         return None
     text = "".join(ch if ch.isprintable() else " " for ch in str(value))
@@ -119,7 +119,7 @@ def clean_name(value: str | None, limit: int = NAME_MAX) -> str | None:
 
 
 def _ceil(value: float, bucket: int) -> int:
-    """Hacia arriba al siguiente múltiplo de bucket (expiraciones gruesas: no delatan cuándo se emitió)."""
+    """Up to the next multiple of bucket (coarse expiries: they do not reveal when something was issued)."""
     return int(-(-int(value) // bucket) * bucket)
 
 
@@ -128,13 +128,13 @@ def valid_ref(ref: str | None) -> bool:
 
 
 async def off_loop[T](fn: Callable[..., T], *args: Any) -> T:
-    """Corre fn en un hilo de trabajo: el almacén usa flock y los eventos se sellan con age (un subproceso); nada
-    de eso puede bloquear el loop. Si la petición se cancela, el hilo termina igual (la transacción queda entera)."""
+    """Runs fn in a worker thread: the store uses flock and events are sealed with age (a subprocess); none of
+    that may block the loop. If the request is cancelled, the thread still finishes (the transaction stays whole)."""
     return await anyio.to_thread.run_sync(partial(fn, *args))
 
 
 def _drop_grant(d: dict, grant: str | None) -> int:
-    """Borra todos los access y refresh de una concesión. Devuelve cuántos borró."""
+    """Deletes every access and refresh token of a grant. Returns how many it deleted."""
     if not grant:
         return 0
     removed = 0
@@ -146,10 +146,10 @@ def _drop_grant(d: dict, grant: str | None) -> int:
 
 
 class Store:
-    """Almacén JSON con flock. Se relee en cada acceso para que la CLI pueda revocar con el servicio corriendo.
+    """JSON store with flock. Re-read on every access so the CLI can revoke while the service is running.
 
-    Secciones: clients (registro saneado), codes / access / refresh (por hash), spent_codes y rotated (hashes de
-    códigos canjeados y refresh rotados, para detectar reuso hasta su expiración original).
+    Sections: clients (sanitized registration), codes / access / refresh (by hash), spent_codes and rotated (hashes
+    of redeemed codes and rotated refresh tokens, to detect reuse until their original expiry).
     """
 
     def __init__(self, path: Path | str, clock: Callable[[], float] = time.time):
@@ -159,9 +159,9 @@ class Store:
         try:
             parent.mkdir(mode=0o700, parents=True)
         except FileExistsError:
-            pass  # directorio existente: no se le cambian permisos
+            pass  # existing directory: its permissions are left alone
         else:
-            os.chmod(parent, 0o700)  # mkdir respeta el umask; se fija explícito solo al crearlo
+            os.chmod(parent, 0o700)  # mkdir honors the umask; set explicitly only when creating it
         self.lock_path = self.path.with_name(self.path.name + ".lock")
         self.tmp_path = self.path.with_name(self.path.name + ".tmp")
 
@@ -186,7 +186,7 @@ class Store:
             try:
                 data = json.loads(raw)
             except ValueError:
-                data = {}  # corrupto: se trata como vacío; todas las sesiones mueren (falla segura)
+                data = {}  # corrupt: treated as empty; every session dies (fails safe)
         return self._pruned(data if isinstance(data, dict) else {})
 
     def _pruned(self, data: dict) -> dict:
@@ -194,7 +194,7 @@ class Store:
             if not isinstance(data.get(key), dict):
                 data[key] = {}
         now = self.clock()
-        for key in _EXPIRING:  # sin expires_at válido también se descarta
+        for key in _EXPIRING:  # entries without a valid expires_at are dropped too
             data[key] = {k: v for k, v in data[key].items()
                          if isinstance(v, dict) and isinstance(v.get("expires_at"), int | float)
                          and v["expires_at"] > now}
@@ -213,27 +213,27 @@ class Store:
 
     @contextmanager
     def edit(self) -> Iterator[dict]:
-        """Lectura-modificación-escritura bajo candado exclusivo. Si el bloque lanza excepción, NO se guarda nada."""
+        """Read-modify-write under an exclusive lock. If the block raises, NOTHING is saved."""
         with self._locked(exclusive=True):
             data = self._load()
             yield data
             self._save(data)
 
     def read(self) -> dict:
-        """Copia podada bajo candado compartido; no escribe (load_access_token corre en cada llamada al MCP)."""
+        """Pruned copy under a shared lock; does not write (load_access_token runs on every MCP call)."""
         with self._locked(exclusive=False):
             return self._load()
 
-    # ----- ayudas para la CLI (no exponen secretos)
+    # ----- CLI helpers (they expose no secrets)
     def revoke_all(self) -> dict[str, int]:
-        """Borra todos los códigos y tokens (no los clientes). Los hashes rotados se quedan para detectar reuso."""
+        """Deletes every code and token (not the clients). Rotated hashes stay to detect reuse."""
         with self.edit() as d:
             counts = {k: len(d[k]) for k in ("codes", "access", "refresh")}
             d["codes"], d["spent_codes"], d["access"], d["refresh"] = {}, {}, {}, {}
         return counts
 
     def list_clients(self) -> list[dict]:
-        """Clientes registrados: prefijo del id, nombre, hosts de redirect, alta (UTC) y concesiones vivas."""
+        """Registered clients: id prefix, name, redirect hosts, creation time (UTC) and live grants."""
         d = self.read()
         out = []
         for cid, rec in sorted(d["clients"].items(), key=lambda kv: kv[1].get("created_at", 0)):
@@ -247,9 +247,9 @@ class Store:
         return out
 
     def delete_client(self, client_id: str) -> dict | None:
-        """Borra un cliente (id completo o prefijo único de ≥8 caracteres) y revoca sus concesiones y códigos.
+        """Deletes a client (full id or unique prefix of >=8 characters) and revokes its grants and codes.
 
-        Devuelve {"client": prefijo, "grants": n}, o None si no existe. ValueError si el prefijo es ambiguo.
+        Returns {"client": prefix, "grants": n}, or None if it does not exist. ValueError if the prefix is ambiguous.
         """
         client_id = (client_id or "").strip()
         with self.edit() as d:
@@ -262,7 +262,7 @@ class Store:
             if not matches:
                 return None
             if len(matches) > 1:
-                raise ValueError("prefijo ambiguo: usa más caracteres del id")
+                raise ValueError("ambiguous prefix: use more characters of the id")
             cid = matches[0]
             del d["clients"][cid]
             grants = {v.get("grant") for key in ("access", "refresh") for v in d[key].values()
@@ -273,7 +273,7 @@ class Store:
 
 
 class OAuthProvider:
-    """Implementa OAuthAuthorizationServerProvider de mcp 2.0.0 para el conector de claude.ai."""
+    """Implements mcp 2.0.0's OAuthAuthorizationServerProvider for the claude.ai connector."""
 
     def __init__(self, store: Store, public_url: str, *, resource_url: str | None = None, scope: str = SCOPE,
                  allowed_redirect_uris: Iterable[str] = CLAUDE_REDIRECT_URIS, access_ttl: int = 3600,
@@ -288,38 +288,38 @@ class OAuthProvider:
         for url in (self.public_url, self.resource_url, *self.allowed_redirect_uris):
             parts = urlsplit(url)
             if parts.scheme != "https" or not parts.netloc or parts.query or parts.fragment:
-                raise ValueError("public_url, resource_url y redirect_uris deben ser https, sin query ni fragmento")
+                raise ValueError("public_url, resource_url and redirect_uris must be https, without query or fragment")
         if not self.allowed_redirect_uris:
-            raise ValueError("allowed_redirect_uris no puede estar vacía")
+            raise ValueError("allowed_redirect_uris cannot be empty")
         if not scope or " " in scope:
-            raise ValueError("scope debe ser un solo valor")
+            raise ValueError("scope must be a single value")
         self.access_ttl, self.refresh_ttl, self.pending_ttl = int(access_ttl), int(refresh_ttl), int(pending_ttl)
         self.max_clients, self.max_pending, self.client_idle_ttl = int(max_clients), int(max_pending), client_idle_ttl
-        # Granularidad de la expiración del refresh (y de los rotados): un día con los 30 días de producción; con
-        # vidas cortas (pruebas, configs raras) una hora, para no estirarlas de más.
+        # Granularity of the refresh expiry (and of the rotated ones): one day with production's 30 days; with short
+        # lifetimes (tests, unusual configs) one hour, so they are not stretched too much.
         self.refresh_bucket = DAY if self.refresh_ttl >= 7 * DAY else 3600
         self.clock = clock
         self._audit_hook = audit or (lambda **_: None)
-        # Transacciones de consentimiento en memoria (expiran a los pending_ttl s).
+        # In-memory consent transactions (expire after pending_ttl s).
         self.pending: dict[str, dict] = {}
-        # Decisiones esperando a que las recoja la página /pending del navegador que pidió, por h(token de espera).
-        # Un solo uso: se sacan en la primera lectura; expiran con el código (300 s).
+        # Decisions waiting to be picked up by the /pending page of the requesting browser, by h(wait token).
+        # Single use: removed on the first read; they expire with the code (300 s).
         self.results: dict[str, dict] = {}
-        # pending y results se tocan desde varios hilos de trabajo. Nunca se toma estando dentro del flock del
-        # almacén (orden: memoria → almacén → bitácora).
+        # pending and results are touched from several worker threads. Never taken while inside the store flock
+        # (order: memory -> store -> audit log).
         self._mem = threading.RLock()
-        self._seq = itertools.count()  # orden de llegada (con el reloj de prueba, expires_at empata)
+        self._seq = itertools.count()  # arrival order (with the test clock, expires_at ties)
 
-    # ----- auditoría
+    # ----- audit
     def audit_event(self, event: str, client_id: str | None = None, *, ref: str | None = None,
                     by: str | None = None, reason: str | None = None) -> None:
-        """Único punto de salida a la auditoría: solo campos permitidos y el id del cliente recortado a 8.
-        Bloquea (sella con age): llamar desde un hilo de trabajo."""
+        """Single exit point to the audit log: only allowed fields and the client id cut to 8.
+        Blocks (seals with age): call from a worker thread."""
         fields = {"event": event, "client": client_id[:8] if client_id else None, "ref": ref, "by": by,
                   "reason": reason}
         self._audit_hook(**{k: v for k, v in fields.items() if v is not None})
 
-    # ----- solicitudes pendientes (memoria)
+    # ----- pending requests (memory)
     def _prune(self) -> None:
         with self._mem:
             now = self.clock()
@@ -335,8 +335,8 @@ class OAuthProvider:
                 self.pending.pop(k, None)
 
     def wait_known(self, wait: str) -> bool:
-        """¿Es un token de espera vivo (pendiente o con decisión por recoger)? Sin efectos (lo usa el límite de
-        /pending para darle a cada navegador que espera su propia ventana)."""
+        """Is this a live wait token (pending, or with a decision to pick up)? No side effects (the /pending limit
+        uses it to give every waiting browser its own window)."""
         if not wait or len(wait) > WAIT_MAX:
             return False
         key, now = h(wait), self.clock()
@@ -357,7 +357,7 @@ class OAuthProvider:
             self._prune()
             return self.pending.get(txn) if txn else None
 
-    # ----- clientes
+    # ----- clients
     def _client_record(self, client_id: str) -> dict | None:
         return self.store.read()["clients"].get(client_id)
 
@@ -366,7 +366,7 @@ class OAuthProvider:
         return OAuthClientInformationFull.model_validate(rec["info"]) if rec else None
 
     def _vet_client(self, c: OAuthClientInformationFull) -> dict:
-        """Valida el registro contra las listas permitidas y devuelve solo lo que se guarda."""
+        """Validates the registration against the allowlists and returns only what gets stored."""
         uris = list(dict.fromkeys(str(u) for u in (c.redirect_uris or [])))
         if not uris or any(u not in self.allowed_redirect_uris for u in uris):
             raise RegistrationError("invalid_redirect_uri", "redirect_uri is not allowed by this server")
@@ -394,13 +394,13 @@ class OAuthProvider:
                 "token_endpoint_auth_method": method, "client_name": clean_name(c.client_name)}
 
     def _evict_idle(self, d: dict, now: float) -> str | None:
-        """Con el tope lleno, desaloja el cliente más viejo sin códigos ni tokens vivos. Una solicitud pendiente no
-        protege (si protegiera, diez clientes con una pendiente cada uno llenarían el tope para siempre): un cliente
-        que nunca recibió tokens se puede desalojar a los UNPROVEN_CLIENT_TTL; uno que sí, a los client_idle_ttl."""
+        """With the cap full, evicts the oldest client without live codes or tokens. A pending request does not
+        protect it (if it did, ten clients with one pending request each would fill the cap forever): a client that
+        never received tokens can be evicted after UNPROVEN_CLIENT_TTL; one that did, after client_idle_ttl."""
         busy = {v.get("client_id") for key in ("codes", "access", "refresh") for v in d[key].values()}
         idle = []
         for cid, rec in d["clients"].items():
-            # El alta de un cliente con concesión se guarda por día (redondeada hacia abajo): un día más de margen.
+            # A granted client's creation time is stored per day (rounded down): one extra day of margin.
             ttl = (self.client_idle_ttl + DAY if rec.get("granted")
                    else min(self.client_idle_ttl, UNPROVEN_CLIENT_TTL))
             if cid not in busy and rec.get("created_at", 0) <= now - ttl:
@@ -412,11 +412,11 @@ class OAuthProvider:
         return cid
 
     def _register(self, info: dict) -> str | None:
-        """Alta (en un hilo). Devuelve el motivo de rechazo o None."""
+        """Registration (in a thread). Returns the refusal reason or None."""
         now = self.clock()
         evicted, refusal = None, None
-        # Los errores del SDK son dataclasses congeladas: lanzarlos dentro de un @contextmanager truena
-        # (contextlib les asigna __traceback__). Se decide aquí y se lanza en register_client.
+        # The SDK's errors are frozen dataclasses: raising them inside a @contextmanager blows up (contextlib
+        # assigns __traceback__ to them). The decision is made here and raised in register_client.
         with self.store.edit() as d:
             if info["client_id"] in d["clients"]:
                 refusal = "duplicate"
@@ -427,7 +427,7 @@ class OAuthProvider:
                     refusal = "full"
                 else:
                     d["clients"][info["client_id"]] = {"info": info, "created_at": int(now)}
-                    # Sellado DENTRO de la transacción: si falla, ni el alta ni el desalojo se guardan.
+                    # Sealed INSIDE the transaction: if it fails, neither the registration nor the eviction is saved.
                     if evicted:
                         self.audit_event("oauth.client_evicted", evicted, reason="idle")
                     self.audit_event("oauth.register", info["client_id"])
@@ -443,17 +443,17 @@ class OAuthProvider:
         if refusal:
             raise RegistrationError("invalid_client_metadata", "too many registered clients" if refusal == "full"
                                     else "client_id already registered")
-        # La respuesta del registro (RFC 7591 §3.2.1) refleja lo que de verdad se guardó.
+        # The registration response (RFC 7591 §3.2.1) reflects what was actually stored.
         for field in DROPPED_METADATA:
             setattr(client_info, field, None)
         client_info.client_name = info["client_name"]
         client_info.scope = self.scope
         client_info.token_endpoint_auth_method = info["token_endpoint_auth_method"]
 
-    # ----- autorización (redirige a la página de espera; se aprueba en el tailnet)
+    # ----- authorization (redirects to the wait page; approval happens on the tailnet)
     def _authorize(self, client: OAuthClientInformationFull,
                    params: AuthorizationParams) -> tuple[str | None, tuple[str, str] | None]:
-        """(url, None) o (None, (error, descripción)). En un hilo: audita (sella)."""
+        """(url, None) or (None, (error, description)). In a thread: audits (seals)."""
         with self._mem:
             self._prune()
             if params.resource != self.resource_url:
@@ -469,8 +469,8 @@ class OAuthProvider:
             if not _CHALLENGE.fullmatch(params.code_challenge or "") or len(params.state or "") > STATE_MAX:
                 self.audit_event("oauth.authorize_rejected", client.client_id, reason="malformed")
                 return None, ("invalid_request", "malformed code_challenge or state")
-            # Por cliente: la nueva reemplaza a la más vieja (claude.ai reintenta; un atacante no llena el tope
-            # global con un solo cliente).
+            # Per client: the new one replaces the oldest (claude.ai retries; an attacker cannot fill the global cap
+            # with a single client).
             mine = sorted((v.get("seq", 0), k) for k, v in self.pending.items() if v["client_id"] == client.client_id)
             while len(mine) >= MAX_PENDING_PER_CLIENT:
                 old = self.pending.pop(mine.pop(0)[1])
@@ -479,13 +479,13 @@ class OAuthProvider:
                 self.audit_event("oauth.authorize_rejected", client.client_id, reason="pending_full")
                 return None, ("temporarily_unavailable", "too many pending requests, try again later")
             txn = secrets.token_urlsafe(24)
-            # Código corto: lo muestra SOLO la página /pending del navegador que pidió; Diego lo escribe en la
-            # página de aprobación (que no lo muestra).
+            # Short code: shown ONLY by the /pending page of the requesting browser; Diego types it on the approval
+            # page (which does not show it).
             ref = secrets.token_hex(3).upper()
-            # wait: impredecible, solo lo conoce el navegador que pasó por /authorize. El puerto público lo saca de
-            # la redirección y lo pone en una cookie HttpOnly de ese navegador (consent.WaitCookie): un enlace
-            # /pending reenviado no lo trae, así que en otro navegador no muestra nada (410). Es el único lugar
-            # donde se entrega la decisión (la redirección con el código).
+            # wait: unpredictable, only the browser that went through /authorize knows it. The public port takes it
+            # out of the redirect and puts it in an HttpOnly cookie of that browser (consent.WaitCookie): a forwarded
+            # /pending link does not carry it, so another browser shows nothing (410). It is the only place where the
+            # decision is delivered (the redirect with the code).
             wait = secrets.token_urlsafe(24)
             now = self.clock()
             self.pending[txn] = {"client_id": client.client_id, "client_name": clean_name(client.client_name) or "",
@@ -496,16 +496,16 @@ class OAuthProvider:
         return f"{self.public_url}/pending?ref={ref}&w={wait}", None
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
-        """Crea SOLO una solicitud pendiente. La aprobación ocurre en el puerto aparte del tailnet."""
+        """Creates ONLY a pending request. Approval happens on the separate tailnet port."""
         url, error = await off_loop(self._authorize, client, params)
         if error is not None:
             raise AuthorizeError(*error)  # type: ignore[arg-type]
         return url or ""
 
     def poll_decision(self, wait: str, ref: str | None = None) -> tuple[str, dict | None]:
-        """Para la página pública /pending: ("done", {"url", "ref"}) una sola vez, ("pending", {"ref",
-        "expires_at"}) mientras no se decide, ("gone", None) si el token no existe, expiró, ya se entregó o no es
-        de la solicitud `ref` (si se da)."""
+        """For the public /pending page: ("done", {"url", "ref"}) once, ("pending", {"ref", "expires_at"}) while
+        undecided, ("gone", None) if the token does not exist, expired, was already delivered or does not belong to
+        request `ref` (when given)."""
         with self._mem:
             self._prune()
             if not wait or len(wait) > WAIT_MAX:
@@ -525,8 +525,8 @@ class OAuthProvider:
             return "gone", None
 
     def complete_consent(self, txn: str, csrf: str, approve: bool, approved_by: str | None = None) -> str:
-        """Aplica la decisión de Diego. PermissionError("invalid_or_expired" | "client_gone") si no procede.
-        Bloquea (almacén + sello): llamar desde un hilo de trabajo."""
+        """Applies Diego's decision. PermissionError("invalid_or_expired" | "client_gone") if it cannot proceed.
+        Blocks (store + seal): call from a worker thread."""
         with self._mem:
             self._prune()
             p = self.pending.get(txn) if txn else None
@@ -551,7 +551,7 @@ class OAuthProvider:
                     "explicit": params.redirect_uri_provided_explicitly, "resource": params.resource,
                     "expires_at": now + CODE_TTL,
                 }
-                # Fail closed y dentro de la transacción: si no se sella, el código ni se guarda ni se entrega.
+                # Fail closed and inside the transaction: if it is not sealed, the code is neither stored nor delivered.
                 self.audit_event("oauth.consent_approved", p["client_id"], ref=p["ref"], by=approved_by)
         if gone:
             self.audit_event("oauth.consent_refused", p["client_id"], ref=p["ref"], reason="client_gone")
@@ -561,7 +561,7 @@ class OAuthProvider:
             self.results[p["wait_h"]] = {"url": url, "ref": p["ref"], "expires_at": now + CODE_TTL}
         return url
 
-    # ----- códigos
+    # ----- codes
     def _load_code(self, client_id: str, authorization_code: str) -> dict | None:
         key = h(authorization_code)
         d = self.store.read()
@@ -592,11 +592,11 @@ class OAuthProvider:
         refresh = None
         if with_refresh:
             refresh = secrets.token_urlsafe(48)
-            # Expiración gruesa: el almacén no guarda a qué hora se refrescó.
+            # Coarse expiry: the store does not keep the time of the refresh.
             d["refresh"][h(refresh)] = {**base, "expires_at": _ceil(now + self.refresh_ttl, self.refresh_bucket)}
         rec = d["clients"].get(client_id)
         if rec is not None and not rec.get("granted"):
-            # Ya recibió tokens: su alta se guarda por día (sin hora) y deja de ser desalojable a los 15 min.
+            # It received tokens: its creation time is stored per day (no time of day) and it is no longer evictable at 15 min.
             rec["granted"] = True
             rec["created_at"] = int(rec.get("created_at", now)) // DAY * DAY
         return OAuthToken(access_token=access, expires_in=self.access_ttl, refresh_token=refresh,
@@ -608,7 +608,7 @@ class OAuthProvider:
         now = self.clock()
         tok = None
         with self.store.edit() as d:
-            r = d["codes"].pop(key, None)  # un solo uso: se quema aunque no coincida lo demás
+            r = d["codes"].pop(key, None)  # single use: burned even if the rest does not match
             if (r is not None and r["client_id"] == client.client_id == authorization_code.client_id
                     and r["redirect_uri"] == str(authorization_code.redirect_uri)
                     and r["code_challenge"] == authorization_code.code_challenge
@@ -617,8 +617,8 @@ class OAuthProvider:
                 d["spent_codes"][key] = {"grant": grant, "client_id": r["client_id"], "expires_at": r["expires_at"]}
                 tok = self._issue(d, r["client_id"], r["scopes"], grant,
                                   with_refresh="refresh_token" in (client.grant_types or []))
-                # Sellado ANTES de guardar: si falla (AuditUnavailable), la transacción no se guarda y el código
-                # sigue sirviendo para el reintento (si no, el reintento parecería un reuso y revocaría todo).
+                # Sealed BEFORE saving: if it fails (AuditUnavailable), the transaction is not saved and the code
+                # still works for the retry (otherwise the retry would look like reuse and revoke everything).
                 self.audit_event("oauth.token_issued", client.client_id)
         return tok
 
@@ -629,9 +629,9 @@ class OAuthProvider:
             raise TokenError("invalid_grant", "authorization code is invalid, expired or already used")
         return tok
 
-    # ----- refresh con rotación y detección de reuso
+    # ----- refresh with rotation and reuse detection
     def _revoke_reused(self, key: str, section: str, event: str) -> None:
-        """Un código canjeado o un refresh rotado volvió a aparecer: alguien más lo tiene. Muere la concesión."""
+        """A redeemed code or a rotated refresh showed up again: someone else has it. The grant dies."""
         with self.store.edit() as d:
             rec = d[section].get(key)
             if rec:
@@ -670,7 +670,7 @@ class OAuthProvider:
         with self.store.edit() as d:
             old = d["refresh"].get(key)
             if old is None:
-                reused = d["rotated"].get(key)  # carrera o robo: dos usos del mismo refresh
+                reused = d["rotated"].get(key)  # race or theft: two uses of the same refresh
                 if reused:
                     _drop_grant(d, reused.get("grant"))
             elif (old["client_id"] != client.client_id or old["expires_at"] <= now
@@ -681,12 +681,12 @@ class OAuthProvider:
             else:
                 grant = old["grant"]
                 del d["refresh"][key]
-                # Los access anteriores de la concesión mueren con la rotación.
+                # The grant's previous access tokens die with the rotation.
                 d["access"] = {k: v for k, v in d["access"].items() if v.get("grant") != grant}
                 tok = self._issue(d, old["client_id"], list(scopes or old["scopes"]), grant, with_refresh=True)
-                # Los hashes rotados viven lo que viva la concesión y comparten UNA expiración (la del refresh
-                # nuevo): el almacén no guarda a qué hora fue cada rotación. Solo los MAX_ROTATED_PER_GRANT más
-                # recientes (el orden de inserción del JSON): oauth.json no crece sin tope.
+                # Rotated hashes live as long as the grant and share ONE expiry (the new refresh's): the store does
+                # not keep the time of each rotation. Only the MAX_ROTATED_PER_GRANT most recent (the JSON insertion
+                # order): oauth.json does not grow without bound.
                 expires = d["refresh"][h(tok.refresh_token or "")]["expires_at"]
                 d["rotated"][key] = {"grant": grant, "client_id": old["client_id"], "expires_at": expires}
                 mine = [k for k, rec in d["rotated"].items() if rec.get("grant") == grant]
@@ -694,8 +694,8 @@ class OAuthProvider:
                     del d["rotated"][stale]
                 for kept in mine[-MAX_ROTATED_PER_GRANT:]:
                     d["rotated"][kept]["expires_at"] = expires
-                # Sellado ANTES de guardar: si falla, la rotación no se guarda y el mismo refresh sirve para el
-                # reintento (si no, el reintento parecería un reuso y revocaría la concesión).
+                # Sealed BEFORE saving: if it fails, the rotation is not saved and the same refresh works for the
+                # retry (otherwise the retry would look like reuse and revoke the grant).
                 self.audit_event("oauth.token_refreshed", client.client_id)
         if reused:
             self.audit_event("oauth.refresh_reuse", reused.get("client_id"), reason="grant_revoked")
@@ -713,8 +713,8 @@ class OAuthProvider:
         d = self.store.read()
         r = d["access"].get(h(token))
         now = self.clock()
-        # Además de expiración, resource y scope: el cliente sigue registrado y la expiración no pasa de lo que
-        # este servidor emite (una entrada plantada a mano con expiración lejana no sirve).
+        # Besides expiry, resource and scope: the client is still registered and the expiry is not beyond what this
+        # server issues (a hand-planted entry with a far expiry does not work).
         if (not r or r["expires_at"] <= now or r["expires_at"] > now + self.access_ttl + 60
                 or r.get("resource") != self.resource_url or self.scope not in r.get("scopes", [])
                 or r.get("client_id") not in d["clients"]):
@@ -738,7 +738,7 @@ class OAuthProvider:
             self.audit_event("oauth.revoke", rec.get("client_id"))
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
-        """Revoca la concesión completa del token (todos sus access y refresh)."""
+        """Revokes the token's whole grant (all its access and refresh tokens)."""
         await off_loop(self._revoke, token.token)
 
     async def exchange_identity_assertion(self, client, params) -> OAuthToken:

@@ -1,28 +1,30 @@
-"""Verificador FUERA DE BANDA de la frontera de solo lectura de Microsoft Teams detrás del namespace "teams" del
-gateway (`deploy/teams-ro/server.py`, servicio `teams-mcp-ro.service`). Escribe
-~/.local/state/diego-os/attest/teams.json (carpeta 0700, archivo 0600, escritura atómica; env
-DIEGO_OS_ATTEST_TEAMS_PATH o --output la cambian). Lo lee, sin efectos,
+"""OUT-OF-BAND verifier of the Microsoft Teams read-only boundary behind the gateway's "teams" namespace
+(`deploy/teams-ro/server.py`, service `teams-mcp-ro.service`). Writes
+~/.local/state/diego-os/attest/teams.json (folder 0700, file 0600, atomic write; env
+DIEGO_OS_ATTEST_TEAMS_PATH or --output change it). It is read, with no side effects, by
 gateway/attest_file.py:load_external_attestation.
 
-Nunca llama una herramienta MCP (ni de lectura) y nunca envía el bearer por HTTP: solo consulta systemd
-(`systemctl --user show`), `/proc/<pid>` del proxy y de su hijo `msteams-mcp`, `/proc/net/tcp*`, `GET /health` +
-`POST /mcp` sin autenticación (espera 401), las invariantes de `deploy/teams-ro/server.py`, el hash de
-`msteams-mcp/dist/index.js` y el SHA-256 en memoria del bearer del gateway (`token_sha256`).
+It never calls an MCP tool (not even a read) and never sends the bearer over HTTP: it only queries systemd
+(`systemctl --user show`), `/proc/<pid>` of the proxy and of its child `msteams-mcp`, `/proc/net/tcp*`, `GET /health` +
+`POST /mcp` without authentication (expects 401), the invariants of `deploy/teams-ro/server.py`, the hash of
+`msteams-mcp/dist/index.js` and the in-memory SHA-256 of the gateway bearer (`token_sha256`).
 
-Capas (todas fallan cerrado; una capa está bien solo si todos sus checks pasaron):
-- binding: `teams` en gateway.toml apunta a `http://127.0.0.1:<puerto>/mcp`; `teams-mcp-ro.service` está active/running;
-  el proceso del proxy corre `deploy/teams-ro/server.py` sin `--no-landlock` ni `--bearer-env` y con `NoNewPrivs=1`;
-  escucha en un único socket TCP `127.0.0.1:<puerto>`; `GET /health` da 200 y `POST /mcp` sin bearer da 401; el bearer
-  de 1Password se lee y se fija su `token_sha256`.
-- proxy_policy: `deploy/teams-ro/server.py` (con `source_sha256`) mantiene su allowlist sin nombres de escritura y
-  superconjunto de `gateway.toml`, marca readOnlyHint=true/destructiveHint=false, quita `markRead` del esquema de
-  `teams_get_thread` y lo fuerza a False en llamadas, construye el hijo con `landlock_exec.py` (`--bind-tcp none`,
-  `--scope`, `--no-dbus`, `--hide` del token de 1Password), fuerza `TEAMS_EVENTS=0` / `TEAMS_UPLOAD_ROOTS=""` sin
-  `OP_*` ni D-Bus; y `msteams-mcp/dist/index.js` existe (`dist_sha256`).
-- child_sandbox: el proxy tiene EXACTAMENTE un hijo directo (`PPid == proxy_pid`), su `/proc/<pid>/exe` y `cmdline`
-  son exactamente Node + `msteams-mcp/dist/index.js`, corre con `NoNewPrivs=1`, `Seccomp=2`, `Seccomp_filters >= 1`,
-  no tiene sockets TCP en escucha y su `/proc/<pid>/environ` fija `TEAMS_EVENTS=0`, `TEAMS_UPLOAD_ROOTS=""` y cero
-  variables `OP_*`, `DBUS_SESSION_BUS_ADDRESS` o `XDG_RUNTIME_DIR`.
+Layers (all fail closed; a layer is fine only if all of its checks passed):
+- binding: `teams` in gateway.toml points to `http://127.0.0.1:<port>/mcp`; `teams-mcp-ro.service` is active/running;
+  the proxy process runs `deploy/teams-ro/server.py` without `--no-landlock` or `--bearer-env` and with `NoNewPrivs=1`;
+  it listens on a single TCP socket `127.0.0.1:<port>`; `GET /health` gives 200 and `POST /mcp` without a bearer gives
+  401; the 1Password bearer is read and its `token_sha256` is pinned.
+- proxy_policy: `deploy/teams-ro/server.py` (with `source_sha256`) keeps its allowlist free of write names and a
+  superset of `gateway.toml`, marks readOnlyHint=true/destructiveHint=false, removes `markRead` from the
+  `teams_get_thread` schema and forces it to False in calls, builds the child with `landlock_exec.py` (`--bind-tcp none`,
+  `--scope`, `--no-dbus`, `--no-unix-socket`, `--connect-tcp 443`, `--write` ONLY /dev/null and a `--read` list that
+  does not cover ~/.teams-mcp-server or 1Password and includes the published copy), forces `TEAMS_EVENTS=0` /
+  `TEAMS_UPLOAD_ROOTS=""` and HOME = published copy, no `OP_*` or D-Bus; and `msteams-mcp/dist/index.js` exists
+  (`dist_sha256`). Session HEALTH (whether the tokens work) is NOT part of the attestation: teams_session.py.
+- child_sandbox: the proxy has EXACTLY one direct child (`PPid == proxy_pid`), its `/proc/<pid>/exe` and `cmdline`
+  are exactly Node + `msteams-mcp/dist/index.js`, it runs with `NoNewPrivs=1`, `Seccomp=2`, `Seccomp_filters >= 1`,
+  has no listening TCP sockets and its `/proc/<pid>/environ` sets `TEAMS_EVENTS=0`, `TEAMS_UPLOAD_ROOTS=""`, HOME in
+  ~/.local/state/diego-os/teams-ro and zero `OP_*`, `DBUS_SESSION_BUS_ADDRESS` or `XDG_RUNTIME_DIR` variables.
 """
 
 from __future__ import annotations
@@ -204,7 +206,7 @@ def _decode_ipv6(hex_addr: str) -> str:
 
 
 def _listening_sockets(proc_root: Path, inodes: set[str]) -> list[tuple[str, int]]:
-    """Devuelve [(ip, port)] para todos los sockets TCP (v4 y v6) en estado LISTEN (0A) con inodo en `inodes`."""
+    """Returns [(ip, port)] for every TCP socket (v4 and v6) in LISTEN state (0A) with an inode in `inodes`."""
     if not inodes:
         return []
     found: list[tuple[str, int]] = []
@@ -347,8 +349,7 @@ def _check_proxy_invariants(mod: Any, gateway_tools: Sequence[str], target: Targ
         raise CheckFailed("proxy child command missing --bind-tcp none") from None
     if bind_idx + 1 >= len(cmd) or cmd[bind_idx + 1] != "none":
         raise CheckFailed("proxy child command does not disable TCP bind")
-    if "--hide" not in cmd or not any("op-service-account-token" in arg for arg in cmd):
-        raise CheckFailed("proxy child command does not hide op-service-account-token")
+    _check_child_filesystem(cmd)
 
     env = build_env({
         "HOME": "/home/user",
@@ -363,8 +364,55 @@ def _check_proxy_invariants(mod: Any, gateway_tools: Sequence[str], target: Targ
         raise CheckFailed("proxy build_child_env does not force TEAMS_EVENTS=0 and TEAMS_UPLOAD_ROOTS=''")
     if any(k.startswith("OP_") or k in {"DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"} for k in env):
         raise CheckFailed("proxy build_child_env leaked forbidden environment keys")
+    published = getattr(mod, "PUBLISHED_HOME", None)
+    if not isinstance(published, str) or env.get("HOME") != published or not _is_published_home(published):
+        raise CheckFailed("proxy build_child_env HOME is not the published session copy")
 
-    return f"allowlist={len(allowed)} tools (0 write-like), markRead stripped+forced False, Landlock+env invariants ok"
+    return (f"allowlist={len(allowed)} tools (0 write-like), markRead stripped+forced False, "
+            "child write-less (/dev/null), TCP 443 only, no UNIX sockets, HOME=published copy")
+
+
+# The proxy's child: NO writes (only /dev/null), no UNIX sockets, TCP only to 443 and reads that never cover the
+# canonical session (~/.teams-mcp-server: refresh token and browser profile with the SSO cookie), nor 1Password.
+_CHILD_FORBIDDEN_READS = (
+    Path("/home/user/.teams-mcp-server"),
+    Path("/home/user/.config/hermes"),
+    Path("/home/user/.config/op"),
+)
+_PUBLISHED_ROOT = Path("/home/user/.local/state/diego-os/teams-ro")
+
+
+def _is_published_home(value: str) -> bool:
+    path = Path(value)
+    return path.is_absolute() and ".." not in path.parts and (path == _PUBLISHED_ROOT or _PUBLISHED_ROOT in path.parents)
+
+
+def _flag_values(cmd: Sequence[str], flag: str) -> list[str]:
+    return [cmd[i + 1] for i, arg in enumerate(cmd[:-1]) if arg == flag]
+
+
+def _check_child_filesystem(cmd: Sequence[str]) -> None:
+    opts = list(cmd[:cmd.index("--")]) if "--" in cmd else list(cmd)
+    if "--hide" in opts:
+        raise CheckFailed("proxy child must use a --read allowlist, not --hide")
+    if "--no-unix-socket" not in opts:
+        raise CheckFailed("proxy child command missing --no-unix-socket")
+    if _flag_values(opts, "--connect-tcp") != ["443"]:
+        raise CheckFailed("proxy child command must allow TCP connect to 443 only")
+    if _flag_values(opts, "--write") != ["/dev/null"]:
+        raise CheckFailed("proxy child may only write /dev/null")
+    reads = [v.removeprefix("-") for v in _flag_values(opts, "--read")]
+    if not reads:
+        raise CheckFailed("proxy child command has no --read allowlist")
+    for value in reads:
+        path = Path(value)
+        if not path.is_absolute() or ".." in path.parts or path == Path("/") or path == Path("/home"):
+            raise CheckFailed("proxy child --read entry is too broad or not absolute")
+        for forbidden in _CHILD_FORBIDDEN_READS:
+            if path == forbidden or forbidden in path.parents or path in forbidden.parents:
+                raise CheckFailed("proxy child can read the canonical Teams session or 1Password material")
+    if not any(_is_published_home(v) for v in reads):
+        raise CheckFailed("proxy child cannot read the published session copy")
 
 
 def verify(
@@ -377,7 +425,7 @@ def verify(
     clock: Callable[[], float] | None = None,
     deadline: float = DEADLINE_SECONDS,
 ) -> dict[str, Any]:
-    """Corre las tres capas (binding, proxy_policy, child_sandbox) y devuelve el documento teams_ro/1."""
+    """Runs the three layers (binding, proxy_policy, child_sandbox) and returns the teams_ro/1 document."""
     target = target or Target()
     budget = attest_money._Budget(deadline, clock or time.monotonic)
     run = runner or attest_money.run_command
@@ -585,7 +633,9 @@ def verify(
         bad_keys = sorted(k for k in env if k.startswith("OP_") or k in {"DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"})
         if bad_keys:
             raise CheckFailed(f"child inherited forbidden env keys: {', '.join(bad_keys)}")
-        return "TEAMS_EVENTS=0, TEAMS_UPLOAD_ROOTS='', 0 OP_*/D-Bus keys"
+        if not _is_published_home(env.get("HOME", "")):
+            raise CheckFailed("child HOME is not the published session copy")
+        return "TEAMS_EVENTS=0, TEAMS_UPLOAD_ROOTS='', HOME=published copy, 0 OP_*/D-Bus keys"
 
     checks.run("child_sandbox", "child_process", child_process)
     checks.run("child_sandbox", "child_exe_cmdline", child_exe_cmdline)
@@ -610,7 +660,9 @@ def verify(
 
 
 def run_cli(args: argparse.Namespace) -> int:
-    """`diego-os attest teams`: escribe teams.json (0 aunque una capa falle: el archivo ES el resultado)."""
+    """`diego-os attest teams`: writes teams.json (0 even if a layer fails: the file IS the result). If the 1Password
+    bearer could not be read and there is already a verdict, it keeps it and exits with 1
+    (attest_money.write_unless_inconclusive)."""
     target = Target(
         service_name=args.service or SERVICE_NAME,
         proxy_script=Path(args.proxy_script).expanduser() if args.proxy_script else DEFAULT_PROXY_SCRIPT,
@@ -619,7 +671,7 @@ def run_cli(args: argparse.Namespace) -> int:
         gateway_config=Path(args.gateway_config).expanduser() if args.gateway_config else None,
     )
     doc = verify(target)
-    attest_money.write_attestation(doc, Path(args.output).expanduser() if args.output else default_output())
+    attest_money.write_unless_inconclusive(doc, Path(args.output).expanduser() if args.output else default_output())
     if args.print:
         print(json.dumps(doc, ensure_ascii=False, indent=1, sort_keys=True))
     return 0

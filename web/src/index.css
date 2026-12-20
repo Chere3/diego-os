@@ -2,36 +2,71 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Direction (unslop): a lab notebook under the desk lamp. Surfaces in neutral graphite, a single ink (ink blue) used
+   sparingly, and data gaps hatched: absent ≠ zero. Values from unslop (tokens.md), by Damir Sokolovsky (@heydamir),
+   CC BY 4.0. */
 @layer base {
   :root {
-    --background: 40 20% 98%; --foreground: 240 10% 9%;
-    --card: 0 0% 100%; --card-foreground: 240 10% 9%;
-    --primary: 199 89% 42%; --primary-foreground: 0 0% 100%;
-    --secondary: 240 5% 94%; --secondary-foreground: 240 6% 12%;
-    --muted: 240 5% 95%; --muted-foreground: 240 4% 44%;
-    --accent: 240 5% 94%; --accent-foreground: 240 6% 12%;
-    --border: 240 6% 90%; --input: 240 6% 90%; --ring: 199 89% 42%;
-    --chart-1: 199 89% 46%; --chart-2: 158 64% 40%; --chart-3: 258 70% 60%; --chart-4: 38 92% 48%; --chart-5: 330 70% 55%;
-    --ok: 158 64% 36%; --warn: 35 90% 42%; --bad: 0 70% 50%;
-    --radius: 1rem;
+    --background: 0 0% 98%;            /* #fafafa */
+    --sidebar: 240 5% 96%;             /* #f4f4f5 */
+    --card: 0 0% 100%; --card-foreground: 0 0% 9%;
+    --foreground: 0 0% 9%;             /* primary text #171717 */
+    --subtle: 0 0% 32%;                /* secondary text #525252 */
+    --muted-foreground: 0 0% 45%;      /* faint #737373 */
+    --raised: 240 5% 96%;              /* active row, input #f4f4f5 */
+    --muted: 240 5% 96%;
+    --accent: 240 5% 96%; --accent-foreground: 0 0% 9%;
+    --secondary: 240 5% 96%; --secondary-foreground: 0 0% 9%;
+    --border: 0 0% 92%;                /* primary text at 8% on white */
+    --input: 0 0% 90%;
+    --ink: 226 60% 41%;                /* ink #2a46a8 */
+    --ink-foreground: 0 0% 100%;
+    --primary: 226 60% 41%; --primary-foreground: 0 0% 100%;
+    --ring: 226 60% 41%;
+    /* Charts: chart-1 is the ink (what matters); 2-5 are neutral steps, from most to least presence. */
+    --chart-1: 226 60% 45%; --chart-2: 240 2% 40%; --chart-3: 240 3% 60%; --chart-4: 240 4% 76%; --chart-5: 240 6% 87%;
+    --ok: 142 76% 36%; --warn: 26 90% 37%; --bad: 0 72% 51%;
+    --gap: 0 0% 45%;
+    --radius: 12px;
   }
   .dark {
-    --background: 240 10% 4%; --foreground: 0 0% 96%;
-    --card: 240 8% 7%; --card-foreground: 0 0% 96%;
-    --primary: 199 89% 60%; --primary-foreground: 240 10% 6%;
-    --secondary: 240 5% 12%; --secondary-foreground: 0 0% 96%;
-    --muted: 240 5% 12%; --muted-foreground: 240 5% 62%;
-    --accent: 240 5% 14%; --accent-foreground: 0 0% 96%;
-    --border: 240 5% 15%; --input: 240 5% 17%; --ring: 199 89% 60%;
-    --chart-1: 199 89% 62%; --chart-2: 158 64% 56%; --chart-3: 258 85% 74%; --chart-4: 43 96% 60%; --chart-5: 330 80% 70%;
-    --ok: 158 64% 56%; --warn: 38 92% 60%; --bad: 0 80% 66%;
+    --background: 240 2% 8%;           /* #141415 */
+    --sidebar: 240 3% 6%;              /* #0f0f10 */
+    --card: 240 4% 10%; --card-foreground: 0 0% 93%;   /* #19191b */
+    --foreground: 0 0% 93%;            /* #ededed */
+    --subtle: 240 2% 64%;              /* #a1a1a6 */
+    --muted-foreground: 240 2% 53%;    /* #85858b */
+    --raised: 240 3% 14%;              /* #232325 */
+    --muted: 240 3% 13%;
+    --accent: 240 3% 14%; --accent-foreground: 0 0% 93%;
+    --secondary: 240 3% 14%; --secondary-foreground: 0 0% 93%;
+    --border: 240 2% 16%;              /* primary text at 8% */
+    --input: 240 2% 20%;
+    --ink: 226 82% 72%;                /* ink #7f9cf5 (6:1 on the card) */
+    --ink-foreground: 240 3% 6%;
+    --primary: 226 82% 72%; --primary-foreground: 240 3% 6%;
+    --ring: 226 82% 72%;
+    --chart-1: 226 82% 72%; --chart-2: 240 2% 62%; --chart-3: 240 2% 44%; --chart-4: 240 2% 32%; --chart-5: 240 3% 23%;
+    --ok: 151 50% 53%; --warn: 38 62% 56%; --bad: 358 75% 59%;
+    --gap: 240 2% 53%;
   }
   * { @apply border-border; }
-  body { @apply bg-background text-foreground antialiased; font-feature-settings: "cv11", "ss01"; }
+  html { -webkit-text-size-adjust: 100%; }
+  body { @apply bg-background text-foreground antialiased; font-size: 14px; line-height: 20px; }
   .tabular { font-variant-numeric: tabular-nums; }
+  :focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
 }
 
-/* Recharts: tipografía y ejes acordes al tema */
-.recharts-cartesian-axis-tick-value { fill: hsl(var(--muted-foreground)); font-size: 11px; }
+@layer utilities {
+  /* Signature: the data gap, hatched in faint ink. Never a zero. */
+  .gap-hatch {
+    background-image: repeating-linear-gradient(135deg, hsl(var(--gap) / 0.45) 0 1px, transparent 1px 5px);
+  }
+  .ease-dos { transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1); }
+}
+
+/* Recharts: faint grid and faint mono labels. */
+.recharts-cartesian-axis-tick-value { fill: hsl(var(--muted-foreground)); font-size: 11px; font-family: "Geist Mono Variable", ui-monospace, monospace; }
 .recharts-cartesian-grid line { stroke: hsl(var(--border)); }
-.recharts-tooltip-cursor { fill: hsl(var(--muted) / 0.6); }
+.recharts-tooltip-cursor { fill: hsl(var(--raised) / 0.7); }
+.recharts-reference-line line { stroke: hsl(var(--muted-foreground)); }

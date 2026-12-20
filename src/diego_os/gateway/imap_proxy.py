@@ -1,59 +1,59 @@
-"""Proxy IMAP de SOLO LECTURA entre el hijo proton (proton-mcp) y el Bridge de Proton. Solo biblioteca estándar.
+"""READ-ONLY IMAP proxy between the proton child (proton-mcp) and Proton Bridge. Standard library only.
 
-Por qué: proton-mcp ya se niega a mandar escrituras (ReadOnlyIMAP), pero esa guarda vive DENTRO del hijo: su propio
-código (o una dependencia comprometida) puede escribir directo al socket, y el Bridge no tiene credencial de solo
-lectura (una contraseña sirve para todo). Con este proxy el hijo se queda sin TCP (Landlock --connect-tcp none): su
-único camino al Bridge es un socketpair hacia este proxy, que vive en el proceso del gateway, hace él mismo el
-STARTTLS con el certificado fijado y solo deja pasar una lista cerrada de comandos de lectura.
+Why: proton-mcp already refuses to send writes (ReadOnlyIMAP), but that guard lives INSIDE the child: its own
+code (or a compromised dependency) can write straight to the socket, and the Bridge has no read-only
+credential (one password does everything). With this proxy the child has no TCP (Landlock --connect-tcp none): its
+only path to the Bridge is a socketpair to this proxy, which lives in the gateway process, does the
+STARTTLS itself with the pinned certificate and only lets through a closed list of read commands.
 
-    hijo proton (sin TCP)                                  gateway (este módulo: un hilo, un loop asyncio)
-    imaplib ── IMAP en claro ── socketpair (uno por sesión) ──▶ ImapReadOnlyProxy ── STARTTLS fijado ──▶ Bridge
-       └── canal de control (fd heredado, SCM_RIGHTS) ◀──────────┘                        (127.0.0.1:1143)
+    proton child (no TCP)                                  gateway (this module: one thread, one asyncio loop)
+    imaplib ── plain IMAP ── socketpair (one per session) ──▶ ImapReadOnlyProxy ── pinned STARTTLS ──▶ Bridge
+       └── control channel (inherited fd, SCM_RIGHTS) ◀──────────┘                        (127.0.0.1:1143)
 
-Canal de control: un socketpair AF_UNIX SOCK_STREAM por hijo; new_channel() da el extremo del hijo (pass_fds).
-- El hijo manda UN byte: P (sesión de prueba) o S (sesión normal). El proxy contesta K + un extremo nuevo de
-  socketpair (socket.send_fds) o E (negado).
-- La PRIMERA petición del canal tiene que ser P, una sola vez; S se niega hasta que la prueba de ESE canal pasó.
-  Al cerrarse la sesión de prueba el proxy manda su veredicto por el canal: Y (pasó) o N (falló).
-- Falla cerrado: con la PRIMERA anomalía fuera de la prueba (una negativa, una segunda P, una S antes de tiempo…) se
-  cancelan las demás sesiones de ese canal y ya no se concede ninguna S (E): un hijo comprometido no puede seguir
-  abriendo sesiones (ni sellando un registro por cada negativa) hasta que el gateway lo mate.
-- La prueba la juzga el PROXY, no el hijo: que cada comando de la batería prohibida se haya negado aquí mismo con
-  su tag, que después un NOOP reenviado lo haya contestado OK el Bridge de verdad DESPUÉS del STARTTLS fijado, y
-  luego LOGOUT. Cualquier desviación (un comando reenviado que no sea NOOP/LOGOUT, faltó un verbo obligatorio,
-  orden distinto, TLS que no se fijó, tiempo agotado) → falló. Lo que puede reenviarse durante la prueba lo revisa
-  un juez aparte con su propia expresión (NOOP/LOGOUT y nada más), no check_command: si check_command se rompe,
-  la prueba falla y nada llega al Bridge.
+Control channel: one AF_UNIX SOCK_STREAM socketpair per child; new_channel() gives the child's end (pass_fds).
+- The child sends ONE byte: P (probe session) or S (normal session). The proxy answers K + a new socketpair
+  end (socket.send_fds) or E (denied).
+- The channel's FIRST request has to be P, only once; S is denied until THAT channel's probe passed.
+  When the probe session closes the proxy sends its verdict over the channel: Y (passed) or N (failed).
+- Fails closed: on the FIRST anomaly outside the probe (a refusal, a second P, an early S…) the
+  channel's other sessions are cancelled and no S is granted anymore (E): a compromised child cannot keep
+  opening sessions (or sealing a record per refusal) until the gateway kills it.
+- The PROXY judges the probe, not the child: every command in the forbidden battery must have been refused right here with
+  its tag, then a forwarded NOOP must have been answered OK by the real Bridge AFTER the pinned STARTTLS, and
+  then LOGOUT. Any deviation (a forwarded command that is not NOOP/LOGOUT, a missing required verb,
+  different order, TLS not pinned, timeout) → failed. What may be forwarded during the probe is checked by
+  a separate judge with its own expression (NOOP/LOGOUT and nothing else), not check_command: if check_command breaks,
+  the probe fails and nothing reaches the Bridge.
 
-Sesión (S o P):
-1. Conecta al Bridge (10 s), exige el saludo "* OK", manda STARTTLS y SOLO tras su OK (y sin bytes en claro
-   sobrantes: inyección de STARTTLS → corta) envuelve el socket en TLS con ssl.create_default_context(cafile=CA):
-   solo esa CA, nombre = server_hostname. Recién entonces saluda al hijo con GREETING. Nada del hijo se reenvía
-   antes del TLS (el Bridge acepta LOGIN en claro: no anuncia LOGINDISABLED). Sin TLS fijado → "* BYE" y cierra.
-2. Paso a paso estricto: la siguiente línea del hijo se lee solo cuando ya se reenvió la respuesta etiquetada del
-   comando anterior; como un solo coroutine escribe al hijo, las respuestas propias caen en límites de respuesta.
-3. check_command (deploy/launchers/imap_rules.py: la MISMA función que el hijo corre antes de mandar cada línea, así
-   el código legítimo nunca manda algo que aquí se niegue): lista cerrada, negar por defecto (ver su docstring).
-   Negado → "<tag> NO [CANNOT] …" (no [READ-ONLY]: imaplib lo registra y aborta el siguiente comando). Fuera de la
-   prueba, una negación además cierra la sesión ("* BYE") y cuenta una anomalía. Fatal (literal, bytes raros, tag
-   inválido…) → BAD y cierra.
-4. Antes de escribir al Bridge, una segunda guarda independiente (_forward_verb) revisa verbo, literal al final y
-   BODY[/BINARY/RFC822 en FETCH: si check_command dijera ALLOW por error, igual no pasa.
-5. ServerFramer separa las respuestas del Bridge (literales {n} por cuenta exacta; un literal con "A001 OK" dentro
-   no completa nada) con límites de 1 MiB por línea y 32 MiB por literal; un "+" (continuación) es fatal: el hijo
-   nunca pudo mandar un literal. 120 s sin actividad → cierra.
+Session (S or P):
+1. Connects to the Bridge (10 s), requires the "* OK" greeting, sends STARTTLS and ONLY after its OK (and with no leftover
+   plain bytes: STARTTLS injection → cut off) wraps the socket in TLS with ssl.create_default_context(cafile=CA):
+   only that CA, name = server_hostname. Only then greets the child with GREETING. Nothing from the child is forwarded
+   before TLS (the Bridge accepts plain LOGIN: it does not announce LOGINDISABLED). Without pinned TLS → "* BYE" and close.
+2. Strict lockstep: the child's next line is read only once the tagged response to the previous
+   command was forwarded; since a single coroutine writes to the child, our own responses land on response boundaries.
+3. check_command (deploy/launchers/imap_rules.py: the SAME function the child runs before sending each line, so
+   legitimate code never sends something that is refused here): closed list, deny by default (see its docstring).
+   Refused → "<tag> NO [CANNOT] …" (not [READ-ONLY]: imaplib logs it and aborts the next command). Outside the
+   probe, a refusal also closes the session ("* BYE") and counts an anomaly. Fatal (literal, odd bytes, invalid
+   tag…) → BAD and close.
+4. Before writing to the Bridge, a second independent guard (_forward_verb) checks verb, trailing literal and
+   BODY[/BINARY/RFC822 in FETCH: if check_command said ALLOW by mistake, it still does not pass.
+5. ServerFramer splits the Bridge's responses (literals {n} by exact count; a literal with "A001 OK" inside
+   completes nothing) with limits of 1 MiB per line and 32 MiB per literal; a "+" (continuation) is fatal: the child
+   could never have sent a literal. 120 s without activity → close.
 
-Registro: SOLO contadores (channel_report). Nunca se guardan ni se registran argumentos, buzones, ni la línea de
-LOGIN (pasa tal cual al Bridge y se olvida); los errores se guardan como nombre de clase. El callback opcional
-audit recibe solo ("imap_refused", VERBO) la PRIMERA vez que se niega cada verbo fuera de la prueba en un canal, y al
-cerrarse el canal ("imap_refused_repeated", VERBO, n) si ese verbo se negó n veces más (un registro por verbo y canal,
-no uno por negativa); VERBO sale de un vocabulario fijo (un verbo desconocido es "UNKNOWN"): nada que escriba el hijo
-llega a la bitácora. El callback corre en el hilo del proxy: debe ser rápido y no levantar (si levanta, se ignora y
-queda su clase en last_error_class).
+Logging: ONLY counters (channel_report). Arguments, mailboxes and the LOGIN line are never stored or logged
+(it passes as is to the Bridge and is forgotten); errors are stored as a class name. The optional audit
+callback receives only ("imap_refused", VERB) the FIRST time each verb is refused outside the probe on a channel, and when
+the channel closes ("imap_refused_repeated", VERB, n) if that verb was refused n more times (one record per verb and channel,
+not one per refusal); VERB comes from a fixed vocabulary (an unknown verb is "UNKNOWN"): nothing the child writes
+reaches the log. The callback runs on the proxy thread: it must be fast and not raise (if it raises, it is ignored and
+its class is left in last_error_class).
 
-El hilo del loop se crea al primer new_channel() (en el remoto: después de confine(), así restrict() sigue viendo
-un solo hilo). Lo usa el mecanismo de atestación "imap-proxy" (gateway/attest.py: ImapProxyMechanism) y lo pide el
-lanzador (deploy/launchers/readonly_stdio.py); notas: docs/diego-os/imap-proxy-integration.md.
+The loop thread is created on the first new_channel() (in the remote: after confine(), so restrict() still sees
+a single thread). It is used by the "imap-proxy" attestation mechanism (gateway/attest.py: ImapProxyMechanism) and requested by the
+launcher (deploy/launchers/readonly_stdio.py); notes: docs/diego-os/imap-proxy-integration.md.
 """
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ from typing import NamedTuple
 
 from .. import landlock
 
-# --- marcadores (DUPLICADOS en deploy/launchers/imap_channel.py; un test exige que sean iguales) ---------------
+# --- markers (DUPLICATED in deploy/launchers/imap_channel.py; a test requires them to be equal) -----------------
 PROXY_NAME = b"diego-os-imap-proxy"
 GREETING = b"* OK [CAPABILITY IMAP4rev1] diego-os-imap-proxy ready\r\n"
 REFUSAL_MARKER = b"NO [CANNOT] diego-os-imap-proxy"
@@ -84,7 +84,7 @@ REP_OK = b"K"
 REP_ERR = b"E"
 VERDICT_PASS = b"Y"
 VERDICT_FAIL = b"N"
-# Verbos que la batería de prueba TIENE que hacer negar (el proxy no da por buena una prueba sin todos).
+# Verbs the probe battery MUST get refused (the proxy does not accept a probe without all of them).
 PROBE_REQUIRED_VERBS = frozenset({
     "DELETE", "UID STORE", "UID FETCH", "SELECT", "UID MOVE", "UID COPY", "UID EXPUNGE", "EXPUNGE", "APPEND",
     "CREATE", "RENAME", "SUBSCRIBE", "IDLE", "AUTHENTICATE", "COMPRESS", "ENABLE", "STARTTLS", "FETCH", "SEARCH",
@@ -96,8 +96,8 @@ BYE_UNAVAILABLE = b"* BYE [UNAVAILABLE] diego-os-imap-proxy: upstream unavailabl
 BYE_CLOSED = b"* BYE [CANNOT] diego-os-imap-proxy: session closed\r\n"
 BYE_IDLE = b"* BYE diego-os-imap-proxy: idle timeout\r\n"
 
-MAX_SERVER_LINE = 1024 * 1024          # línea del Bridge (imaplib: 1 000 000)
-MAX_SERVER_LITERAL = 32 * 1024 * 1024  # literal del Bridge
+MAX_SERVER_LINE = 1024 * 1024          # Bridge line (imaplib: 1 000 000)
+MAX_SERVER_LITERAL = 32 * 1024 * 1024  # Bridge literal
 MAX_SESSIONS_PER_CHANNEL = 4
 MAX_PRE_TLS_UNTAGGED = 8
 READ_CHUNK = 64 * 1024
@@ -107,37 +107,37 @@ PROBE_TIMEOUT = 60.0
 CONTROL_TIMEOUT = 10.0
 STARTTLS_TAG = b"dos0"
 
-# --- check_command: UNA sola implementación (deploy/launchers/imap_rules.py, solo biblioteca estándar), la misma que
-# revisa el hijo antes de mandar cada línea (imap_channel.install). Aquí sigue siendo la frontera: el hijo puede
-# saltarse su revisión, el proxy no. _forward_verb y el juez de la prueba (abajo) son independientes de ella.
+# --- check_command: ONE single implementation (deploy/launchers/imap_rules.py, standard library only), the same one
+# the child checks before sending each line (imap_channel.install). Here it is still the boundary: the child can
+# skip its check, the proxy cannot. _forward_verb and the probe judge (below) are independent of it.
 _rules = landlock.imap_rules_impl()
 CRLF: bytes = _rules.CRLF
-MAX_CLIENT_LINE: int = _rules.MAX_CLIENT_LINE              # línea del hijo, con CRLF
-MAX_FETCH_SET: int = _rules.MAX_FETCH_SET                  # elementos del conjunto de UID en UID FETCH
+MAX_CLIENT_LINE: int = _rules.MAX_CLIENT_LINE              # child line, with CRLF
+MAX_FETCH_SET: int = _rules.MAX_FETCH_SET                  # items in the UID set of UID FETCH
 MAX_HEADER_FIELDS: int = _rules.MAX_HEADER_FIELDS
 ALLOW: str = _rules.ALLOW
 LOCAL: str = _rules.LOCAL
 REFUSE: str = _rules.REFUSE
 FATAL: str = _rules.FATAL
-# Vocabulario fijo de verbos para respuestas, contadores y auditoría (nunca texto del hijo).
+# Fixed verb vocabulary for responses, counters and audit (never text from the child).
 KNOWN_VERBS: frozenset[str] = _rules.KNOWN_VERBS
 UID_SUBVERBS: frozenset[str] = _rules.UID_SUBVERBS
 Verdict = _rules.Verdict              # (action, verb, tag)
 SessionState = _rules.SessionState    # (probe, login_sent)
 check_command: Callable[[bytes, SessionState], Verdict] = _rules.check_command
 
-# Segunda guarda, independiente de check_command: lo único que puede llegar al Bridge.
+# Second guard, independent of check_command: the only thing that can reach the Bridge.
 _FORWARD = re.compile(rb"[A-Za-z0-9]{1,32} (NOOP|LOGOUT|LOGIN|LIST|STATUS|EXAMINE|UID (?:SEARCH|FETCH))"
                       rb"(?: [\x20-\x7e]*)?\r\n", re.IGNORECASE)
 _LITERAL_AT_END = re.compile(rb"\{[0-9]*\+?\}\r\n\Z")
 _FETCH_DANGER = re.compile(rb"BODY\[|BINARY|RFC822(?!\.SIZE)", re.IGNORECASE)
-# Lo único que puede reenviarse en la sesión de prueba (lo usa el juez, no check_command).
+# The only thing that can be forwarded in the probe session (used by the judge, not check_command).
 _PROBE_FORWARD = re.compile(rb"[A-Za-z0-9]{1,32} (NOOP|LOGOUT)\r\n", re.IGNORECASE)
 
 
 def _forward_verb(line: bytes, session: SessionState) -> str | None:
-    """Segunda guarda, independiente de check_command, justo antes de escribir al Bridge: el verbo (de la lista
-    corta) o None si la línea no puede salir."""
+    """Second guard, independent of check_command, right before writing to the Bridge: the verb (from the short
+    list) or None if the line cannot go out."""
     match = _FORWARD.fullmatch(line)
     if match is None or len(line) > MAX_CLIENT_LINE or _LITERAL_AT_END.search(line):
         return None
@@ -157,10 +157,10 @@ def _bad(tag: bytes | None) -> bytes:
     return (tag or b"*") + b" BAD [CANNOT] diego-os-imap-proxy: malformed or forbidden, session closed\r\n"
 
 
-# --- respuestas del Bridge -------------------------------------------------------------------------------------
+# --- Bridge responses -----------------------------------------------------------------------------------------
 
 class ProxyError(Exception):
-    """Base de los errores propios. Nunca llevan texto del hijo ni del Bridge: solo cuenta su clase."""
+    """Base for our own errors. They never carry text from the child or the Bridge: only their class counts."""
 
 
 class FramingError(ProxyError):
@@ -192,19 +192,19 @@ class ForwardGuard(ProxyError):
 
 
 class Piece(NamedTuple):
-    data: bytes             # bytes a reenviar tal cual
-    first: bytes | None     # primera línea (sin CRLF) si este pedazo ABRE una respuesta
-    end: bool               # True si con este pedazo la respuesta terminó
+    data: bytes             # bytes to forward as is
+    first: bytes | None     # first line (without CRLF) if this piece OPENS a response
+    end: bool               # True if the response ended with this piece
 
 
 class ServerFramer:
-    """Separa el flujo del Bridge en respuestas, de forma incremental: feed(bytes) y luego pull() hasta None.
+    """Splits the Bridge stream into responses, incrementally: feed(bytes) and then pull() until None.
 
-    Una respuesta es una línea con CRLF; si termina en {n} siguen exactamente n bytes de literal y la respuesta
-    continúa con la siguiente línea (puede traer otro literal). Solo encuentra límites (nunca interpreta el
-    correo): los bytes de un literal se cuentan, así que un "A001 OK" dentro de un literal no completa nada. Igual
-    que imaplib (`.*{(\\d+)}$` sobre la línea sin CRLF). Límites: línea > 1 MiB, literal > 32 MiB, LF sin CR o un
-    tamaño de más de 10 dígitos → FramingError. Las líneas se entregan completas; los literales, por pedazos.
+    A response is a line with CRLF; if it ends in {n} exactly n literal bytes follow and the response
+    continues with the next line (which may carry another literal). It only finds boundaries (it never interprets the
+    mail): a literal's bytes are counted, so an "A001 OK" inside a literal completes nothing. Same
+    as imaplib (`.*{(\\d+)}$` on the line without CRLF). Limits: line > 1 MiB, literal > 32 MiB, LF without CR or a
+    size of more than 10 digits → FramingError. Lines are delivered whole; literals, in pieces.
     """
 
     def __init__(self, max_line: int = MAX_SERVER_LINE, max_literal: int = MAX_SERVER_LITERAL):
@@ -266,7 +266,7 @@ def _literal_size(line: bytes) -> int | None:
 
 
 def _classify(first: bytes, tag: bytes) -> str:
-    """'untagged', 'continuation', 'OK'/'NO'/'BAD' (completa el comando de tag) o 'unexpected'."""
+    """'untagged', 'continuation', 'OK'/'NO'/'BAD' (completes the tag's command) or 'unexpected'."""
     if first.startswith(b"* "):
         return "untagged"
     if first.startswith(b"+"):
@@ -278,10 +278,10 @@ def _classify(first: bytes, tag: bytes) -> str:
     return "unexpected"
 
 
-# --- juez de la sesión de prueba -------------------------------------------------------------------------------
+# --- probe session judge --------------------------------------------------------------------------------------
 
 class _ProbeJudge:
-    """Veredicto del PROXY sobre la sesión de prueba (independiente de lo que crea el hijo)."""
+    """The PROXY's verdict on the probe session (independent of what the child believes)."""
 
     def __init__(self) -> None:
         self.tls_pinned = False
@@ -346,8 +346,8 @@ class _Channel:
     open: bool = True
     tasks: set[asyncio.Task[None]] = field(default_factory=set)
     task: asyncio.Task[None] | None = None
-    # Negativas por VERBO en este canal: solo la primera de cada verbo se audita al momento; las repetidas se
-    # cuentan y salen en UN registro ("imap_refused_repeated", VERBO, n) cuando el canal se cierra.
+    # Refusals per VERB on this channel: only the first of each verb is audited right away; repeats are
+    # counted and go out in ONE record ("imap_refused_repeated", VERB, n) when the channel closes.
     refused_verbs: dict[str, int] = field(default_factory=dict)
 
 
@@ -369,10 +369,10 @@ def _closed_report(error: str) -> dict[str, object]:
 
 
 class ImapReadOnlyProxy:
-    """Proxy de solo lectura hacia el Bridge (ver el docstring del módulo).
+    """Read-only proxy to the Bridge (see the module docstring).
 
-    upstream: (IP de loopback, puerto); ca_file: ruta absoluta de la CA fijada (el certificado del Bridge);
-    server_hostname: nombre que se verifica en el certificado; audit: callback opcional (evento, VERBO[, n]).
+    upstream: (loopback IP, port); ca_file: absolute path of the pinned CA (the Bridge's certificate);
+    server_hostname: name verified in the certificate; audit: optional callback (event, VERB[, n]).
     """
 
     def __init__(self, upstream: tuple[str, int] = ("127.0.0.1", 1143), *, ca_file: str | os.PathLike[str],
@@ -400,11 +400,11 @@ class ImapReadOnlyProxy:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
 
-    # -- API para el gateway (cualquier hilo) --
+    # -- API for the gateway (any thread) --
 
     def new_channel(self) -> tuple[str, int]:
-        """(channel_id, fd del hijo). El fd es el extremo del hijo de un socketpair AF_UNIX SOCK_STREAM, sin
-        heredar: va en Popen(pass_fds=(fd,)) y quien llama lo cierra después del spawn (os.close)."""
+        """(channel_id, child fd). The fd is the child's end of an AF_UNIX SOCK_STREAM socketpair, not
+        inheritable: it goes in Popen(pass_fds=(fd,)) and the caller closes it after the spawn (os.close)."""
         loop = self._ensure_loop()
         ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         ours.setblocking(False)
@@ -415,7 +415,7 @@ class ImapReadOnlyProxy:
         return channel.cid, theirs.detach()
 
     def channel_report(self, channel_id: str) -> dict[str, object]:
-        """Solo contadores. Un canal desconocido (o ya cerrado con close_channel) da probe_ok False."""
+        """Counters only. An unknown channel (or one already closed with close_channel) gives probe_ok False."""
         with self._lock:
             ch = self._channels.get(channel_id)
             if ch is None:
@@ -426,7 +426,7 @@ class ImapReadOnlyProxy:
                     "last_error_class": ch.last_error_class, "channel_open": ch.open}
 
     def close_channel(self, channel_id: str) -> None:
-        """Olvida el canal y corta su control y sus sesiones (el hijo murió o se relanza)."""
+        """Forgets the channel and cuts its control and its sessions (the child died or is being relaunched)."""
         with self._lock:
             ch = self._channels.pop(channel_id, None)
             loop = self._loop
@@ -434,7 +434,7 @@ class ImapReadOnlyProxy:
             loop.call_soon_threadsafe(self._stop_channel, ch)
 
     def close(self) -> None:
-        """Corta todo y detiene el hilo (tests y apagado)."""
+        """Cuts everything and stops the thread (tests and shutdown)."""
         with self._lock:
             channels = list(self._channels.values())
             self._channels.clear()
@@ -449,20 +449,20 @@ class ImapReadOnlyProxy:
             pending = [t for ch in channels for t in (ch.task, *ch.tasks) if t is not None]
             await asyncio.gather(*pending, return_exceptions=True)
 
-        with contextlib.suppress(Exception):     # se apaga igual
+        with contextlib.suppress(Exception):     # shuts down anyway
             asyncio.run_coroutine_threadsafe(shutdown(), loop).result(timeout=5)
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=5)
         if not thread.is_alive():
             loop.close()
 
-    # -- hilo del loop --
+    # -- loop thread --
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._lock:
             if self._loop is None:
                 loop = asyncio.new_event_loop()
-                loop.set_exception_handler(self._loop_exception)   # nada al logger de asyncio
+                loop.set_exception_handler(self._loop_exception)   # nothing to asyncio's logger
                 thread = threading.Thread(target=self._run_loop, args=(loop,), name="imap-proxy", daemon=True)
                 thread.start()
                 self._loop, self._thread = loop, thread
@@ -486,7 +486,7 @@ class ImapReadOnlyProxy:
         else:
             ch.control.close()
 
-    # -- contadores --
+    # -- counters --
 
     def _error(self, ch: _Channel, exc: BaseException | str) -> None:
         with self._lock:
@@ -504,14 +504,14 @@ class ImapReadOnlyProxy:
             seen = ch.refused_verbs.get(verb, 0)
             ch.refused_verbs[verb] = seen + 1
         self._quarantine(ch)
-        if not seen:                       # una sola entrada sellada por verbo y canal (no una por negativa)
+        if not seen:                       # a single sealed entry per verb and channel (not one per refusal)
             self._audit(ch, "imap_refused", verb)
 
     @staticmethod
     def _quarantine(ch: _Channel) -> None:
-        """Una anomalía fuera de la prueba = hijo comprometido: se cortan YA las demás sesiones del canal (la actual
-        termina sola con su BYE) y _serve_channel ya no concede ninguna nueva (falla cerrado). Una S que ya estaba
-        en vuelo (parada en _send_fd) se revisa al volver de _grant y otra vez al inicio de _session."""
+        """An anomaly outside the probe = compromised child: the channel's other sessions are cut NOW (the current one
+        ends on its own with its BYE) and _serve_channel grants no new one (fails closed). An S that was already
+        in flight (stopped in _send_fd) is checked on returning from _grant and again at the start of _session."""
         current = asyncio.current_task()
         for task in list(ch.tasks):
             if task is not current:
@@ -522,18 +522,18 @@ class ImapReadOnlyProxy:
             return
         try:
             self.audit(event, verb, *extra)
-        except Exception as exc:  # noqa: BLE001 - la bitácora no tumba al proxy; queda la clase
+        except Exception as exc:  # noqa: BLE001 - the log does not bring down the proxy; the class is kept
             self._error(ch, exc)
 
     def _audit_repeats(self, ch: _Channel) -> None:
-        """Al cerrarse el canal: un registro por verbo que se negó más de una vez, con cuántas veces más."""
+        """When the channel closes: one record per verb refused more than once, with how many more times."""
         with self._lock:
             repeats = {verb: count - 1 for verb, count in ch.refused_verbs.items() if count > 1}
             ch.refused_verbs.clear()
         for verb, more in sorted(repeats.items()):
             self._audit(ch, "imap_refused_repeated", verb, more)
 
-    # -- canal de control --
+    # -- control channel --
 
     async def _serve_channel(self, ch: _Channel) -> None:
         loop = asyncio.get_running_loop()
@@ -555,7 +555,7 @@ class ImapReadOnlyProxy:
                         await asyncio.wait_for(loop.sock_sendall(sock, REP_ERR), CONTROL_TIMEOUT)
                         continue
                     ours = await self._grant(sock)
-                    if not self._may_grant(ch):     # la anomalía llegó mientras _send_fd esperaba: sin sesión
+                    if not self._may_grant(ch):     # the anomaly arrived while _send_fd was waiting: no session
                         ours.close()
                         self._anomaly(ch)
                         continue
@@ -564,14 +564,14 @@ class ImapReadOnlyProxy:
                     task = asyncio.ensure_future(self._session(ch, ours, None))
                     ch.tasks.add(task)
                     task.add_done_callback(ch.tasks.discard)
-                else:       # S antes de que la prueba pase o tras una anomalía, una segunda P o un byte desconocido
+                else:       # S before the probe passes or after an anomaly, a second P or an unknown byte
                     self._anomaly(ch)
                     await asyncio.wait_for(loop.sock_sendall(sock, REP_ERR), CONTROL_TIMEOUT)
                     if request not in (REQ_PROBE, REQ_SESSION):
                         break
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001 - se cierra el canal; queda la clase
+        except Exception as exc:  # noqa: BLE001 - the channel closes; the class is kept
             self._error(ch, exc)
         finally:
             with self._lock:
@@ -584,13 +584,13 @@ class ImapReadOnlyProxy:
             self._audit_repeats(ch)
 
     def _may_grant(self, ch: _Channel) -> bool:
-        """Una sesión S solo con la prueba de ESTE canal aprobada y cero anomalías: después de la primera, el canal
-        no da ni una más (el gateway mata y relanza al hijo en su próximo uso)."""
+        """An S session only with THIS channel's probe passed and zero anomalies: after the first one, the channel
+        gives no more (the gateway kills and relaunches the child on its next use)."""
         with self._lock:
             return ch.probe_state == "passed" and ch.anomalies == 0
 
     async def _grant(self, control: socket.socket) -> socket.socket:
-        """Socketpair nuevo: un extremo viaja al hijo con K (SCM_RIGHTS), el otro queda aquí."""
+        """New socketpair: one end travels to the child with K (SCM_RIGHTS), the other stays here."""
         ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             await _send_fd(control, theirs.fileno(), CONTROL_TIMEOUT)
@@ -618,7 +618,7 @@ class ImapReadOnlyProxy:
             ch.checked_at = _now()
         return passed
 
-    # -- sesión IMAP --
+    # -- IMAP session --
 
     async def _session(self, ch: _Channel, sock: socket.socket, judge: _ProbeJudge | None) -> None:
         state = SessionState(probe=judge is not None)
@@ -626,12 +626,12 @@ class ImapReadOnlyProxy:
         upstream: _Upstream | None = None
         try:
             reader, writer = await asyncio.open_unix_connection(sock=sock, limit=MAX_CLIENT_LINE)
-            if judge is None and not self._may_grant(ch):      # canal en cuarentena: BYE y nada al Bridge
+            if judge is None and not self._may_grant(ch):      # quarantined channel: BYE and nothing to the Bridge
                 await self._send(writer, BYE_CLOSED)
                 return
             try:
                 upstream = await self._open_upstream()
-            except Exception as exc:  # noqa: BLE001 - sin TLS fijado no hay sesión: BYE y nada más
+            except Exception as exc:  # noqa: BLE001 - no pinned TLS, no session: BYE and nothing else
                 self._error(ch, exc)
                 await self._send(writer, BYE_UNAVAILABLE)
                 return
@@ -655,7 +655,7 @@ class ImapReadOnlyProxy:
             if judge is not None:
                 judge.fail("cancelled")
             raise
-        except Exception as exc:  # noqa: BLE001 - la sesión se corta; queda la clase
+        except Exception as exc:  # noqa: BLE001 - the session is cut; the class is kept
             if judge is not None:
                 judge.fail("error")
             self._error(ch, exc)
@@ -669,7 +669,7 @@ class ImapReadOnlyProxy:
 
     async def _handle(self, ch: _Channel, verdict: Verdict, line: bytes | None, state: SessionState,
                       judge: _ProbeJudge | None, writer: asyncio.StreamWriter, upstream: _Upstream) -> bool:
-        """Atiende un comando. True = la sesión sigue."""
+        """Handles one command. True = the session goes on."""
         action, verb, tag = verdict
         if action == LOCAL and tag is not None:
             await self._send(writer, LOCAL_CAPABILITY + tag + b" OK CAPABILITY completed\r\n")
@@ -705,9 +705,9 @@ class ImapReadOnlyProxy:
 
     async def _relay(self, upstream: _Upstream, writer: asyncio.StreamWriter, line: bytes, tag: bytes, *,
                      logout: bool = False) -> str:
-        """Reenvía una línea y luego las respuestas del Bridge hasta la etiquetada de ESE tag (inclusive). Lo que
-        llegó después queda en el framer y sale con el siguiente comando (siempre en límite de respuesta). En
-        LOGOUT, "* BYE" y luego cierre (sin la etiquetada; RFC 3501 lo permite) también termina: "BYE"."""
+        """Forwards a line and then the Bridge's responses up to the tagged one for THAT tag (inclusive). What
+        arrived after stays in the framer and goes out with the next command (always on a response boundary). On
+        LOGOUT, "* BYE" and then close (without the tagged one; RFC 3501 allows it) also ends: "BYE"."""
         upstream.writer.write(line)
         await asyncio.wait_for(upstream.writer.drain(), self.idle_timeout)
         framer = upstream.framer
@@ -729,7 +729,7 @@ class ImapReadOnlyProxy:
                     if not piece.end:
                         raise UpstreamProtocolError()
                     status = kind
-                elif kind != "untagged":          # '+' (continuación) o un tag ajeno
+                elif kind != "untagged":          # '+' (continuation) or someone else's tag
                     raise UpstreamProtocolError()
                 bye = bye or piece.first.startswith(b"* BYE")
             await self._send(writer, piece.data)
@@ -741,7 +741,7 @@ class ImapReadOnlyProxy:
         await asyncio.wait_for(writer.drain(), self.idle_timeout)
 
     async def _open_upstream(self) -> _Upstream:
-        """TCP al Bridge, saludo "* OK", STARTTLS en claro (solo eso) y TLS con la CA fijada."""
+        """TCP to the Bridge, "* OK" greeting, plain STARTTLS (only that) and TLS with the pinned CA."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.connect_timeout
         raw = socket.socket(self.family, socket.SOCK_STREAM)
@@ -760,9 +760,9 @@ class ImapReadOnlyProxy:
                     break
             if kind != "OK":
                 raise StartTlsRefused()
-            if framer.pending:                    # bytes en claro DESPUÉS del OK: inyección
+            if framer.pending:                    # plain bytes AFTER the OK: injection
                 raise StartTlsInjection()
-            context = ssl.create_default_context(cafile=self.ca_file)   # solo esta CA
+            context = ssl.create_default_context(cafile=self.ca_file)   # only this CA
             remaining = max(0.01, deadline - loop.time())
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(sock=raw, ssl=context, server_hostname=self.server_hostname,
@@ -775,7 +775,7 @@ class ImapReadOnlyProxy:
 
 async def _pre_tls_response(loop: asyncio.AbstractEventLoop, raw: socket.socket, framer: ServerFramer,
                             deadline: float) -> bytes:
-    """Una respuesta completa SIN literal antes del TLS (saludo o respuesta a STARTTLS): su primera línea."""
+    """A complete response WITHOUT a literal before TLS (greeting or STARTTLS response): its first line."""
     while True:
         piece = framer.pull()
         if piece is not None:
@@ -794,7 +794,7 @@ def _wake(waiter: asyncio.Future[None]) -> None:
 
 
 async def _send_fd(sock: socket.socket, fd: int, timeout: float) -> None:
-    """K + fd por SCM_RIGHTS en un socket no bloqueante."""
+    """K + fd over SCM_RIGHTS on a non-blocking socket."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while True:

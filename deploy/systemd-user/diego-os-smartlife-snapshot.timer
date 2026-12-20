@@ -1,0 +1,15 @@
+# Diego OS: Smart Life snapshot every 5 min (and 1 min after the user manager starts).
+# smartlife.day counts each sample as 5 min (SAMPLE_SECONDS) and a gap of more than 15 min as not observed:
+# changing this interval requires changing those constants in src/diego_os/gateway/smartlife.py.
+[Unit]
+Description=Diego OS: Smart Life snapshot (every 5 min)
+Documentation=file:///home/user/proyectos/diego-os/docs/diego-os/11-gateway.md
+
+[Timer]
+OnStartupSec=1min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=diego-os-smartlife-snapshot.service
+
+[Install]
+WantedBy=timers.target

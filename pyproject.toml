@@ -13,7 +13,7 @@ keywords = ["mcp", "model-context-protocol", "personal-data", "quantified-self",
 requires-python = ">=3.12"
 dependencies = [
   "psycopg[binary]>=3.2,<4",
-  # Mismas versiones que ya corren en el stack MCP (proton-mcp, hermes-mcp, hermes-agent, oralb-kpis).
+  # Same versions already running in the MCP stack (proton-mcp, hermes-mcp, hermes-agent, oralb-kpis).
   "fastapi==0.133.1",
   "uvicorn==0.41.0",
   "mcp==2.3.0",
@@ -33,6 +33,7 @@ diego-os = "diego_os.cli:main"
 diego-os-api = "diego_os.api:main"
 diego-os-mcp = "diego_os.mcp_server:main"
 diego-os-remote = "diego_os.remote.cli:main"
+diego-os-location = "diego_os.location:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

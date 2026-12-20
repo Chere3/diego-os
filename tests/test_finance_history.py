@@ -1,4 +1,4 @@
-"""Historia de deudas, proyección y cuadre de tarjetas sobre fotos sintéticas de varios días (con hueco)."""
+"""Debt history, projection and card reconciliation over synthetic snapshots across several days (with a gap)."""
 
 from __future__ import annotations
 
@@ -25,8 +25,8 @@ def state(nu=-250_000, uala=-431_905, loan=8_000_000, near=-100_050):
             card("acc-nu", "Nu", used=250_000),
             card("acc-uala", "Ualá", used=0),
             card("acc-near", "Casi igual", used=100_000),
-            account("acc-only-acc", "Sin módulo", "credit_card"),       # sin módulo → sin card_statement
-            card("acc-only-mod", "Solo módulo", used=40_000),           # sin saldo → sin balance_snapshot
+            account("acc-only-acc", "Sin módulo", "credit_card"),       # no module → no card_statement
+            card("acc-only-mod", "Solo módulo", used=40_000),           # no balance → no balance_snapshot
             account("acc-loan", "Crédito auto", "loan"),
         ],
         "balances": {"acc-chk": 1_000_000, "acc-nu": nu, "acc-uala": uala, "acc-near": near,
@@ -44,7 +44,7 @@ def seeded(dsns):
     with db.connect("dos_writer") as conn:
         seed(conn, D1)
         seed(conn, D2, nu=-300_000)
-        seed(conn, D4, nu=-200_000, loan=7_900_000)                     # 12-03 sin foto
+        seed(conn, D4, nu=-200_000, loan=7_900_000)                     # 12-03 without a snapshot
     return dsns
 
 
@@ -58,7 +58,7 @@ def test_debt_history_per_day_with_gap_as_null(seeded):
         assert days[gap]["total_debt_minor"] is None and days[gap]["credit_card_debt_pesos"] is None
         assert days[gap]["complete"] is None and days[gap]["accounts_without_balance"] is None
     d1 = days["2026-12-01"]
-    cards = 250_000 + 431_905 + 100_050 + 10_000                     # acc-only-mod: saldo desconocido, fuera
+    cards = 250_000 + 431_905 + 100_050 + 10_000                     # acc-only-mod: unknown balance, left out
     assert d1["credit_card_debt_minor"] == cards and d1["complete"] is False
     assert d1["accounts_without_balance"] == [
         {"account_id": "acc-only-mod", "account": "Solo módulo", "type": "credit_card"}]
@@ -66,7 +66,7 @@ def test_debt_history_per_day_with_gap_as_null(seeded):
     assert d1["loan_debt_minor"] == 8_000_000
     assert d1["total_debt_minor"] == cards + 8_000_000 and d1["total_debt_pesos"] == (cards + 8_000_000) / 100
     accounts = {a["account_id"]: a for a in d1["accounts"]}
-    assert "acc-chk" not in accounts                                  # una cuenta de cheques no es deuda
+    assert "acc-chk" not in accounts                                  # a checking account is not debt
     assert accounts["acc-uala"]["balance_minor"] == -431_905 and accounts["acc-uala"]["card_used_minor"] == 0
     assert accounts["acc-uala"]["debt_pesos"] == 4319.05
     assert accounts["acc-only-mod"]["balance_minor"] is None and accounts["acc-only-mod"]["card_used_minor"] == 40_000
@@ -79,7 +79,7 @@ def test_debt_history_rejects_bad_ranges(seeded):
         with pytest.raises(BadQuery):
             fh.debt_history(conn, D2, D1)
         with pytest.raises(BadQuery):
-            fh.debt_history(conn, D1, D1 + timedelta(days=366))          # 367 días incluidos
+            fh.debt_history(conn, D1, D1 + timedelta(days=366))          # 367 days inclusive
         assert len(fh.debt_history(conn, D1, D1 + timedelta(days=365))["days"]) == 366
 
 
@@ -92,7 +92,7 @@ def test_projection_without_interest_and_trend(seeded):
     assert out["current_total_debt_minor"] == total4 and out["monthly_payment_minor"] == 1_000_000
     assert out["months_to_zero"] == math.ceil(total4 / 1_000_000) == 9
     assert out["payoff_month"] == "2027-09"
-    assert out["assumption"].startswith("Sin intereses") and "desconocida, no cero" in out["assumption"]
+    assert out["assumption"].startswith("No interest") and "unknown, not zero" in out["assumption"]
     assert out["complete"] is False and [a["account_id"] for a in out["accounts_without_balance"]] == ["acc-only-mod"]
     trend = out["trend"]
     assert (trend["first_day"], trend["last_day"], trend["span_days"], trend["snapshot_days"]) == (
@@ -121,10 +121,10 @@ def test_projection_no_data_and_insufficient_history(dsns):
 
 def test_absent_balance_is_unknown_debt_not_zero(dsns):
     full = state()
-    full["balances"]["acc-only-mod"] = -40_000                       # todas las cuentas con saldo
+    full["balances"]["acc-only-mod"] = -40_000                       # every account with a balance
     gap = state()
     gap["balances"].update({"acc-nu": None, "acc-only-mod": -40_000, "acc-loan-x": None})
-    gap["accounts"].append(account("acc-loan-x", "Préstamo sin saldo", "loan"))  # null siempre, como en vivo
+    gap["accounts"].append(account("acc-loan-x", "Préstamo sin saldo", "loan"))  # always null, as in production
     no_loans = state()
     no_loans["balances"].update({"acc-only-mod": -40_000, "acc-loan": None, "acc-loan-x": None})
     no_loans["accounts"].append(account("acc-loan-x", "Préstamo sin saldo", "loan"))
@@ -139,7 +139,7 @@ def test_absent_balance_is_unknown_debt_not_zero(dsns):
     d1, d2, d4 = days["2026-12-01"], days["2026-12-02"], days["2026-12-04"]
     assert d1["complete"] is True and d1["accounts_without_balance"] == []
     assert d1["total_debt_minor"] == cards + 8_000_000
-    # La tarjeta sin saldo no "se pagó": su deuda es desconocida y el día lo dice.
+    # The card without a balance was not "paid off": its debt is unknown and the day says so.
     assert d2["complete"] is False and d2["credit_card_debt_minor"] == cards - 250_000
     assert d2["accounts_without_balance"] == [
         {"account_id": "acc-nu", "account": "Nu", "type": "credit_card"},
@@ -147,13 +147,13 @@ def test_absent_balance_is_unknown_debt_not_zero(dsns):
     accounts = {a["account_id"]: a for a in d2["accounts"]}
     assert accounts["acc-loan-x"]["balance_minor"] is None and accounts["acc-loan-x"]["debt_minor"] is None
     assert accounts["acc-nu"]["debt_minor"] is None and accounts["acc-nu"]["card_used_minor"] == 250_000
-    assert d2["loan_debt_minor"] == 8_000_000                         # el préstamo conocido sí suma
-    assert d4["loan_debt_minor"] is None and d4["loan_debt_pesos"] is None    # ningún préstamo con saldo: null
+    assert d2["loan_debt_minor"] == 8_000_000                         # the known loan does add up
+    assert d4["loan_debt_minor"] is None and d4["loan_debt_pesos"] is None    # no loan with a balance: null
     assert d4["total_debt_minor"] == cards and d4["complete"] is False
-    # Proyección: total parcial dicho, y tendencia solo con cuentas conocidas ambos días (no un falso pago).
+    # Projection: partial total stated, and trend only with accounts known on both days (not a false payment).
     assert out["complete"] is False and out["current_total_debt_minor"] == cards
     assert {a["account_id"] for a in out["accounts_without_balance"]} == {"acc-loan", "acc-loan-x"}
-    assert "2 cuenta(s) de deuda sin saldo" in out["assumption"]
+    assert "2 debt account(s) without a balance" in out["assumption"]
     trend = out["trend"]
     assert trend["comparable_accounts"] == 5 and trend["avg_monthly_change_minor"] == 0
     assert {a["account_id"] for a in trend["accounts_not_comparable"]} == {"acc-loan", "acc-loan-x"}
@@ -161,14 +161,14 @@ def test_absent_balance_is_unknown_debt_not_zero(dsns):
 
 def test_same_day_runs_are_a_union(dsns):
     later = state()
-    later["balances"]["acc-nu"] = None                               # la segunda corrida ya no trae su saldo
+    later["balances"]["acc-nu"] = None                               # the second run no longer brings its balance
     with db.connect("dos_writer") as conn:
         seed(conn, D1)
         seed(conn, D1, later)
     with db.connect("dos_reader") as conn:
         d1 = fh.debt_history(conn, D1, D1)["days"][0]
     accounts = {a["account_id"]: a for a in d1["accounts"]}
-    assert accounts["acc-nu"]["balance_minor"] == -250_000           # el saldo de la corrida anterior vale
+    assert accounts["acc-nu"]["balance_minor"] == -250_000           # the earlier run's balance counts
     assert [a["account_id"] for a in d1["accounts_without_balance"]] == ["acc-only-mod"]
 
 
@@ -176,7 +176,7 @@ def test_all_debt_unknown_is_null_not_zero(dsns):
     st = state()
     st["balances"].update({k: None for k in ("acc-nu", "acc-uala", "acc-near", "acc-only-acc", "acc-loan")})
     with db.connect("dos_writer") as conn:
-        seed(conn, D1, st)                                           # solo la cuenta de cheques trae saldo
+        seed(conn, D1, st)                                           # only the checking account brings a balance
     with db.connect("dos_reader") as conn:
         d1 = fh.debt_history(conn, D1, D1)["days"][0]
         out = fh.debt_projection(conn, 100)
@@ -201,11 +201,11 @@ def test_projection_amortizes_only_a_loan_with_a_source_rate(dsns):
         _rated_loan(conn, D1, 1_200_000, 12)
         conn.commit()
     with db.connect("dos_reader") as conn:
-        out = fh.debt_projection(conn, 1_000)                          # 1 %/mes sobre 12,000 pesos
-        stuck = fh.debt_projection(conn, 100)                          # no cubre los 120 de interés
+        out = fh.debt_projection(conn, 1_000)                          # 1 %/month on 12,000 pesos
+        stuck = fh.debt_projection(conn, 100)                          # does not cover the 120 of interest
     expected = math.ceil(-math.log(1 - 0.01 * 12_000 / 1_000) / math.log(1.01))
     assert out["months_to_zero"] == expected == 13 and out["payoff_month"] == "2028-01"
-    assert "tasa" in out["assumption"] and not out["assumption"].startswith("Sin intereses")
+    assert "rate" in out["assumption"] and not out["assumption"].startswith("No interest")
     assert stuck["months_to_zero"] is None and stuck["payoff_month"] is None and "note" in stuck
 
 
@@ -213,7 +213,7 @@ def test_consistency_lists_disagreements_with_origins(seeded):
     with db.connect("dos_reader") as conn:
         out = fh.finance_consistency(conn)
     assert out["day"] == "2026-12-04" and out["status"] == "ok"
-    assert out["compared"] == 3 and out["consistent"] == 1           # "Casi igual" difiere solo 0.50
+    assert out["compared"] == 3 and out["consistent"] == 1           # "Casi igual" differs by only 0.50
     mismatches = {m["account_id"]: m for m in out["mismatches"]}
     assert set(mismatches) == {"acc-nu", "acc-uala"}
     assert mismatches["acc-nu"]["difference_minor"] == 200_000 - 250_000

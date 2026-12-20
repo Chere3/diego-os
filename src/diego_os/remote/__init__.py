@@ -1,1 +1,1 @@
-"""MCP remoto de Diego OS (conector de claude.ai): servidor OAuth 2.1 endurecido y página de aprobación del tailnet."""
+"""Diego OS remote MCP (claude.ai connector): hardened OAuth 2.1 server and tailnet approval page."""

@@ -1,21 +1,21 @@
-"""Rutinas de la casa (dominio `rutina`) desde los ledgers JSON de Hermes. Solo lectura.
+"""House routines (`rutina` domain) from the Hermes JSON ledgers. Read only.
 
-Tres fuentes, para que cada una tenga su propio estado:
-- `smart_wake`: `~/.hermes/state/smart-wake/days/<fecha>.json` → `wake` (alarma de días hábiles y QR del baño).
-- `bedroom_ops`: `~/.hermes/state/bedroom-ops/nights/<noche>.json` → `bedroom_night` (aire, humidificador, escritorio).
-- `hidro`: `~/.hermes/state/hidro/<fecha>.json` → `hidro_morning` (bomba de agua en mañanas de oficina).
+Three sources, so each one has its own status:
+- `smart_wake`: `~/.hermes/state/smart-wake/days/<date>.json` → `wake` (weekday alarm and bathroom QR).
+- `bedroom_ops`: `~/.hermes/state/bedroom-ops/nights/<night>.json` → `bedroom_night` (AC, humidifier, desk).
+- `hidro`: `~/.hermes/state/hidro/<date>.json` → `hidro_morning` (water pump on office mornings).
 
-Reglas:
-- Solo se leen archivos `AAAA-MM-DD.json`: nunca `config.json` (device_id), `confirm.token`, el QR, `temporary-mode`
-  ni `days-off.json` (trae una nota libre). Nada se escribe, toca ni renombra.
-- Allowlist por campo. Un texto solo entra si parece enum (`^[A-Za-z0-9_.:-]{1,64}$`); los errores se reducen a su
-  código (`NOT_CONFIRMED:{...}` → `NOT_CONFIRMED`). Nunca entran `log[]`, títulos de calendario ni `snoozes[].by`.
-- Ausente ≠ cero: lo que falta, `None` o `[]` no se escribe; un archivo sin ningún valor no produce evento.
-- `source_id` = la fecha del archivo. `ts` determinista (hora planeada o medianoche local). Hermes poda los
-  ledgers por retención: que un archivo desaparezca NO es un borrado (no hay soft delete).
-- Un JSON ilegible (o que parsea pero no se puede normalizar) se salta y se cuenta (`skipped_files`). Si todos
-  los de la ventana lo son, falla.
-- Los errores solo se guardan si el desenlace falló: el productor no borra el de un intento previo.
+Rules:
+- Only `YYYY-MM-DD.json` files are read: never `config.json` (device_id), `confirm.token`, the QR, `temporary-mode`
+  or `days-off.json` (it has a free-text note). Nothing is written, touched or renamed.
+- Per-field allowlist. Text only gets in if it looks like an enum (`^[A-Za-z0-9_.:-]{1,64}$`); errors are reduced
+  to their code (`NOT_CONFIRMED:{...}` → `NOT_CONFIRMED`). `log[]`, calendar titles and `snoozes[].by` never get in.
+- Absent ≠ zero: whatever is missing, `None` or `[]` is not written; a file with no value produces no event.
+- `source_id` = the file's date. Deterministic `ts` (planned time or local midnight). Hermes prunes the
+  ledgers by retention: a file disappearing is NOT a deletion (there is no soft delete).
+- An unreadable JSON (or one that parses but cannot be normalized) is skipped and counted (`skipped_files`). If
+  every file in the window is, it fails.
+- Errors are only stored if the outcome failed: the producer does not clear the one from an earlier attempt.
 """
 
 from __future__ import annotations
@@ -42,18 +42,18 @@ HIDRO_DIR = HERMES_STATE / "hidro"
 _FILE = re.compile(r"^\d{4}-\d{2}-\d{2}\.json$")
 _ENUM = re.compile(r"^[A-Za-z0-9_.:\-]{1,64}$")
 _CODE_PART = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
-MAX_FILE_BYTES = 2 * 1024 * 1024  # un ledger real pesa pocos KB
-# Confirmaciones que piden estar de pie (smart_wake_alarm.py). Cancelar o saltar el día no cuenta.
+MAX_FILE_BYTES = 2 * 1024 * 1024  # a real ledger is a few KB
+# Confirmations that require being up (smart_wake_alarm.py). Cancelling or skipping the day does not count.
 WAKE_CONFIRMATIONS = frozenset({"bathroom_qr", "temporary_wake_challenge"})
-# Un archivo que parsea pero trae valores imposibles (anidación absurda, enteros gigantes) se salta.
+# A file that parses but has impossible values (absurd nesting, huge integers) is skipped.
 _BAD_DOC = (ValueError, TypeError, OverflowError, RecursionError)
 
 
 class LedgerUnreadable(RuntimeError):
-    """Todos los archivos de la ventana son ilegibles: no se calla el hueco."""
+    """Every file in the window is unreadable: the gap is not hidden."""
 
 
-# --------------------------------------------------------------------------- valores seguros
+# --------------------------------------------------------------------------- safe values
 
 
 def _enum(value: Any) -> str | None:
@@ -61,7 +61,7 @@ def _enum(value: Any) -> str | None:
 
 
 def _code(value: Any) -> str | None:
-    """Código de error: los segmentos iniciales `A:B:C` con forma de enum; el resto (JSON, frases) se descarta."""
+    """Error code: the leading enum-shaped `A:B:C` segments; the rest (JSON, sentences) is dropped."""
     if not isinstance(value, str):
         return None
     parts: list[str] = []
@@ -79,7 +79,7 @@ def _bool(value: Any) -> bool | None:
 
 
 def _num(value: Any) -> int | float | None:
-    """Número finito; NaN, ±inf y enteros que no caben en un float cuentan como ausentes."""
+    """Finite number; NaN, ±inf and integers that do not fit in a float count as absent."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
@@ -89,7 +89,7 @@ def _num(value: Any) -> int | float | None:
 
 
 def _instant(value: Any) -> datetime | None:
-    """ISO con desfase; sin desfase, inválido o fuera de rango (año 1/9999) cuenta como ausente."""
+    """ISO with offset; no offset, invalid or out of range (year 1/9999) counts as absent."""
     if not isinstance(value, str):
         return None
     try:
@@ -120,13 +120,13 @@ def day_start(day: date) -> datetime:
     return datetime.combine(day, time.min, tzinfo=config.TZ)
 
 
-# --------------------------------------------------------------------------- normalizadores
+# --------------------------------------------------------------------------- normalizers
 
 
 def normalize_wake(day: date, doc: dict[str, Any]) -> Event | None:
     snoozes = [s for s in _list(doc.get("snoozes")) if isinstance(s, dict)]
     final_wake = _instant(doc.get("wake_at"))
-    # La hora planeada no cambia con un snooze: el "from" del primero es la original.
+    # The planned time does not change with a snooze: the first one's "from" is the original.
     planned = (_instant(snoozes[0].get("from")) if snoozes else None) or final_wake
     confirmed = _instant(doc.get("confirmed_at"))
     method = _enum(doc.get("confirmation_method"))
@@ -145,9 +145,9 @@ def normalize_wake(day: date, doc: dict[str, Any]) -> Event | None:
         "calendar_status": _enum(doc.get("calendar_status")),
         "planned_at": _iso(doc.get("planned_at")),
         "confirmed_at": confirmed.isoformat() if confirmed else None,
-        # Solo si de verdad se levantó (QR o reto): desde la alarma vigente (la de después del snooze) hasta
-        # confirmar; negativo = antes de sonar. Una cancelación o un salto por WhatsApp también llenan
-        # confirmed_at, pero no miden nada de levantarse.
+        # Only if he really got up (QR or challenge): from the current alarm (the one after the snooze) to
+        # confirming; negative = before it rang. A cancellation or a skip via WhatsApp also fill
+        # confirmed_at, but they measure nothing about getting up.
         "minutes_to_confirm": (round((confirmed - final_wake).total_seconds() / 60, 1)
                                if confirmed and final_wake and method in WAKE_CONFIRMATIONS else None),
         "confirmation_method": method if confirmed else None,
@@ -158,7 +158,7 @@ def normalize_wake(day: date, doc: dict[str, Any]) -> Event | None:
         "native_alarm_error": _code(native.get("error_type")),
         "native_repeats": len(repeats) or None,
         "native_repeats_verified": sum(r.get("verified") is True for r in repeats) if repeats else None,
-        # El tick solo escribe la llave cuando manda el aviso: sin llave no se afirma nada.
+        # The tick only writes the key when it sends the alert: no key, nothing is asserted.
         "missing_alert_sent": doc.get("missing_alert_sent_at") is not None if "missing_alert_sent_at" in doc else None,
         "missing_alert_sent_at": _iso(doc.get("missing_alert_sent_at")),
         "volume_restore_ok": _bool(volume.get("success")),
@@ -181,17 +181,17 @@ def _off_stage(night: dict[str, Any], key: str) -> dict[str, Any]:
     off = _dict(night.get(f"{key}_off"))
     result = _enum(off.get("result"))
     return _clean({
-        "off_at": _iso(night.get(f"{key}_off_at")),  # apagado programado; el tick lo ejecuta en ≤5 min
+        "off_at": _iso(night.get(f"{key}_off_at")),  # scheduled power-off; the tick runs it within ≤5 min
         "off_result": result,
         "off_attempts": _num(off.get("attempts")),
-        # bedroom_ops.py no borra el error de un intento previo: con resultado final, ese error ya no aplica.
+        # bedroom_ops.py does not clear an earlier attempt's error: with a final result, that error no longer applies.
         "off_error": _code(off.get("error")) if result is None else None,
         "off_post_power": _enum(_dict(off.get("post")).get("power")),
     })
 
 
 def _error_unless_ok(ok: bool | None, error: Any) -> str | None:
-    """El error del arranque sobrevive a un reintento que sí funcionó: solo vale si `ok` no es true."""
+    """The start error survives a retry that did work: it only counts if `ok` is not true."""
     return None if ok is True else _code(error)
 
 
@@ -236,7 +236,7 @@ def normalize_night(evening: date, doc: dict[str, Any]) -> Event | None:
         "wake_source": _enum(plan.get("wake_source")),
         "calendar_status": _enum(plan.get("calendar_status")),
         "start_attempts": _num(start.get("attempts")),
-        "start_at": _iso(start.get("at")),  # último intento de arranque (máx. 3)
+        "start_at": _iso(start.get("at")),  # last start attempt (max 3)
         "start_skipped": _enum(doc.get("start_skipped")),
         "ac": ac, "humidifier": humidifier,
         "monitor": _desk(desk.get("desk_monitor")), "speakers": _desk(desk.get("desk_speakers")),
@@ -245,7 +245,7 @@ def normalize_night(evening: date, doc: dict[str, Any]) -> Event | None:
         return None
     data["evening"] = evening.isoformat()
     if wake:
-        data["wake_date"] = wake.date().isoformat()  # llave para cruzar con fitbit sleep_session.wake_date
+        data["wake_date"] = wake.date().isoformat()  # key to join with fitbit sleep_session.wake_date
     return Event("bedroom_ops", DOMAIN, "bedroom_night", evening.isoformat(), bedtime or day_start(evening), data,
                  {"origin": "hermes", "ledger": "bedroom-ops/nights"})
 
@@ -266,8 +266,8 @@ def normalize_hidro(day: date, doc: dict[str, Any]) -> Event | None:
         "pump_on_errors": errors,
         "first_on_at": on_times[0].isoformat() if on_times else None,
         "last_on_at": on_times[-1].isoformat() if on_times else None,
-        # `fails` de hidro_office.py vuelve a 0 con cada lectura buena: es la racha al último chequeo,
-        # no el total de la mañana (0 = la última lectura del enchufe funcionó).
+        # `fails` in hidro_office.py resets to 0 on each good reading: it is the streak at the last check,
+        # not the morning's total (0 = the last plug reading worked).
         "state_read_fail_streak": _num(doc.get("fails")),
         "pump_off_at": _iso(off.get("at")),
         "pump_off_result": off_result,
@@ -280,11 +280,11 @@ def normalize_hidro(day: date, doc: dict[str, Any]) -> Event | None:
                  data, {"origin": "hermes", "ledger": "hidro"})
 
 
-# --------------------------------------------------------------------------- adaptadores
+# --------------------------------------------------------------------------- adapters
 
 
 class _LedgerAdapter(Adapter):
-    """Un archivo `AAAA-MM-DD.json` por día → a lo más un evento. Sin reconcile: la retención no es borrado."""
+    """One `YYYY-MM-DD.json` file per day → at most one event. No reconcile: retention is not deletion."""
 
     version = "1.0.0"
 
@@ -295,10 +295,10 @@ class _LedgerAdapter(Adapter):
         self.today = today or datetime.now(config.TZ).date()
         self.skipped_files: list[str] = []
 
-    def default_directory(self) -> Path:  # pragma: no cover - interfaz
+    def default_directory(self) -> Path:  # pragma: no cover - interface
         raise NotImplementedError
 
-    def normalize(self, day: date, doc: dict[str, Any]) -> Event | None:  # pragma: no cover - interfaz
+    def normalize(self, day: date, doc: dict[str, Any]) -> Event | None:  # pragma: no cover - interface
         raise NotImplementedError
 
     def start_day(self) -> date | None:
@@ -317,25 +317,25 @@ class _LedgerAdapter(Adapter):
 
     @staticmethod
     def _read(name: str, path: Path) -> tuple[date, dict[str, Any]] | None:
-        """(día, documento) o None si el archivo es ilegible. Solo lectura: no se toca el archivo."""
+        """(day, document) or None if the file is unreadable. Read only: the file is not touched."""
         try:
             day = date.fromisoformat(name[:10])
             if path.stat().st_size > MAX_FILE_BYTES:
                 return None
             doc = json.loads(path.read_bytes())
-        except (OSError, ValueError, RecursionError):  # JSONDecodeError y UnicodeDecodeError son ValueError
+        except (OSError, ValueError, RecursionError):  # JSONDecodeError and UnicodeDecodeError are ValueError
             return None
         return (day, doc) if isinstance(doc, dict) else None
 
     def _event(self, name: str, path: Path) -> tuple[bool, Event | None]:
-        """(legible, evento). El hash se calcula aquí para que un valor imposible salte el archivo, no la corrida."""
+        """(readable, event). The hash is computed here so an impossible value skips the file, not the run."""
         parsed = self._read(name, path)
         if parsed is None:
             return False, None
         try:
             event = self.normalize(*parsed)
             if event is not None:
-                event.data_hash  # noqa: B018 - valida que el dato sea JSON canónico
+                event.data_hash  # noqa: B018 - checks the data is canonical JSON
         except _BAD_DOC:
             return False, None
         return True, event

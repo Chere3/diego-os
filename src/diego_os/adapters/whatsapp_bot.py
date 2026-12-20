@@ -1,41 +1,42 @@
-"""Adaptador `whatsapp_bot` (dominio social): el bot que contesta WhatsApp por Diego, solo CONTEOS por día.
+"""`whatsapp_bot` adapter (social domain): the bot that answers WhatsApp for Diego, only COUNTS per day.
 
-Lee (solo lectura) `~/.t3/projects/whatsapp-manager/data/ledger.jsonl`: bitácora append-only que escribe el
-daemon (`bridge/src/store.js`, `ledger()`), una línea JSON por acción:
+Reads (read only) `~/.t3/projects/whatsapp-manager/data/ledger.jsonl`: append-only log written by the
+daemon (`bridge/src/store.js`, `ledger()`), one JSON line per action:
 `{"at": toISOString() (UTC, Z), "event": ..., ...}`.
 
-Privacidad (es el punto): de cada línea solo se usan `at`, `event` (contra la lista cerrada de nombres de
-engine.js), el valor de `decision` (enum del brain), el largo de `messages` y el valor de `key`, que vive solo en
-memoria para contar chats distintos y nunca se escribe. Nunca salen mensajes, borradores, razones (`why`),
-notas, correcciones, categorías, gates, nombres, teléfonos, llaves de chat, grupos ni ids de stickers, ni como
-conteo por persona.
+Privacy (that is the point): from each line only `at`, `event` (against engine.js's closed list of names),
+the `decision` value (brain enum), the length of `messages` and the `key` value are used; the key lives only in
+memory to count distinct chats and is never written. Messages, drafts, reasons (`why`), notes, corrections,
+categories, gates, names, phone numbers, chat keys, groups and sticker ids never come out, not even as a
+per-person count.
 
-Evento `whatsapp_bot_day`, uno por día local con al menos una línea legible (`source_id` = el día,
-`ts` = medianoche local):
-- `lines` y `events` (conteo por nombre de la lista; un nombre fuera de ella solo se cuenta, en `events_other`).
-- `sent_auto`: turnos que el bot mandó solo (`auto_sent`, `initiative_sent`, `goodnight_sent`,
-  `goodmorning_sent`) y `sent_auto_messages` (mensajes de texto de esos turnos, sin stickers; se omite si una
-  línea no trae la lista). Un turno abortado a medias (`auto_aborted`) no cuenta aunque algo haya salido.
-- `sent_approved`: borradores que Diego aprobó (`draft_approved`) o corrigió (`draft_edited`) y salieron.
-- `sent_on_request`: `send_once` (`wam send`: texto de Diego, sin brain); no cuenta como automático.
-- `drafts_*` (creados, aprobados, editados, rechazados, reemplazados porque Diego contestó él mismo) y `skips`
-  (no contestó porque Diego estaba escribiendo en ese chat).
-- `decisions`: por valor (`reply`/`hold`/`ignore`/`error`; otro valor → `other`), solo de las líneas
-  `decision` (mensajes entrantes). Iniciativa y saludos viven en `events`.
-- `conversations`: chats distintos que el bot atendió (CONVERSATION_EVENTS: decidir, borrador, envío, espera,
-  iniciativa, saludo). No cuentan transcripciones ni media vista (corren en cualquier chat, también en lo que
-  manda Diego), memoria ni `send_once`. Se omite si una de esas líneas no trae llave de texto.
-- `unreadable_lines`: líneas ilegibles que pueden ser de ese día (ver abajo); si aparece, los totales son un
-  mínimo.
-- `complete`: el día ya terminó. Hoy sigue creciendo: se actualiza por data_hash.
-Los totales son ceros medidos: el ledger registra todo lo que hizo el bot (no dice si estuvo caído).
+Event `whatsapp_bot_day`, one per local day with at least one readable line (`source_id` = the day,
+`ts` = local midnight):
+- `lines` and `events` (count per name in the list; a name outside it is only counted, in `events_other`).
+- `sent_auto`: turns the bot sent on its own (`auto_sent`, `initiative_sent`, `goodnight_sent`,
+  `goodmorning_sent`) and `sent_auto_messages` (text messages in those turns, no stickers; omitted if a line
+  lacks the list). A turn aborted halfway (`auto_aborted`) does not count even if something went out.
+- `sent_approved`: drafts Diego approved (`draft_approved`) or corrected (`draft_edited`) that went out.
+- `sent_on_request`: `send_once` (`wam send`: Diego's text, no brain); does not count as automatic.
+- `drafts_*` (created, approved, edited, rejected, superseded because Diego answered himself) and `skips`
+  (did not answer because Diego was typing in that chat).
+- `decisions`: by value (`reply`/`hold`/`ignore`/`error`; any other value → `other`), only from `decision`
+  lines (incoming messages). Initiative and greetings live in `events`.
+- `conversations`: distinct chats the bot handled (CONVERSATION_EVENTS: decide, draft, send, wait,
+  initiative, greeting). Transcriptions and seen media do not count (they run in any chat, including what
+  Diego sends), nor memory or `send_once`. Omitted if one of those lines lacks a text key.
+- `unreadable_lines`: unreadable lines that may belong to that day (see below); if present, the totals are a
+  minimum.
+- `complete`: the day is over. Today keeps growing: it is updated by data_hash.
+The totals are measured zeros: the ledger records everything the bot did (it does not say if it was down).
 
-Ilegibles: JSON roto, no-objeto, sin `event` de texto o sin `at` con zona se saltan y se cuentan
-(`skipped_lines`). El ledger va en orden, así que cada una se carga a `unreadable_lines` del día de la línea
-legible anterior y del de la siguiente. Una cola sin salto de línea es un append en curso: se ignora y se lee en
-la siguiente corrida. Falla (`LedgerUnreadable`) si hay líneas y ninguna se puede leer, o si las últimas
-TAIL_UNREADABLE completas son ilegibles (cambió el formato). Archivo vacío = sin eventos (el watchdog avisa si
-dejan de llegar). Si el archivo falta, falla. Sin borrados: rotar o podar el ledger no es un borrado en origen.
+Unreadable: broken JSON, non-object, no text `event` or no `at` with a zone are skipped and counted
+(`skipped_lines`). The ledger is in order, so each one is charged to the `unreadable_lines` of the day of the
+previous readable line and of the next one. A tail without a newline is an append in progress: it is ignored
+and read on the next run. Fails (`LedgerUnreadable`) if there are lines and none can be read, or if the last
+TAIL_UNREADABLE complete lines are unreadable (the format changed). Empty file = no events (the watchdog
+alerts if they stop arriving). If the file is missing, it fails. No deletions: rotating or pruning the ledger is
+not a deletion at the source.
 """
 
 from __future__ import annotations
@@ -57,11 +58,11 @@ DOMAIN = "social"
 TYPE = "whatsapp_bot_day"
 DEFAULT_DAYS = 30
 ORIGIN = "whatsapp-manager"
-MAX_LINE_BYTES = 1024 * 1024  # una línea real pesa < 2 KB
-# Un crash a media escritura deja UNA línea rota; varias seguidas al final del archivo = cambió el formato.
+MAX_LINE_BYTES = 1024 * 1024  # a real line is < 2 KB
+# A crash mid-write leaves ONE broken line; several in a row at the end of the file = the format changed.
 TAIL_UNREADABLE = 3
-# Lista cerrada: todo nombre que bridge/src/engine.js le pasa a store.ledger() (`${mode}_*` con
-# mode = goodnight|goodmorning). Un nombre fuera de la lista solo se cuenta: nunca sale tal cual.
+# Closed list: every name bridge/src/engine.js passes to store.ledger() (`${mode}_*` with
+# mode = goodnight|goodmorning). A name outside the list is only counted: it never comes out as is.
 EVENT_NAMES = frozenset({
     "decision", "shadow", "stale_decision", "skip", "deferred_asleep", "woke_up", "reply_now",
     "auto_sent", "auto_aborted",
@@ -71,7 +72,7 @@ EVENT_NAMES = frozenset({
     "send_once", "story_added", "sticker_added", "memory_updated", "memory_dreamt",
     "audio_transcribed", "audio_transcribe_failed", "media_seen", "media_see_failed",
 })
-# Líneas de un chat que el bot atendió. Todas traen `key` salvo `goodmorning_skipped` fuera de horario.
+# Lines from a chat the bot handled. All have `key` except `goodmorning_skipped` outside hours.
 CONVERSATION_EVENTS = frozenset({
     "decision", "shadow", "stale_decision", "skip", "deferred_asleep", "reply_now", "auto_sent", "auto_aborted",
     "draft", "draft_approved", "draft_edited", "draft_rejected", "draft_superseded", "draft_send_failed",
@@ -79,7 +80,7 @@ CONVERSATION_EVENTS = frozenset({
     "goodmorning", "goodmorning_sent", "goodmorning_skipped",
 })
 KEYLESS_OK = frozenset({"goodmorning_skipped"})
-# scripts/brain.py: SCHEMA.decision (reply|hold|ignore) más `error` cuando el brain falla.
+# scripts/brain.py: SCHEMA.decision (reply|hold|ignore) plus `error` when the brain fails.
 DECISIONS = ("reply", "hold", "ignore", "error")
 AUTO_SENT = ("auto_sent", "initiative_sent", "goodnight_sent", "goodmorning_sent")
 APPROVED_SENT = ("draft_approved", "draft_edited")
@@ -95,7 +96,7 @@ DERIVED = {
 
 
 class LedgerUnreadable(RuntimeError):
-    """Ninguna línea se puede leer, o las últimas no (cambió el formato): no se calla el hueco."""
+    """No line can be read, or the last ones cannot (the format changed): the gap is not hidden."""
 
 
 def default_ledger() -> Path:
@@ -109,7 +110,7 @@ def day_start(day: date) -> datetime:
 
 
 def _instant(value: Any) -> datetime | None:
-    """`at` de store.js. Sin zona, inválido o fuera de rango (año 1/9999) cuenta como ilegible."""
+    """`at` from store.js. No zone, invalid or out of range (year 1/9999) counts as unreadable."""
     if not isinstance(value, str) or len(value) > 64:
         return None
     try:
@@ -120,10 +121,10 @@ def _instant(value: Any) -> datetime | None:
 
 
 def parse_line(raw: bytes) -> tuple[date, dict[str, Any]] | None:
-    """(día local, línea) o None si es ilegible."""
+    """(local day, line) or None if unreadable."""
     try:
         doc = json.loads(raw)
-    except (ValueError, RecursionError):  # JSONDecodeError y UnicodeDecodeError son ValueError
+    except (ValueError, RecursionError):  # JSONDecodeError and UnicodeDecodeError are ValueError
         return None
     if not isinstance(doc, dict) or not isinstance(doc.get("event"), str):
         return None
@@ -140,7 +141,7 @@ class _Day:
     decisions: Counter[str] = field(default_factory=Counter)
     auto_messages: int = 0
     auto_messages_known: bool = True
-    keys: set[str] = field(default_factory=set)  # solo en memoria para contar; nunca salen
+    keys: set[str] = field(default_factory=set)  # in memory only, for counting; they never go out
     keys_known: bool = True
 
     def add(self, doc: dict[str, Any]) -> None:
@@ -191,14 +192,14 @@ class WhatsAppBotAdapter(Adapter):
         return day <= self.today and (self.start is None or day >= self.start)
 
     def _lines(self) -> Iterator[bytes | None]:
-        """Líneas completas (None = más larga que MAX_LINE_BYTES). Corta solo en `\\n`: los mensajes pueden
-        traer U+2028 y store.js tampoco corta ahí. Abre en solo lectura; no bloquea ni toca el archivo."""
+        """Complete lines (None = longer than MAX_LINE_BYTES). Splits only on `\\n`: messages may contain
+        U+2028 and store.js does not split there either. Opens read only; does not lock or touch the file."""
         with self.path.open("rb") as f:
             while raw := f.readline(MAX_LINE_BYTES + 1):
                 if raw.endswith(b"\n"):
                     yield raw
                     continue
-                if len(raw) <= MAX_LINE_BYTES:  # EOF sin `\n`: el daemon está escribiendo esta línea
+                if len(raw) <= MAX_LINE_BYTES:  # EOF without `\n`: the daemon is writing this line
                     self.partial_tail = True
                     return
                 while (rest := f.readline(MAX_LINE_BYTES + 1)) and not rest.endswith(b"\n"):
@@ -213,8 +214,8 @@ class WhatsAppBotAdapter(Adapter):
             raise FileNotFoundError("whatsapp-manager ledger not found")
         self.skipped_lines, self.partial_tail = 0, False
         days: dict[date, _Day] = {}
-        complete = pending = 0  # pending: ilegibles desde la última línea legible
-        last: date | None = None  # día de la última línea legible, dentro o fuera de la ventana
+        complete = pending = 0  # pending: unreadable lines since the last readable one
+        last: date | None = None  # day of the last readable line, inside or outside the window
         for raw in self._lines():
             if raw is not None and not raw.strip():
                 continue
@@ -227,7 +228,7 @@ class WhatsAppBotAdapter(Adapter):
             day, doc = parsed
             if self._in_window(day):
                 days.setdefault(day, _Day()).add(doc)
-            _blame(days, {last, day}, pending)  # el ledger va en orden: son de alguna de sus vecinas
+            _blame(days, {last, day}, pending)  # the ledger is in order: they belong to one of their neighbors
             pending, last = 0, day
         if complete and last is None:
             raise LedgerUnreadable(f"{complete} of {complete} ledger lines unreadable")
@@ -262,7 +263,7 @@ class WhatsAppBotAdapter(Adapter):
 
 
 def _blame(days: dict[date, _Day], candidates: set[date | None], n: int) -> None:
-    """Carga n líneas ilegibles a los días candidatos que se emiten (los demás no tienen evento)."""
+    """Charges n unreadable lines to the candidate days that are emitted (the others have no event)."""
     for day in candidates:
         if n and day is not None and day in days:
             days[day].unreadable += n
