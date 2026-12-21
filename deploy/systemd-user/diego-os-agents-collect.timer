@@ -1,0 +1,15 @@
+# Diego OS: agents collector every 5 min (and 2 min after the user manager starts). The limit windows come from the providers
+# at most every 2 min (limits TTL), GitHub at most every 10 min; the log scan only reads what was appended.
+# The snapshots count as stale after 20 min (src/diego_os/agents/snapshot.py): change both together.
+[Unit]
+Description=Diego OS: agents collector (every 5 min)
+Documentation=file:///home/user/proyectos/diego-os/docs/diego-os/17-agents.md
+
+[Timer]
+OnStartupSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=diego-os-agents-collect.service
+
+[Install]
+WantedBy=timers.target

@@ -86,7 +86,7 @@ def test_query_events_and_timeline(session):
 
 def test_status_card_and_cross(session):
     _, data = session.call("get_source_status", {})
-    assert {s["source"] for s in data["sources"]} == {"fitbit", "diego_money", "tenaz", "diego_money_balances", "oralb", "kasa_energy", "smart_wake", "bedroom_ops", "hidro", "career_ops", "tivra", "linkedin", "whatsapp_bot", "cuadra", "uag_canvas"}
+    assert {s["source"] for s in data["sources"]} == {"fitbit", "diego_money", "tenaz", "diego_money_balances", "oralb", "kasa_energy", "smart_wake", "bedroom_ops", "hidro", "career_ops", "tivra", "linkedin", "whatsapp_bot", "cuadra", "uag_canvas", "agents"}
     _, data = session.call("get_monthly_card", {"month": "2026-10"})
     assert data["status"] == "not_generated"
     _, data = session.call("get_sleep_vs_tenaz", {"since": "2026-11-15", "until": "2026-11-15"})

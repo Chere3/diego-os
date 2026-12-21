@@ -19,8 +19,10 @@ LANDLOCK_CMD = (
 # uag_canvas runs with two Landlock layers: landlock_exec.py restricts the network (TCP 443 and 15432 only, no bind,
 # --scope, --no-dbus) from execve, and --confine-fs preloads the 1Password secrets, stops the op daemon and locks the
 # FS read-only (no access to the 1Password token) before talking to Canvas.
+# tivra reads the dashboard API on loopback (18794) with the API's own token (aggregates only, adapters/tivra.py): it
+# runs under the same two layers as uag_canvas, loopback only (Postgres, the API and 1Password Connect). If the API is down the run fails.
 SOURCES = ("fitbit", "diego_money", "diego_money_balances", "oralb", "kasa_energy", "smart_wake",
-           "bedroom_ops", "hidro", "career_ops", "linkedin", "whatsapp_bot", "uag_canvas")
+           "bedroom_ops", "hidro", "career_ops", "linkedin", "whatsapp_bot", "uag_canvas", "tivra", "agents")
 PENDING_SOURCES = ("cuadra",)
 LANDLOCK_WRAPPERS = {
     "uag_canvas": (
@@ -31,11 +33,30 @@ LANDLOCK_WRAPPERS = {
         "--no-dbus",
         "--",
     ),
+    "tivra": (
+        *LANDLOCK_CMD,
+        "--connect-tcp", "15432,18794,18890",   # db, the dashboard API, 1Password Connect (no 443: loopback only)
+        "--bind-tcp", "none",
+        "--scope",
+        "--no-dbus",
+        "--",
+    ),
+    # agents only reads the collector's sanitized snapshots (a local folder) and writes Postgres: the database and
+    # 1Password Connect on loopback, nothing else. No --confine-fs: it must read ~/.local/state/diego-os/agents.
+    "agents": (
+        *LANDLOCK_CMD,
+        "--connect-tcp", "15432,18890",
+        "--bind-tcp", "none",
+        "--scope",
+        "--no-dbus",
+        "--",
+    ),
 }
 EXTRA_ARGS = {
     "uag_canvas": ("--confine-fs",),
+    "tivra": ("--confine-fs",),
 }
-TIMEOUT_SECONDS = 900
+TIMEOUT_SECONDS = 900   # tivra alone is ~30 s per day read (3 days by default)
 
 
 def command_for(source: str) -> list[str]:

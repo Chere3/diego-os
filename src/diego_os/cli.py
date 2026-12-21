@@ -18,7 +18,7 @@ from .secrets import SecretUnavailable
 # Default window per adapter (None = full history; diego_money_balances always snapshots today).
 DEFAULT_DAYS = {"fitbit": 7, "diego_money": 120, "tenaz": None, "diego_money_balances": 1, "oralb": 14,
                 "kasa_energy": 7, "smart_wake": 30, "bedroom_ops": 30, "hidro": 30, "career_ops": None,
-                "linkedin": 14, "whatsapp_bot": 30, "cuadra": None, "uag_canvas": None}
+                "linkedin": 14, "whatsapp_bot": 30, "cuadra": None, "uag_canvas": None, "tivra": 3, "agents": 3}
 
 
 def _confine_readonly_fs(adapter: object) -> None:
@@ -259,6 +259,10 @@ def _smartlife_snapshot(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    args_in = sys.argv[1:] if argv is None else argv
+    if args_in[:1] == ["agents"]:       # the agents collector has its own parser and never loads the database layer
+        from .agents import cli as agents_cli
+        return agents_cli.main(args_in[1:])
     # Short commands (adapters, brief-context, attest, watchdog…): shared in-RAM secret cache (secret_cache.py),
     # so each run doesn't spend the 1Password daily limit. Never the backup key.
     from . import secrets

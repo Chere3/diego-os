@@ -74,8 +74,59 @@ def _err(coro: Any) -> LiveError:
 def test_only_allowlisted_namespaces_and_no_message_sources():
     namespaces = {s.tool.partition(".")[0] for s in LIVE.values() if s.tool != "gateway_status"}
     assert namespaces <= set(api_live.LIVE_NAMESPACES)
-    assert not namespaces & {"proton", "teams", "tivra"}
+    assert not namespaces & {"proton", "teams"}
     assert "proton" not in api_live.LIVE_NAMESPACES and "teams" not in api_live.LIVE_NAMESPACES
+    assert api_live.OWNER_ONLY_NAMESPACES == {"tivra", "usage", "projects"} <= set(api_live.LIVE_NAMESPACES)
+    # Owner only. Spans and minutes are read ONLY by the composed day summary (aggregates, never raw rows).
+    assert {s.tool for s in LIVE.values() if s.namespace == "tivra"} == {
+        "tivra.tivra_health", "tivra.tivra_adherence_day", "tivra.tivra_adherence_range", "tivra.tivra_blocks",
+        "tivra.tivra_spans"}
+    assert [k for k, s in LIVE.items() if s.tool == "tivra.tivra_spans"] == ["tivra_day"]
+    assert LIVE["tivra_day"].compose is not None and LIVE["tivra_day"].needs_day
+
+
+def test_tivra_is_owner_only_and_the_family_door_never_reaches_it():
+    gw = FakeGateway()
+    h = hub(gw)
+    for key in ("tivra_health", "tivra_adherence_week"):
+        assert _err(h.get(key, client="family")).code == "unknown_key"          # as if it did not exist
+    assert _err(h.get("tivra_blocks", date(2026, 12, 16), client="family")).status == 404
+    assert gw.calls == []
+    run(h.get("tivra_health"))                                                   # Diego's role
+    assert gw.calls == [("tivra.tivra_health", {}, "dashboard")]
+
+
+def test_tivra_arguments_are_built_by_the_server():
+    gw = FakeGateway()
+    h = hub(gw)
+    run(h.get("tivra_adherence_day", date(2026, 12, 16)))
+    run(h.get("tivra_blocks", date(2026, 12, 16)))
+    run(h.get("tivra_adherence_week"))
+    assert gw.calls[0][:2] == ("tivra.tivra_adherence_day", {"date": "2026-12-16"})
+    assert gw.calls[1][:2] == ("tivra.tivra_blocks", {"date": "2026-12-16"})
+    assert gw.calls[2][:2] == ("tivra.tivra_adherence_range", {"from": "2026-12-11", "to": "2026-12-17"})
+    assert _err(h.get("tivra_adherence_day")).code == "day_required"
+
+
+@pytest.mark.parametrize("payload", [
+    {"aviso": "x", "data": {"error": "no_derived_data"}},     # Tivra 0.3.x wraps its errors
+    {"error": "no_derived_data"},
+    {"aviso": "x", "data": {"error": "locked"}},
+    {"error": "paused"},
+])
+def test_tivra_gaps_arrive_as_a_fixed_word_never_as_tivra_text(payload):
+    word = payload.get("error") or payload["data"]["error"]
+    for is_error in (True, False):
+        gw = FakeGateway({"tivra.tivra_health": _result(payload, error=is_error)})
+        out = run(hub(gw).get("tivra_health"))
+        assert out["data"] == {"gap": word}
+
+
+def test_tivra_other_errors_are_a_gap_in_the_source_not_a_word_from_tivra():
+    gw = FakeGateway({"tivra.tivra_health": _result({"aviso": "x", "data": {"error": "SECRET text"}}, error=True)})
+    assert _err(hub(gw).get("tivra_health")).code == "source_unavailable"
+    gw = FakeGateway({"tivra.tivra_health": _result({"state": "unlocked", "database": "ok"})})
+    assert run(hub(gw).get("tivra_health"))["data"] == {"state": "unlocked", "database": "ok"}
 
 
 def test_unknown_key_and_gateway_off():
@@ -260,6 +311,47 @@ def test_api_endpoint_maps_errors(monkeypatch):
         assert r.status_code == 503 and r.json() == {"detail": {"error": "gateway_off"}}
 
 
+def test_api_tivra_live_keys_are_owner_only_over_http():
+    """The family token (a public door) gets the same 404 as for a key that does not exist, and Tivra is never called."""
+    from fastapi.testclient import TestClient
+
+    from diego_os import api, family
+
+    owner, fam = "o" * 40, "f" * 40
+    gw = FakeGateway({"tivra.tivra_health": _result({"aviso": "x", "data": {"state": "unlocked", "database": "ok"}})})
+    rules = family.Rules.build(["zzzz-no-match"], ["zzzz no match"])
+    app = api.create_app(token=owner, reader_conninfo="", family_token=fam, family_rules=rules,
+                         live=LiveHub(gw, today=lambda: TODAY))
+    with TestClient(app) as c:
+        denied = c.get("/os/api/live/tivra_health", headers={"Authorization": f"Bearer {fam}"})
+        assert denied.status_code == 404 and denied.json() == {"detail": {"error": "unknown_key"}}
+        assert gw.calls == []
+        ok = c.get("/os/api/live/tivra_health", headers={"Authorization": f"Bearer {owner}"})
+        assert ok.status_code == 200 and ok.json()["data"]["data"]["state"] == "unlocked"
+        assert gw.calls == [("tivra.tivra_health", {}, "dashboard")]
+
+
+def test_gateway_status_hides_owner_only_namespaces_from_the_family_and_is_cached_per_role():
+    status = {"remotes": [{"namespace": "money", "reachable": True}, {"namespace": "tivra", "reachable": True,
+                                                                      "verified_tools": ["tivra_spans"]}], "audit": {"sealed": True}}
+    gw = FakeGateway({"gateway_status": _result(status)})
+    h = hub(gw)
+    owner = run(h.get("gateway_status"))
+    assert [r["namespace"] for r in owner["data"]["remotes"]] == ["money", "tivra"]
+    family = run(h.get("gateway_status", client="family"))
+    assert [r["namespace"] for r in family["data"]["remotes"]] == ["money"] and "tivra" not in json.dumps(family)
+    assert len(gw.calls) == 2                                    # the owner's cached copy was not served to the family
+    again = run(h.get("gateway_status", client="family"))
+    assert again["cached"] is True and "tivra" not in json.dumps(again)
+    assert run(h.get("gateway_status"))["data"]["remotes"][1]["namespace"] == "tivra"
+
+
+@pytest.mark.parametrize("payload", [{"error": "something_else"}, {"aviso": "x", "data": {"error": "internal SECRET"}}])
+def test_tivra_unknown_error_words_are_a_source_gap_even_without_is_error(payload):
+    gw = FakeGateway({"tivra.tivra_health": _result(payload)})
+    assert _err(hub(gw).get("tivra_health")).code == "source_unavailable"
+
+
 def test_api_unit_network_layer_matches_the_restricted_gateway():
     """The ExecStart of diego-os-api.service allows EXACTLY what the live namespaces need (Postgres, money, alexa and
     the hermes helper) plus 443/53 at startup; bind only to 18794 and the family door 18797; never 1143 (proton) or
@@ -281,7 +373,7 @@ def test_api_unit_network_layer_matches_the_restricted_gateway():
     policy = ll.parse_policy(opts)
     gcfg = restrict(load(root / "deploy" / "gateway.toml"), namespaces=api_live.LIVE_NAMESPACES)
     runtime = server.runtime_tcp_ports(gcfg)
-    assert runtime == {15432, 18882, 18787, 8642, 8644}
+    assert runtime == {15432, 18882, 18787, 8642, 8644, 4251}   # 4251: tivra-server's loopback MCP (owner-only keys)
     assert policy.connect == runtime | server.STARTUP_ONLY_TCP | {server.OP_CONNECT_TCP}   # Connect: only at startup
     assert policy.bind == {18794, 18797} and policy.scope
     assert cmd[0].endswith("/.venv/bin/diego-os-api") and "--gateway" in cmd

@@ -29,6 +29,8 @@ Documentation = "https://github.com/Chere3/diego-os/blob/main/docs/ARCHITECTURE.
 Issues = "https://github.com/Chere3/diego-os/issues"
 
 [project.scripts]
+diego-os-usage-mcp = "diego_os.agents.usage_mcp:main"
+diego-os-projects-mcp = "diego_os.agents.projects_mcp:main"
 diego-os = "diego_os.cli:main"
 diego-os-api = "diego_os.api:main"
 diego-os-mcp = "diego_os.mcp_server:main"

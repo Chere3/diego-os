@@ -31,6 +31,12 @@ from pathlib import Path
 from typing import Any
 
 PERSONAL = "Personal"
+# Never for the family, whoever asks and whatever the route: Tivra's attention history (domain `atencion`, source
+# `tivra`) is the most sensitive data Diego OS holds. Everything else the family sees; this is a closed denylist of
+# two words, applied to every JSON response (an event row, a domain map, a sources row).
+HIDDEN_DOMAINS = frozenset({"atencion", "desarrollo"})
+HIDDEN_SOURCES = frozenset({"tivra", "agents"})
+HIDDEN_WORDS = HIDDEN_DOMAINS | HIDDEN_SOURCES
 # In a censored object, these fields say "Personal" (if present)…
 NAME_KEYS = frozenset({"category", "budget", "name", "description", "merchant", "title", "label"})
 # …these stay (amounts, dates, currency, account, type; also every `*_minor`), and the rest is removed.
@@ -55,6 +61,18 @@ def normalize(text: str) -> str:
 
 def _number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _word(value: Any) -> str | None:
+    return value.strip().casefold() if isinstance(value, str) else None
+
+
+def hidden(value: Any) -> bool:
+    """An event, a source row or a bare word that belongs to the hidden Tivra data."""
+    if isinstance(value, str):
+        return _word(value) in HIDDEN_WORDS
+    return isinstance(value, dict) and (_word(value.get("domain")) in HIDDEN_DOMAINS
+                                        or _word(value.get("source")) in HIDDEN_SOURCES)
 
 
 def _id_key(key: str) -> bool:
@@ -106,9 +124,12 @@ class Rules:
         if isinstance(value, str):
             return PERSONAL if self.censored(value) else value
         if isinstance(value, list):
-            return [self.censor(v) for v in value]
+            return [self.censor(v) for v in value if not hidden(v)]
         if not isinstance(value, dict):
             return value
+        if hidden(value):
+            return {}
+        value = {k: v for k, v in value.items() if _word(k) not in HIDDEN_WORDS}
         if self._hit(value):
             return self._scrub(value)
         parent_hit = any(isinstance(v, dict) and self._hit(v) for v in value.values())

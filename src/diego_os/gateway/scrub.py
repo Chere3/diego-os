@@ -33,6 +33,11 @@ configured; without it, the result passes as always):
   · `forbid`: substrings that no string may contain (e.g. "://": a URL where there should only be hosts and
     names), also in text that is not JSON;
   · `max_length`: no longer string (screen text stuffed into a short field).
+- `remote_keys` (optional, per tool, ONLY for the claude.ai remote; `KeyAllowlist`): the keys a result may carry, at
+  any depth, in `structuredContent`, in every JSON text block and in JSON inside strings. A key outside the list, a
+  text that is not JSON, or a tool without an entry withholds the whole result (Withheld). The names under a `columns` key (a table sent as
+  columns + rows) count as keys. Compared like
+  drop_keys (NFKC, casefold, only [a-z0-9]: `c-a-t` is `cat`), but the whole key must match (not "contains"): `captured_title` is not allowed just because `captured` is.
 - Known limit: it does not cover homoglyphs (a Cyrillic "с" instead of "c"). This catches a scope bug in the service,
   not a hostile server; against that there is the tool allowlist and its own filter.
 """
@@ -191,3 +196,57 @@ class KeyDropper:
         if isinstance(structured, dict):
             out["structuredContent"] = self._strip(structured, 0)[0]
         return out
+
+
+class KeyAllowlist:
+    """Per-tool allowlist of JSON keys (config `remote_keys`). Only applied on the claude.ai remote.
+
+    Unlike KeyDropper it never rewrites anything: a result either carries only allowed keys or is withheld. This is
+    the allowlist half of the review of 2026-12-19 (a new key Tivra adds tomorrow does not reach claude.ai by itself)."""
+
+    def __init__(self, by_tool: Mapping[str, Iterable[str]]):
+        self.by_tool = {tool: frozenset(normalize_key(k) for k in keys) for tool, keys in by_tool.items()}
+
+    def __bool__(self) -> bool:
+        return bool(self.by_tool)
+
+    def _walk(self, value: Any, allowed: frozenset[str], depth: int) -> None:
+        if depth > MAX_DEPTH:
+            raise Withheld("too deep")
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if normalize_key(str(key)) not in allowed:
+                    raise Withheld("a key is not in the allowlist")
+                # A table sent as {"columns": [names], "rows": [[…]]} (tivra_minutes): its column names are keys too.
+                if normalize_key(str(key)) == "columns" and (
+                        not isinstance(item, list)
+                        or not all(isinstance(c, str) and normalize_key(c) in allowed for c in item)):
+                    raise Withheld("a column is not in the allowlist")
+                self._walk(item, allowed, depth + 1)
+        elif isinstance(value, list):
+            for item in value:
+                self._walk(item, allowed, depth + 1)
+        elif isinstance(value, str) and value.lstrip().startswith(("{", "[")):
+            parsed = _loads(value)
+            if parsed is not _NOT_JSON and isinstance(parsed, (dict, list)):
+                self._walk(parsed, allowed, depth + 1)
+
+    def check(self, tool: str, result: Mapping[str, Any]) -> None:
+        """result: the already-cleaned MCP result (KeyDropper.result). Raises Withheld; returns None if it passes."""
+        allowed = self.by_tool.get(tool)
+        if allowed is None:
+            raise Withheld("tool has no allowlist")
+        content = result.get("content")
+        for block in content if isinstance(content, list) else []:
+            text = block.get("text") if isinstance(block, Mapping) else None
+            # Only {"type": "text", "text": …}: a resource, an image or a block carrying `_meta`/annotations could
+            # hide anything outside the keys this walk reads.
+            if (not isinstance(text, str) or block.get("type") != "text" or set(block) - {"type", "text"}):
+                raise Withheld("non-text content")
+            parsed = _loads(text)
+            if parsed is _NOT_JSON or not isinstance(parsed, (dict, list)):
+                raise Withheld("a text block is not a JSON object")
+            self._walk(parsed, allowed, 0)
+        structured = result.get("structuredContent")
+        if isinstance(structured, dict):
+            self._walk(structured, allowed, 0)

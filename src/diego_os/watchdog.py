@@ -41,7 +41,8 @@ LABELS = {"fitbit": "Fitbit", "diego_money": "Diego Money", "tenaz": "Tenaz",
           "bedroom_ops": "the bedroom routine", "hidro": "the water pump (hidro)", "career_ops": "career-ops",
           "linkedin": "LinkedIn (Director KPIs)", "whatsapp_bot": "WhatsApp (reply bot)",
           "cuadra": "cuadra (reconciled statements)",
-          "uag_canvas": "UAG Canvas (assignments and grades)"}
+          "uag_canvas": "UAG Canvas (assignments and grades)",
+          "tivra": "Tivra (attention history)", "agents": "the agents module (usage and projects)"}
 UAG_TOKEN_WARN_DAYS = 10
 
 
@@ -117,10 +118,47 @@ def secret_problems() -> dict[str, str]:
     return found
 
 
+AGENTS_CREDENTIAL_EXPIRED_HOURS = 36        # the CLIs renew their token whenever they run: a day and a half means unused
+AGENTS_EXHAUST_PERCENT = 85
+
+
+def agents_problems(*, now: float | None = None) -> dict[str, str]:
+    """Agents module (docs/diego-os/17-agents.md): a provider credential that has stayed expired, and a limit window that
+    will run out before it resets. Reads the collector's snapshot only. A missing or stale snapshot says nothing here: the
+    `agents` adapter already fails on it (adapter:agents)."""
+    from .agents import snapshot
+
+    found: dict[str, str] = {}
+    try:
+        doc = snapshot.usage()
+    except snapshot.SnapshotUnavailable:
+        return found
+    if snapshot.freshness(doc, now=now)["stale"]:
+        return found
+    for provider, lim in (doc.get("limits") or {}).items():
+        label = {"claude": "Claude", "codex": "Codex"}.get(provider, provider)
+        expired = lim.get("expired_for_seconds")
+        if lim.get("status") == "credential_expired" and isinstance(expired, int) \
+                and expired >= AGENTS_CREDENTIAL_EXPIRED_HOURS * 3600:
+            found[f"agents:credential-{provider}"] = (
+                f"The {label} login has been expired for {expired // 3600} h, so its usage limits are not being read. "
+                f"Run the {provider} CLI once to renew it.")
+        for w in lim.get("windows", []):
+            if w.get("exhausts_at") and w.get("used_percent", 0) >= AGENTS_EXHAUST_PERCENT:
+                found[f"agents:exhaust-{provider}-{w['id']}"] = (
+                    f"{label} {w.get('label', w['id'])}: {w['used_percent']:.0f} % used and at this pace it runs out "
+                    f"before it resets.")
+    return found
+
+
 def extra_problems() -> dict[str, str]:
     """What the CLI adds to problems(): Teams (never raises) and 1Password. If the 1Password check raises, it becomes
     secrets:check without losing the Teams alert from this same run."""
     found = teams_session.relogin_problem()
+    try:
+        found.update(agents_problems())
+    except Exception as exc:  # noqa: BLE001 - class only
+        found["agents:check"] = f"Could not check the agents module ({type(exc).__name__})."
     try:
         found.update(secret_problems())
     except Exception as exc:  # noqa: BLE001 - class only
@@ -169,6 +207,9 @@ def _resolved_text(key: str) -> str:
     kind, _, source = key.partition(":")
     if kind == "teams":
         return "The Teams (UAG) session is renewing on its own again."
+    if kind == "agents":
+        return {"check": "The agents module check is working again."}.get(
+            source, "An agents module alert cleared (the login is valid again, or the limit window reset).")
     if kind == "secrets":
         return {"connect": "1Password Connect is working again.",
                 "quota": "The 1Password account is back below 80 % of its daily limit.",

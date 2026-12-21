@@ -661,7 +661,8 @@ def test_deploy_config_is_valid_and_denies_writes():
     assert {s.namespace: (s.attestation, s.require_attestation) for s in cfg.servers if s.attestation} == {
         "oralb": (("launcher",), True), "proton": (("launcher", "imap-proxy"), True),
         "hermes": (("launcher",), True), "money": (("external-file",), True),
-        "teams": (("external-file",), True)}
+        "teams": (("external-file",), True), "usage": (("launcher",), True), "projects": (("launcher",), True),
+        "projects_lite": (("launcher",), True)}
     assert by_ns["alexa"].attestation == ()
     assert {s.namespace: s.attestation_max_age_seconds for s in cfg.servers if s.attestation_max_age_seconds != 900} \
         == {"money": 8 * 3600, "teams": 8 * 3600}              # the verifiers' timers run every 6 h
@@ -700,7 +701,7 @@ def test_every_deploy_stdio_child_runs_under_landlock_without_writes():
     goes through landlock_exec.py (oralb) or readonly_stdio.py (proton, hermes) with its own read list, --write
     only for /dev/null, no TCP listeners and isolated (--scope). Details of each list: tests/test_landlock.py."""
     stdio = [s for s in load(DEPLOY).servers if s.transport == "stdio"]
-    assert {s.namespace for s in stdio} == {"oralb", "proton", "hermes"}
+    assert {s.namespace for s in stdio} == {"oralb", "proton", "hermes", "usage", "projects", "projects_lite"}
     for server in stdio:
         assert "/usr/bin/setpriv" not in server.command and "/" not in server.command, server.namespace
         opts = deploy_landlock_options(server)

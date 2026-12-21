@@ -25,9 +25,10 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable, Mapping
+from dataclasses import replace
 from pathlib import Path
 
-from .config import ConfigError, GatewayConfig, load, resolve_path, restrict
+from .config import ConfigError, GatewayConfig, for_remote, load, resolve_path, restrict
 from .core import Gateway
 from .store import AUDIT_CLIENT
 
@@ -44,5 +45,9 @@ def load_gateway(path: Path | str | None = None, *, audit_path: Path | str | Non
             return None
     else:
         resolved = Path(path).expanduser()
-    cfg = restrict(load(resolved), namespaces=namespaces, audit_path=audit_path, cache_path=cache_path)
+    full = load(resolved)
+    cfg = restrict(full, namespaces=namespaces, audit_path=audit_path, cache_path=cache_path)
+    cfg = replace(cfg, servers=tuple(s for s in cfg.servers if s.only_via is None or (s.only_via == "remote") == (via == "remote")))
+    if via == "remote":
+        cfg = for_remote(cfg, full)
     return Gateway(cfg, via=via)

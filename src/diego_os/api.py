@@ -300,15 +300,16 @@ def create_app(*, token: str, reader_conninfo: str, live: LiveHub | None = None,
     def events(domain: str | None = None, type: str | None = None, source: str | None = None,
                since: date | None = None, until: date | None = None,
                limit: int = Query(100, ge=1, le=queries.MAX_LIMIT), cursor: str | None = None,
-               include_deleted: bool = False) -> dict[str, Any]:
+               include_deleted: bool = False, role: str = Depends(require_token)) -> dict[str, Any]:
         with reader() as conn:
             return queries.query_events(conn, domain=domain, type=type, source=source, since=since, until=until,
-                                        limit=limit, cursor=cursor, include_deleted=include_deleted)
+                                        limit=limit, cursor=cursor, include_deleted=include_deleted,
+                                        hide_private=role == FAMILY)
 
     @router.get("/timeline/{day}")
-    def timeline(day: date) -> dict[str, Any]:
+    def timeline(day: date, role: str = Depends(require_token)) -> dict[str, Any]:
         with reader() as conn:
-            return queries.timeline(conn, day)
+            return queries.timeline(conn, day, hide_private=role == FAMILY)
 
     @router.get("/cross/sleep-vs-tenaz")
     def sleep_vs_tenaz(since: date, until: date | None = None) -> dict[str, Any]:

@@ -27,7 +27,7 @@ from ..mcp_client import McpError, ReadOnlyMcpClient, StdioTransport, Transport
 from ..secrets import SecretUnavailable, op_read
 from . import argrules, attest, policy
 from .config import ServerConfig
-from .scrub import KeyDropper
+from .scrub import KeyAllowlist, KeyDropper
 from .store import SchemaCache
 
 RETRY_DISCOVERY_SECONDS = 30.0
@@ -103,6 +103,8 @@ class RemoteServer:
         # Keys that no result from this remote delivers (scrub.py); empty = the result passes as always.
         self.drop = KeyDropper(cfg.drop_keys, host_keys=cfg.value_host_keys, forbid=cfg.value_forbid,
                                max_length=cfg.value_max_length)
+        # Per-tool key allowlist (scrub.KeyAllowlist), enforced only when the gateway runs as the claude.ai remote.
+        self.allow = KeyAllowlist({tool: keys for tool, keys in cfg.remote_keys})
         # Per-tool argument limits (argrules.py), checked in the gateway BEFORE forwarding.
         self.argument_rules: dict[str, dict[str, str]] = {tool: dict(rules) for tool, rules in cfg.argument_rules}
 
@@ -160,6 +162,9 @@ class RemoteServer:
                              "max_length": self.cfg.value_max_length}
                             if self.cfg.value_host_keys or self.cfg.value_forbid or self.cfg.value_max_length else None),
             "argument_rules": {tool: dict(rules) for tool, rules in sorted(self.argument_rules.items())},
+            # Key counts only (never the key names): the allowlist applies to the claude.ai remote.
+            "remote_keys": {tool: len(keys) for tool, keys in sorted(self.cfg.remote_keys)} or None,
+            "separate_remote_token": self.cfg.bearer_op_ref_remote is not None,
             "attestation": attestation,
             "last_error": self.last_error, "last_discovery_at": self.last_discovery_at,
         }

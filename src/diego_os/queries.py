@@ -16,11 +16,11 @@ from typing import Any
 import psycopg
 from psycopg.rows import dict_row
 
-from . import config
+from . import config, family
 from .kasa_shared import BOUNDARY_TOLERANCE, ECHO_OUTLETS, QUARTERS_PER_HOUR
 
 DOMAINS = ("salud", "aprendizaje", "finanzas", "atencion", "habitos", "agenda", "carrera", "entorno",
-           "hogar", "rutina", "social")  # = CHECK on events.domain (migration 0003)
+           "hogar", "rutina", "social", "desarrollo")  # = CHECK on events.domain (migration 0008)
 MAX_LIMIT = 500
 
 
@@ -56,8 +56,10 @@ def _decode_cursor(cursor: str) -> tuple[datetime, str]:
 
 def query_events(conn: psycopg.Connection, *, domain: str | None = None, type: str | None = None,
                  source: str | None = None, since: date | None = None, until: date | None = None,
-                 limit: int = 100, cursor: str | None = None, include_deleted: bool = False) -> dict[str, Any]:
-    """Events from newest to oldest. `since`/`until` are inclusive local days."""
+                 limit: int = 100, cursor: str | None = None, include_deleted: bool = False,
+                 hide_private: bool = False) -> dict[str, Any]:
+    """Events from newest to oldest. `since`/`until` are inclusive local days. hide_private: the family door never
+    gets Tivra's attention history, not even through a pagination cursor, so it is excluded HERE, in SQL."""
     if domain is not None and domain not in DOMAINS:
         raise BadQuery(f"unknown domain; expected one of {', '.join(DOMAINS)}")
     if not 1 <= limit <= MAX_LIMIT:
@@ -77,6 +79,9 @@ def query_events(conn: psycopg.Connection, *, domain: str | None = None, type: s
         params.append(until)
     if not include_deleted:
         where.append("deleted_at IS NULL")
+    if hide_private:
+        where.append("domain <> ALL(%s) AND source <> ALL(%s)")
+        params += [sorted(family.HIDDEN_DOMAINS), sorted(family.HIDDEN_SOURCES)]
     if cursor:
         ts, event_id = _decode_cursor(cursor)
         where.append("(ts, id) < (%s, %s)")
@@ -129,7 +134,8 @@ DESK_POWER_SOURCE = "kasa_energy"
 DESK_POWER_TYPES = ("desk_power_hour", "desk_power_gap")
 
 
-def timeline(conn: psycopg.Connection, day: date, *, domains: list[str] | tuple[str, ...] | None = None) -> dict[str, Any]:
+def timeline(conn: psycopg.Connection, day: date, *, domains: list[str] | tuple[str, ...] | None = None,
+             hide_private: bool = False) -> dict[str, Any]:
     """Everything in one local day, grouped by domain. Sleep that ended that day counts for that day, and the
     bedroom night (rutina/bedroom_night) counts ONLY for the day you wake up (once, even if bedtime falls before
     midnight); without wake_date, for its local day. Desk power hours (desk_power_hour/desk_power_gap) are not
@@ -144,6 +150,9 @@ def timeline(conn: psycopg.Connection, day: date, *, domains: list[str] | tuple[
     params: list[Any] = [DESK_POWER_SOURCE, list(DESK_POWER_TYPES), day, day.isoformat()]
     if domain_filter is not None:
         params.append(domain_filter)
+    if hide_private:
+        where_domain += " AND domain <> ALL(%s) AND source <> ALL(%s)"
+        params += [sorted(family.HIDDEN_DOMAINS), sorted(family.HIDDEN_SOURCES)]
     with conn.cursor(row_factory=dict_row) as cur:
         rows = cur.execute(
             f"SELECT {EVENT_COLUMNS} FROM events WHERE deleted_at IS NULL AND "

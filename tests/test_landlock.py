@@ -637,12 +637,16 @@ def covered(path: str, rules: list[str]) -> bool:
 
 def test_every_deploy_child_has_an_explicit_allowlist_its_ports_and_no_writes():
     children = deploy_children()
-    assert set(children) == {"oralb", "proton", "hermes"}
+    assert set(children) == {"oralb", "proton", "hermes", "usage", "projects", "projects_lite"}
     # No child has TCP. hermes: its two GET /health are made by the helper (--http-get), which uses 8642/8644.
     # proton: the Bridge (1143) only through the gateway's IMAP proxy ("imap-proxy"), which is the one connecting.
-    expected_connect = {"proton": set(), "hermes": set(), "oralb": set()}
-    expected_declared = {"proton": set(), "hermes": {8642, 8644}, "oralb": set()}
-    expected_mechanisms = {"proton": ("launcher", "imap-proxy"), "hermes": ("launcher",), "oralb": ("launcher",)}
+    # usage / projects / projects_lite (agents module): they only read the collector's sanitized snapshot folder.
+    expected_connect = {"proton": set(), "hermes": set(), "oralb": set(), "usage": set(), "projects": set(),
+                        "projects_lite": set()}
+    expected_declared = {"proton": set(), "hermes": {8642, 8644}, "oralb": set(), "usage": set(), "projects": set(),
+                         "projects_lite": set()}
+    expected_mechanisms = {"proton": ("launcher", "imap-proxy"), "hermes": ("launcher",), "oralb": ("launcher",),
+                           "usage": ("launcher",), "projects": ("launcher",), "projects_lite": ("launcher",)}
     for namespace, (server, opts, rest) in children.items():
         policy = ll.parse_policy(opts)
         assert policy.connect == expected_connect[namespace], namespace

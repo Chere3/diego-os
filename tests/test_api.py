@@ -66,8 +66,7 @@ def test_sources_marks_stale(client):
     assert status == {"fitbit": "stale", "diego_money": "never_run", "tenaz": "never_run",
                       **{s: "never_run" for s in ("diego_money_balances", "oralb", "kasa_energy", "smart_wake",
                                                   "bedroom_ops", "hidro", "career_ops", "linkedin",
-                                                  "whatsapp_bot", "cuadra", "uag_canvas")},
-                      "tivra": "disabled"}
+                                                  "whatsapp_bot", "cuadra", "uag_canvas", "tivra", "agents")}}
 
 
 def test_timeline_includes_sleep_by_wake_day(client):

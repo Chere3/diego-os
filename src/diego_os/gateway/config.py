@@ -45,11 +45,15 @@ MAX_DROP_KEYS = 64
 ARGUMENT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 MAX_ARGUMENT_RULES = 32
 ArgumentRules = tuple[tuple[str, tuple[tuple[str, str], ...]], ...]   # ((tool, ((argument, type), …)), …)
+# remote_keys (gateway/scrub.py KeyAllowlist): per tool, the ONLY JSON keys a result may carry on the claude.ai remote.
+REMOTE_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+MAX_REMOTE_KEYS = 128
+RemoteKeys = tuple[tuple[str, tuple[str, ...]], ...]                  # ((tool, (key, …)), …)
 
 SERVER_KEYS = {"namespace", "label", "enabled", "transport", "url", "bearer_op_ref", "command", "args", "cwd",
                "env", "timeout_seconds", "min_interval_seconds", "tools", "attest_read_only", "attestation",
                "require_attestation", "attestation_max_age_seconds", "drop_keys", "imap_proxy", "attestation_file",
-               "attestation_layers", "argument_rules", "value_rules"}
+               "attestation_layers", "argument_rules", "value_rules", "bearer_op_ref_remote", "remote_keys", "only_via"}
 VALUE_RULE_KEYS = {"host_keys", "forbid", "max_length"}
 IMAP_PROXY_KEYS = {"upstream", "ca_file"}
 
@@ -79,6 +83,9 @@ class ServerConfig:
     label: str = ""
     url: str | None = None
     bearer_op_ref: str | None = None
+    # A SECOND credential for the claude.ai remote only (remote/server.py swaps it in for bearer_op_ref): revoking
+    # what claude.ai holds never touches Hermes, the dashboard or the briefs. Always different from bearer_op_ref.
+    bearer_op_ref_remote: str | None = None
     command: tuple[str, ...] = ()
     cwd: str | None = None
     env: tuple[str, ...] = ()
@@ -99,6 +106,12 @@ class ServerConfig:
     # Per-tool argument limits, checked BEFORE forwarding (gateway/argrules.py). Empty = forwarded
     # as always.
     argument_rules: ArgumentRules = ()
+    # Per-tool key allowlist, enforced ONLY for the claude.ai remote (via == "remote"): a key outside the list, or a
+    # tool with no entry while this table exists, withholds the whole result. Empty = no allowlist.
+    remote_keys: RemoteKeys = ()
+    # Which front door publishes this namespace: "remote" (claude.ai only) or "stdio" (Hermes and the dashboard only).
+    # None = both. Lets a text-redacted variant of a namespace exist for claude.ai without cluttering Hermes.
+    only_via: str | None = None
     # "imap-proxy" mechanism (stdio only): the Bridge the gateway's PROXY connects to (the child has no TCP).
     imap_proxy: ImapProxyConfig | None = None
     # "external-file" mechanism (HTTP only): the out-of-band verifier's JSON and the layers required.
@@ -316,6 +329,36 @@ def _value_rules(where: str, value: Any) -> dict[str, Any]:
     return {"value_host_keys": host_keys, "value_forbid": forbid, "value_max_length": max_length}
 
 
+def _remote_keys(where: str, value: Any, tools: tuple[str, ...]) -> RemoteKeys:
+    """remote_keys = { <tool> = [ "key", … ] }: every published tool needs an entry (fails closed otherwise)."""
+    if value is None:
+        return ()
+    if not isinstance(value, dict) or not value:
+        raise ConfigError(f"{where} must be a non-empty table of tool = [\"key\", …]")
+    out: list[tuple[str, tuple[str, ...]]] = []
+    for tool, keys in value.items():
+        if tool not in tools:
+            raise ConfigError(f"{where}: {tool!r} is not in tools")
+        names = _str_list(f"{where}.{tool}", keys)
+        if not names or len(names) > MAX_REMOTE_KEYS or not all(REMOTE_KEY.fullmatch(k) for k in names):
+            raise ConfigError(f"{where}.{tool} must be 1-{MAX_REMOTE_KEYS} simple key names")
+        if len({normalize_key(k) for k in names}) != len(names):
+            raise ConfigError(f"{where}.{tool} has duplicates (compared without case or separators)")
+        out.append((tool, names))
+    missing = sorted(set(tools) - {t for t, _ in out})
+    if missing:
+        raise ConfigError(f"{where} has no entry for {missing}: every published tool needs its allowlist")
+    return tuple(out)
+
+
+def _only_via(where: str, value: Any) -> str | None:
+    if value is None:
+        return None
+    if value not in ("stdio", "remote"):
+        raise ConfigError(f"{where} must be \"stdio\" or \"remote\"")
+    return str(value)
+
+
 def _argument_rules(where: str, value: Any, tools: tuple[str, ...]) -> ArgumentRules:
     """argument_rules = { <tool> = { <argument> = "<type>[?]" } }: tool from `tools`, argument with a simple
     name, type from the closed registry (gateway/argrules.py). Anything else invalidates the file."""
@@ -363,6 +406,8 @@ def _server(index: int, table: Any) -> ServerConfig:
         "drop_keys": _drop_keys(f"{where}.drop_keys", table.get("drop_keys")),
         **_value_rules(f"{where}.value_rules", table.get("value_rules")),
         "argument_rules": _argument_rules(f"{where}.argument_rules", table.get("argument_rules"), tools),
+        "remote_keys": _remote_keys(f"{where}.remote_keys", table.get("remote_keys"), tools),
+        "only_via": _only_via(f"{where}.only_via", table.get("only_via")),
         "label": _str(f"{where}.label", table.get("label"), max_len=300) or "",
         "timeout_seconds": _number(f"{where}.timeout_seconds", table.get("timeout_seconds"), 20.0, 1, 120),
         "min_interval_seconds": _number(f"{where}.min_interval_seconds", table.get("min_interval_seconds"),
@@ -380,9 +425,17 @@ def _server(index: int, table: Any) -> ServerConfig:
         ref = _str(f"{where}.bearer_op_ref", table.get("bearer_op_ref"))
         if ref is not None and not ref.startswith("op://"):
             raise ConfigError(f"{where}.bearer_op_ref must be an op:// reference (never a literal token)")
+        remote_ref = _str(f"{where}.bearer_op_ref_remote", table.get("bearer_op_ref_remote"))
+        if remote_ref is not None and not remote_ref.startswith("op://"):
+            raise ConfigError(f"{where}.bearer_op_ref_remote must be an op:// reference (never a literal token)")
+        if remote_ref is not None and remote_ref.casefold() == (ref or "").casefold():
+            raise ConfigError(f"{where}.bearer_op_ref_remote must be a different credential from bearer_op_ref")
+        if remote_ref is not None and ref is None:
+            raise ConfigError(f"{where}.bearer_op_ref_remote needs bearer_op_ref (the credential everyone else uses)")
         return _validate_attestation(where, ServerConfig(**common, url=url, bearer_op_ref=ref,
+                                                         bearer_op_ref_remote=remote_ref,
                                                          **_external_file(where, table, names)))
-    for key in ("url", "bearer_op_ref", "attestation_file", "attestation_layers"):
+    for key in ("url", "bearer_op_ref", "bearer_op_ref_remote", "attestation_file", "attestation_layers"):
         if key in table:
             raise ConfigError(f"{where}.{key} is only for http")
     command = _abs_path(f"{where}.command", table.get("command"))
@@ -453,6 +506,39 @@ def load(path: Path) -> GatewayConfig:
         cache_path=Path(cache) if cache else DEFAULT_CACHE,
         audit_path=Path(audit) if audit else DEFAULT_AUDIT,
     )
+
+
+# Namespaces that claude.ai may read ONLY with their own credential (bearer_op_ref_remote) and a per-tool key allowlist
+# (remote_keys). Review of 2026-12-19: a minute-by-minute app/domain timeline must be revocable on its own.
+REMOTE_OWN_CREDENTIAL = frozenset({"tivra"})
+
+
+def for_remote(cfg: GatewayConfig, reference: GatewayConfig | None = None) -> GatewayConfig:
+    """The config as the claude.ai remote uses it (call AFTER restrict): servers that have a bearer_op_ref_remote read
+    with THAT credential, never the one Hermes and the dashboard share. A namespace in REMOTE_OWN_CREDENTIAL that is
+    published without its own credential or without remote_keys is an invalid config (the remote does not start).
+    reference: the config BEFORE restrict(). A stanza under another name that points at a protected backend (same URL
+    or the same shared credential, compared without case) is refused too: the lock is about the backend, not the name."""
+    protected = [s for s in (reference or cfg).servers if s.namespace in REMOTE_OWN_CREDENTIAL]
+    urls = {s.url for s in protected if s.url}
+    shared = {s.bearer_op_ref.casefold() for s in protected if s.bearer_op_ref}
+    servers = []
+    for server in cfg.servers:
+        if server.namespace not in REMOTE_OWN_CREDENTIAL and server.enabled and (
+                (server.url and server.url in urls)
+                or (server.bearer_op_ref and server.bearer_op_ref.casefold() in shared)):
+            raise ConfigError(f"servers.{server.namespace}: points at a backend that only has its own remote "
+                              f"credential (same url or bearer_op_ref as {sorted(REMOTE_OWN_CREDENTIAL)})")
+        if server.namespace in REMOTE_OWN_CREDENTIAL and server.enabled:
+            if server.transport != "http" or not server.bearer_op_ref_remote:
+                raise ConfigError(f"servers.{server.namespace}: the remote needs its own credential "
+                                  f"(bearer_op_ref_remote) before it can be published to claude.ai")
+            if not server.remote_keys:
+                raise ConfigError(f"servers.{server.namespace}: the remote needs remote_keys (per-tool key allowlist)")
+        if server.bearer_op_ref_remote:
+            server = replace(server, bearer_op_ref=server.bearer_op_ref_remote)
+        servers.append(server)
+    return replace(cfg, servers=tuple(servers))
 
 
 def restrict(cfg: GatewayConfig, *, namespaces: Iterable[str] | None = None, audit_path: Path | str | None = None,

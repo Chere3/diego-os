@@ -66,7 +66,7 @@ config = "gateway.toml"
 # Allowlist of namespaces published here (as <namespace>__<tool>). The cross tools
 # (gateway_status, get_day_full) are always included and only see these. smartlife: only reads the snapshot from
 # diego-os-smartlife-snapshot.timer (BindReadOnlyPaths in the unit); devices.py never runs here.
-namespaces = ["money", "oralb", "proton", "alexa", "kasa", "hermes", "teams", "smartlife"]
+namespaces = ["money", "oralb", "proton", "alexa", "kasa", "hermes", "teams", "smartlife", "tivra", "usage", "projects_lite"]
 
 [rate_limits]
 # 60 s windows → 429. /register: a single one. /authorize: per registered client_id. /token and /revoke: per

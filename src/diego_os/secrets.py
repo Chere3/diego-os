@@ -81,7 +81,8 @@ CACHE = "cache"
 STALE_CACHE = "stale_cache"
 # Never in the shared cache (tmpfs): the backup private key (it decrypts ALL of them) nor, just in case, any
 # reference that asks for a private key or SSH format.
-NEVER_SHARED = frozenset({config.OP_REF_BACKUP_PRIVATE_KEY})
+# The owner API token is never put in the shared cache either.
+NEVER_SHARED = frozenset({config.OP_REF_BACKUP_PRIVATE_KEY, config.OP_REF_API_TOKEN})
 _SHARED: SharedCache | None = None
 _SHARED_LOCK = threading.Lock()
 _STATUS_LOCK = threading.Lock()

@@ -13,7 +13,7 @@ from pathlib import Path
 import anyio
 import pytest
 
-from diego_os.gateway import Gateway, core, policy, scrub
+from diego_os.gateway import Gateway, config, core, policy, scrub
 from diego_os.gateway.config import ConfigError, load
 from tests.test_gateway import DEPLOY, call, listed, status, write_config
 
@@ -26,13 +26,13 @@ NOTICE = ("Los campos captured_* contienen texto de la pantalla de Diego o escri
 SECRETS = ("SECRET-TITLE", "SECRET-URL", "SECRET-PROJECT", "SECRET-CALENDAR", "SECRET-ARGS")
 
 
-def tivra_stanza(*, tools=TIVRA_TOOLS, drop=DROP) -> str:
+def tivra_stanza(*, tools=TIVRA_TOOLS, drop=DROP, extra: str = "") -> str:
     lines = ["[[servers]]", 'namespace = "tivra"', "enabled = true", 'transport = "http"',
              'url = "http://127.0.0.1:4251/mcp"', 'bearer_op_ref = "op://Vault/tivra/credential"',
              "min_interval_seconds = 0", f"tools = {json.dumps(tools)}"]
     if drop is not None:
         lines.append(f"drop_keys = {json.dumps(drop)}")
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n" + extra
 
 
 def envelope(data) -> dict:
@@ -70,9 +70,10 @@ class FakeTivra:
         return {"mcp-session-id": "s1"}, "data: " + json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result})
 
 
-def make_gateway(tmp_path: Path, fake: FakeTivra, **stanza) -> Gateway:
-    return Gateway(load(write_config(tmp_path, tivra_stanza(**stanza))), secret_reader=lambda ref: "tivra_r_" + "0" * 64,
-                   transport_factory=lambda cfg: fake, today=lambda: date(2026, 12, 11))
+def make_gateway(tmp_path: Path, fake: FakeTivra, *, via: str = "stdio", reader=None, **stanza) -> Gateway:
+    return Gateway(load(write_config(tmp_path, tivra_stanza(**stanza))),
+                   secret_reader=reader or (lambda ref: "tivra_r_" + "0" * 64),
+                   transport_factory=lambda cfg: fake, today=lambda: date(2026, 12, 11), via=via)
 
 
 @pytest.fixture()
@@ -390,13 +391,22 @@ def test_deploy_tivra_stanza_is_on_for_hermes():
     assert "locked" in tivra.label and "no_derived_data" in tivra.label and "instructions" in tivra.label
 
 
-def test_tivra_is_not_on_the_remote_yet():
-    """Phase 3 (claude.ai) comes separately, after a review: no namespace in remote.toml and no /mcp port (4251)."""
+def test_tivra_is_on_the_remote_with_its_own_token_and_an_allowlist():
+    """Phase 3 (2026-12-21): the namespace is published, 4251 is reachable, and claude.ai reads Tivra with a token
+    that is not Hermes' and only the keys in remote_keys."""
     deploy = Path(DEPLOY).parent
     remote = tomllib.loads((deploy / "remote.toml").read_text(encoding="utf-8"))
-    assert "tivra" not in json.dumps(remote)
+    assert "tivra" in remote["gateway"]["namespaces"]
     unit = (deploy / "systemd-user" / "diego-os-remote.service").read_text(encoding="utf-8")
-    assert "4251" not in unit and "4250" not in unit
+    assert "4251" in unit and "4250" not in unit                      # the /mcp listener only, never the other port
+    full = load(DEPLOY)
+    tivra = {s.namespace: s for s in full.servers}["tivra"]
+    assert tivra.bearer_op_ref_remote == "op://Hermes Automation/exampletivraremote00000005/credential"
+    assert tivra.bearer_op_ref_remote.casefold() != tivra.bearer_op_ref.casefold()
+    assert {t for t, _ in tivra.remote_keys} == set(tivra.tools)      # every published tool has its allowlist
+    assert "tivra_access_log" not in tivra.tools
+    served = {s.namespace: s for s in config.for_remote(full, full).servers}["tivra"]
+    assert served.bearer_op_ref == tivra.bearer_op_ref_remote         # the remote process never sees Hermes' token
 
 
 # --- adversarial review 2026-12-14: repeated keys (DP-1) and values that mention a key (DP-6) ---------------------
@@ -635,3 +645,202 @@ def test_deploy_tivra_has_value_rules():
     tivra = {s.namespace: s for s in load(DEPLOY).servers}["tivra"]
     assert tivra.value_host_keys == ("captured_domain",) and "://" in tivra.value_forbid
     assert tivra.value_max_length == 300
+
+
+# --- remote_keys (per-tool key allowlist, claude.ai only) and the remote's own credential ----------------------------
+
+ALLOW = {"tivra_health": ["aviso", "data", "error", "state", "database"],
+         "tivra_adherence_day": ["aviso", "data", "error", "day", "adherence_pct", "coverage_pct"],
+         "tivra_adherence_range": ["aviso", "data", "error", "days", "day", "adherence_pct"],
+         "tivra_blocks": ["aviso", "data", "error", "blocks", "category"],
+         "tivra_spans": ["aviso", "data", "error", "spans", "id", "captured_app", "captured_domain"],
+         "tivra_minutes": ["aviso", "data", "error", "minutes"]}
+
+
+def allow_table(table=ALLOW) -> str:
+    return "[servers.remote_keys]\n" + "".join(f"{tool} = {json.dumps(keys)}\n" for tool, keys in table.items())
+
+
+REMOTE_REF = "op://Vault/tivra-remote/credential"
+
+
+def remote_stanza(**kw) -> str:
+    return tivra_stanza(extra=f'bearer_op_ref_remote = "{REMOTE_REF}"\n' + allow_table(), **kw)
+
+
+def parse(tmp_path, extra: str):
+    return load(write_config(tmp_path, tivra_stanza(extra=extra)))
+
+
+@pytest.mark.parametrize("extra, message", [
+    (allow_table({**ALLOW, "tivra_other": ["data"]}), "not in tools"),
+    (allow_table({k: v for k, v in ALLOW.items() if k != "tivra_minutes"}), "every published tool needs"),
+    (allow_table({**ALLOW, "tivra_health": []}), "1-128 simple key names"),
+    (allow_table({**ALLOW, "tivra_health": ["data", "Data"]}), "duplicates"),
+    (allow_table({**ALLOW, "tivra_health": ["bad key"]}), "simple key names"),
+    ('bearer_op_ref_remote = "literal-token"\n', "op:// reference"),
+    ('bearer_op_ref_remote = "op://Vault/tivra/credential"\n', "different credential"),
+])
+def test_remote_keys_and_remote_bearer_are_validated(tmp_path, extra, message):
+    with pytest.raises(ConfigError, match=message):
+        parse(tmp_path, extra)
+
+
+def test_remote_bearer_needs_the_shared_one_and_is_http_only(tmp_path):
+    no_shared = tivra_stanza().replace('bearer_op_ref = "op://Vault/tivra/credential"\n', "")
+    with pytest.raises(ConfigError, match="needs bearer_op_ref"):
+        load(write_config(tmp_path, no_shared + f'bearer_op_ref_remote = "{REMOTE_REF}"\n'))
+    cfg = parse(tmp_path / "ok", f'bearer_op_ref_remote = "{REMOTE_REF}"\n' + allow_table())
+    server = cfg.servers[0]
+    assert server.bearer_op_ref_remote == REMOTE_REF and len(server.remote_keys) == len(TIVRA_TOOLS)
+
+
+def test_key_allowlist_is_exact_and_fails_closed():
+    allow = scrub.KeyAllowlist({"t": ["aviso", "data", "captured_app"]})
+    ok = {"content": [{"type": "text", "text": json.dumps({"aviso": "x", "data": [{"captured_app": "Safari"}]})}],
+          "isError": False}
+    allow.check("t", ok)
+    for bad in ({"data": {"captured_title": "x"}},                 # a key outside the list
+                {"data": {"captured": "x"}},                       # exact, not "contains"
+                {"data": [{"deep": {"captured_app_hash": "x"}}]}):
+        with pytest.raises(scrub.Withheld):
+            allow.check("t", {"content": [{"type": "text", "text": json.dumps(bad)}], "isError": False})
+    for text in ("plain words", '"just a string"', "{broken", '{"data": 1} {"data": 2}'):
+        with pytest.raises(scrub.Withheld):
+            allow.check("t", {"content": [{"type": "text", "text": text}], "isError": False})
+    with pytest.raises(scrub.Withheld):                            # JSON inside a string is checked too
+        allow.check("t", {"content": [], "structuredContent": {"data": json.dumps({"x": 1})}})
+    with pytest.raises(scrub.Withheld):                            # a tool with no entry
+        allow.check("other", ok)
+    with pytest.raises(scrub.Withheld):                            # a block that is not text
+        allow.check("t", {"content": [{"type": "image", "data": "x"}], "isError": False})
+    with pytest.raises(scrub.Withheld):                            # repeated key in the JSON text
+        allow.check("t", {"content": [{"type": "text", "text": '{"data": 1, "data": 2}'}], "isError": False})
+    allow.check("t", {"content": [], "structuredContent": {"data": {"captured_app": "A"}}})
+    table = scrub.KeyAllowlist({"t": ["data", "columns", "rows", "minute_ts", "band"]})
+    as_text = lambda v: {"content": [{"type": "text", "text": json.dumps(v)}], "isError": False}
+    table.check("t", as_text({"data": {"columns": ["minute_ts", "band"], "rows": [[1, "deep"], [2, None]]}}))
+    for columns in (["minute_ts", "captured_app"], ["minute_ts", 7], "minute_ts", {"minute_ts": 1}):
+        with pytest.raises(scrub.Withheld):                        # column names are keys too
+            table.check("t", as_text({"data": {"columns": columns, "rows": []}}))
+    for block in ({"type": "resource", "text": "{}", "resource": {"text": "captured_title: SECRET"}},
+                  {"type": "text", "text": '{"data": 1}', "_meta": {"captured_title": "SECRET"}},
+                  {"type": "text", "text": '{"data": 1}', "annotations": {"x": 1}}):
+        with pytest.raises(scrub.Withheld):                        # only plain {type, text} blocks pass the allowlist
+            allow.check("t", {"content": [block], "isError": False})
+
+
+def test_the_allowlist_is_enforced_only_on_the_claude_ai_remote(tmp_path):
+    for via, enforced in (("remote", True), ("stdio", False), ("api", False)):
+        fake = FakeTivra()
+        gw = make_gateway(tmp_path / via, fake, via=via, extra=allow_table())
+        try:
+            fake.results["tivra_health"] = envelope({"state": "unlocked", "database": "ok", "NEW_KEY": 1})
+            res = raw_call(gw, "tivra.tivra_health")
+            if enforced:
+                assert res.is_error is True and json.loads(res.content[0].text) == {"error": "withheld", "namespace": "tivra"}
+            else:
+                assert res.is_error is False and "NEW_KEY" in res.content[0].text
+            fake.results["tivra_health"] = envelope({"state": "unlocked", "database": "ok"})
+            assert raw_call(gw, "tivra.tivra_health").is_error is False        # allowed keys pass everywhere
+        finally:
+            gw.close()
+
+
+def test_the_remote_allowlist_runs_after_drop_keys_and_withholds_plain_text(tmp_path):
+    fake = FakeTivra()
+    gw = make_gateway(tmp_path, fake, via="remote", extra=allow_table())
+    try:
+        fake.results["tivra_spans"] = envelope({"spans": [leaky_span()]})       # drop_keys remove the titles; the rest is listed
+        res = raw_call(gw, "tivra.tivra_spans", {"from": DAY, "to": "2026-12-11"})
+        assert res.is_error is True                                              # start_ts etc. are not in this test's list
+        fake.results["tivra_health"] = {"content": [{"type": "text", "text": "ok, no JSON"}], "isError": False}
+        assert raw_call(gw, "tivra.tivra_health").is_error is True               # plain text is withheld on the remote
+        fake.results["tivra_health"] = {"content": [{"type": "text", "text": '{"error":"locked"}'}], "isError": True}
+        res = raw_call(gw, "tivra.tivra_health")
+        assert json.loads(res.content[0].text) == {"error": "locked"}            # the gap word still reaches the client
+        assert status(gw, "tivra")["remote_keys"] == {t: len(k) for t, k in sorted(ALLOW.items())}
+    finally:
+        gw.close()
+
+
+def test_for_remote_swaps_in_its_own_credential_and_refuses_without_it(tmp_path):
+    from diego_os.gateway.config import for_remote, restrict
+
+    cfg = load(write_config(tmp_path, remote_stanza()))
+    swapped = for_remote(restrict(cfg, namespaces=["tivra"])).servers[0]
+    assert swapped.bearer_op_ref == REMOTE_REF and swapped.bearer_op_ref != cfg.servers[0].bearer_op_ref
+    assert for_remote(for_remote(restrict(cfg, namespaces=["tivra"]))).servers[0].bearer_op_ref == REMOTE_REF
+    assert cfg.servers[0].bearer_op_ref == "op://Vault/tivra/credential"       # the shared config object is untouched
+    for stanza, message in ((tivra_stanza(extra=allow_table()), "its own credential"),
+                            (tivra_stanza(extra=f'bearer_op_ref_remote = "{REMOTE_REF}"\n'), "remote_keys")):
+        with pytest.raises(ConfigError, match=message):
+            for_remote(restrict(load(write_config(tmp_path / message[:4], stanza)), namespaces=["tivra"]))
+    # not published on the remote -> no requirement, and the shared token is left as it is
+    assert for_remote(restrict(load(write_config(tmp_path / "off", tivra_stanza())), namespaces=[])).servers == ()
+
+
+def test_an_unknown_via_enforces_the_allowlist_and_the_gateway_rejects_unknown_via(tmp_path):
+    fake = FakeTivra()
+    gw = make_gateway(tmp_path, fake, extra=allow_table())               # via="stdio": not enforced
+    try:
+        raw = envelope({"state": "unlocked", "NEW_KEY": 1})
+        remote = gw.remotes["tivra"]
+        assert core.Gateway._wrap_remote(remote, raw, "tivra_health", "stdio")[0].is_error is False
+        assert core.Gateway._wrap_remote(remote, raw, "tivra_health", "api")[0].is_error is False
+        for via in ("remote", "", "somewhere_new"):                      # anything else is claude.ai: fail closed
+            assert core.Gateway._wrap_remote(remote, raw, "tivra_health", via)[0].is_error is True, via
+    finally:
+        gw.close()
+    with pytest.raises(ValueError, match="via must be one of"):
+        make_gateway(tmp_path / "bad", FakeTivra(), via="somewhere_new")
+
+
+def test_the_remote_lock_follows_the_backend_not_the_name(tmp_path):
+    """A copy of the tivra stanza under another namespace (same URL or same shared credential, any case) is refused."""
+    from diego_os.gateway.config import for_remote, restrict
+
+    base = tivra_stanza(extra=f'bearer_op_ref_remote = "{REMOTE_REF}"\n' + allow_table())
+    copy_url = base.replace('namespace = "tivra"', 'namespace = "attn"').replace(
+        'bearer_op_ref = "op://Vault/tivra/credential"', 'bearer_op_ref = "op://Vault/other/credential"')
+    copy_token = base.replace('namespace = "tivra"', 'namespace = "attn"').replace(
+        'url = "http://127.0.0.1:4251/mcp"', 'url = "http://127.0.0.1:4999/mcp"').replace(
+        "op://Vault/tivra/credential", "op://VAULT/TIVRA/credential")
+    for label, copy in (("url", copy_url), ("token", copy_token)):
+        full = load(write_config(tmp_path / label, base.replace("[servers.remote_keys]", "[servers.remote_keys]")
+                                 + "\n" + copy.replace("[servers.remote_keys]", "[servers.remote_keys]")))
+        with pytest.raises(ConfigError, match="only has its own remote credential"):
+            for_remote(restrict(full, namespaces=["attn"]), full)
+    assert for_remote(restrict(load(write_config(tmp_path / "x", base)), namespaces=["tivra"]),
+                      load(write_config(tmp_path / "x2", base))).servers[0].bearer_op_ref == REMOTE_REF
+    with pytest.raises(ConfigError, match="different credential"):
+        parse(tmp_path / "case", 'bearer_op_ref_remote = "OP://VAULT/TIVRA/CREDENTIAL"\n'.replace("OP://", "op://"))
+
+
+def test_the_remote_gateway_reads_the_remote_token_not_the_shared_one(tmp_path):
+    from diego_os import gateway as gateway_pkg
+
+    path = write_config(tmp_path, remote_stanza())
+    gw = gateway_pkg.load_gateway(path, via="remote", namespaces=["tivra"], audit_path=tmp_path / "audit.sealed",
+                                  cache_path=tmp_path / "cache.json")
+    assert gw is not None
+    try:
+        assert gw.remotes["tivra"].cfg.bearer_op_ref == REMOTE_REF
+    finally:
+        gw.close()
+    other = gateway_pkg.load_gateway(path, via="api", namespaces=["tivra"], audit_path=tmp_path / "audit2.sealed",
+                                     cache_path=tmp_path / "cache2.json")
+    assert other is not None
+    try:
+        assert other.remotes["tivra"].cfg.bearer_op_ref == "op://Vault/tivra/credential"
+    finally:
+        other.close()
+
+
+def test_deploy_tivra_has_an_allowlist_for_every_tool_and_its_own_remote_credential():
+    tivra = {s.namespace: s for s in load(DEPLOY).servers}["tivra"]
+    assert {t for t, _ in tivra.remote_keys} == set(TIVRA_TOOLS)
+    assert tivra.bearer_op_ref_remote and tivra.bearer_op_ref_remote != tivra.bearer_op_ref
+    for tool, keys in tivra.remote_keys:
+        flat = {scrub.normalize_key(k) for k in keys}
+        assert not any(scrub.normalize_key(d) in flat for d in DROP), tool   # the allowlist never re-admits screen text

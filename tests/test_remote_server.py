@@ -802,15 +802,16 @@ def test_confine_preloads_every_secret_then_layers_landlock_without_443(monkeypa
     monkeypatch.setattr(ll, "restrict", lambda policy: steps.append(("restrict", policy)) or 7)
     monkeypatch.setattr(server, "_network_confined", lambda policy: steps.append("probe") or True)
     connect = server.confine(cfg, alone=True)
-    gcfg = load_gateway_config(cfg.gateway_config)
+    gcfg = server.remote_gateway_config(cfg)                                  # the remote's view: tivra's OWN token
     bearers = [s.bearer_op_ref for s in gcfg.servers if s.enabled and s.transport == "http" and s.bearer_op_ref
                and s.namespace in cfg.namespaces]
-    assert len(bearers) == 3                                                  # money, alexa and teams
-    assert steps[:4] == [("prefetch", [server.dos_config.OP_REF_DB_PASSWORD["dos_reader"]]),
-                         ("prefetch", [bearers[0]]), ("prefetch", [bearers[1]]), ("prefetch", [bearers[2]])]
-    assert steps[4:7] == ["offline", "stop_op_daemon", "alone"] and steps[8] == "probe"
-    policy = steps[7][1]
-    assert policy.connect == connect == {15432, 18882, 18883, 18787, 1143, 8642, 8644}
+    assert len(bearers) == 4                                    # money, alexa, teams and tivra (its OWN remote token)
+    assert steps[:5] == [("prefetch", [server.dos_config.OP_REF_DB_PASSWORD["dos_reader"]]),
+                         ("prefetch", [bearers[0]]), ("prefetch", [bearers[1]]), ("prefetch", [bearers[2]]),
+                         ("prefetch", [bearers[3]])]
+    assert steps[5:8] == ["offline", "stop_op_daemon", "alone"] and steps[9] == "probe"
+    policy = steps[8][1]
+    assert policy.connect == connect == {15432, 18882, 18883, 18787, 1143, 8642, 8644, 4251}
     assert not policy.connect & {443, 53} and policy.bind == frozenset() and policy.no_listen and policy.scope
     assert policy.no_udp and not policy.filesystem and not policy.no_dbus
     assert str(server.dos_config.OP_TOKEN_FILE) in policy.hide
@@ -845,7 +846,7 @@ def test_a_bearer_that_fails_leaves_only_its_namespace_down(monkeypatch, caplog)
     try:
         with caplog.at_level("INFO", logger="diego_os.remote"):
             server.confine(cfg, alone=False)
-        assert "namespace(s) money" in caplog.text and "network confined: 3 secrets preloaded" in caplog.text
+        assert "namespace(s) money" in caplog.text and "network confined: 4 secrets preloaded" in caplog.text
         with pytest.raises(server.SecretUnavailable):
             secrets_mod.op_read(money)                                     # without launching op
         assert not launched
@@ -1306,7 +1307,8 @@ def test_deploy_config_is_valid_and_matches_the_plan():
     assert cfg.public_url == "https://diego-os.tailnet-example.ts.net" and cfg.resource_url == cfg.public_url + "/mcp"
     assert (cfg.host, cfg.port, cfg.consent_host, cfg.consent_port) == ("127.0.0.1", 18799, "127.0.0.1", 18798)
     assert cfg.tailnet_login == LOGIN and cfg.approval_url == "https://zephyr-vps.tailnet-example.ts.net:18798/"
-    assert cfg.namespaces == ("money", "oralb", "proton", "alexa", "kasa", "hermes", "teams", "smartlife")
+    assert cfg.namespaces == ("money", "oralb", "proton", "alexa", "kasa", "hermes", "teams", "smartlife", "tivra",
+                              "usage", "projects_lite")
     assert cfg.gateway_config.resolve() == (Path(settings.__file__).parents[3] / "deploy" / "gateway.toml")
     assert cfg.max_body_bytes == 256 * 1024 and cfg.limits == settings.RateLimits()
     # The "Diego OS Location" public key is pinned (~/.config/diego-os/location-recipient.pub), and only that one.
@@ -1314,7 +1316,7 @@ def test_deploy_config_is_valid_and_matches_the_plan():
     unit = (Path(settings.__file__).parents[3] / "deploy" / "systemd-user" / "diego-os-remote.service").read_text()
     lines = unit_lines(unit)
     for line in (("ExecStart=/usr/bin/python3 -I /home/user/proyectos/diego-os/deploy/launchers/landlock_exec.py "
-                  "--connect-tcp 53,443,1143,8642,8644,15432,18787,18882,18883 --bind-tcp 18798,18799 --scope -- "
+                  "--connect-tcp 53,443,1143,4251,8642,8644,15432,18787,18882,18883 --bind-tcp 18798,18799 --scope -- "
                   "/home/user/proyectos/diego-os/.venv/bin/python -m diego_os.remote serve --config "
                   "/home/user/proyectos/diego-os/deploy/remote.toml"), "ProtectSystem=strict", "ProtectHome=tmpfs",
                  "NoNewPrivileges=yes", "MemoryDenyWriteExecute=yes", "SystemCallFilter=@system-service",
@@ -1391,7 +1393,7 @@ def test_unit_network_layer_matches_what_serve_derives_from_the_config():
     opts, cmd = ll.split(args[3:])
     policy = ll.parse_policy(opts)
     runtime = server.runtime_tcp_ports(server.remote_gateway_config(cfg))
-    assert runtime == {15432, 18882, 18883, 18787, 1143, 8642, 8644}
+    assert runtime == {15432, 18882, 18883, 18787, 1143, 8642, 8644, 4251}
     assert policy.connect == runtime | server.STARTUP_ONLY_TCP == runtime | {443, 53}
     assert policy.bind == {cfg.port, cfg.consent_port} and policy.scope and not policy.filesystem
     assert not policy.no_dbus               # proton's LAUNCHER reads the keyring (secret-tool) before its layer

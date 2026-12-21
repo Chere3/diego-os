@@ -968,11 +968,12 @@ STRAY_KILL_SECONDS = 3.0
 
 def remote_gateway_config(cfg: RemoteConfig) -> Any:
     """The gateway config as build() will use it: only the remote.toml namespaces."""
+    from ..gateway.config import for_remote, restrict
     from ..gateway.config import load as load_gateway_config
-    from ..gateway.config import restrict
 
-    return restrict(load_gateway_config(cfg.gateway_config), namespaces=cfg.namespaces, audit_path=cfg.audit_path,
-                    cache_path=cfg.cache_path)
+    full = load_gateway_config(cfg.gateway_config)
+    return for_remote(restrict(full, namespaces=cfg.namespaces, audit_path=cfg.audit_path,
+                               cache_path=cfg.cache_path), full)
 
 
 def bearer_refs(gcfg: Any) -> dict[str, tuple[str, ...]]:
@@ -1244,11 +1245,7 @@ def describe(cfg: RemoteConfig) -> dict[str, Any]:
                         "tool_calls_per_minute_per_client": cfg.limits.tool_calls_per_minute},
         "native_tools": list(TOOL_NAMES),
     }
-    from ..gateway.config import load as load_gateway_config
-    from ..gateway.config import restrict
-
-    gcfg = restrict(load_gateway_config(cfg.gateway_config), namespaces=cfg.namespaces,
-                    audit_path=cfg.audit_path, cache_path=cfg.cache_path)
+    gcfg = remote_gateway_config(cfg)
     gateway = Gateway(gcfg, via="remote", secret_reader=lambda ref: "")  # nothing connects or is read here
     try:
         server = DiegoOSServer(gateway, TOOL_NAMES, name_separator="__", name="diego-os", log_level="WARNING")

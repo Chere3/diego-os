@@ -50,7 +50,7 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotent
 
 Domain = Literal[
     "salud", "aprendizaje", "finanzas", "atencion", "habitos",
-    "agenda", "carrera", "entorno", "hogar", "rutina", "social",
+    "agenda", "carrera", "entorno", "hogar", "rutina", "social", "desarrollo",
 ]
 
 INSTRUCTIONS = (

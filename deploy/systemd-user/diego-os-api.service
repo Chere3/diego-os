@@ -15,6 +15,7 @@
 #
 # Network: the outer layer (landlock_exec.py) allows 53/443 ONLY for `op read` at startup; the inner one removes them.
 #   15432 Postgres · 18882 money-ro · 18787 alexa-mcp · 8642/8644 Hermes GET /health (readonly_stdio.py helper)
+#   4251 tivra-server's read-only MCP (loopback listener; owner-only live keys for the Attention page)
 #
 # Install: cp deploy/systemd-user/diego-os-api.service ~/.config/systemd/user/
 #          systemctl --user daemon-reload && systemctl --user restart diego-os-api
@@ -28,7 +29,7 @@ Wants=diego-os-postgres.service
 [Service]
 Type=exec
 ExecStart=/usr/bin/python3 -I /home/user/proyectos/diego-os/deploy/launchers/landlock_exec.py \
-    --connect-tcp 53,443,8642,8644,15432,18787,18882,18890 --bind-tcp 18794,18797 --scope -- \
+    --connect-tcp 53,443,4251,8642,8644,15432,18787,18882,18890 --bind-tcp 18794,18797 --scope -- \
     /home/user/proyectos/diego-os/.venv/bin/diego-os-api --host 127.0.0.1 --port 18794 --family-port 18797 \
     --gateway /home/user/proyectos/diego-os/deploy/gateway.toml \
     --audit-recipient-sha256 e79215eba45e81b16ec5a4adcc2e9b02395a2c3ac5f033fac2498d44892737da \
@@ -66,6 +67,9 @@ BindReadOnlyPaths=-/srv/diego-os/smartlife
 # Places (docs/diego-os/13-places.md): only ciphertext and the local base map (OpenStreetMap). Read-only.
 BindReadOnlyPaths=-/srv/diego-os/location -/srv/diego-os/tiles
 # money's external-file attestation (required in gateway.toml: without it, money does not publish).
+# Agents module: the dashboard reads `usage` and `projects` (stdio children of its gateway), which read ONLY the collector's
+# sanitized snapshot folder (docs/diego-os/17-agents.md). Optional: without it the Agents and Projects views say "no snapshot".
+BindReadOnlyPaths=-%h/.local/state/diego-os/agents
 BindReadOnlyPaths=-%h/.local/state/diego-os/attest
 # oralb-kpis-mcp (stdio, attested) and its database.
 BindReadOnlyPaths=%h/proyectos/oralb-kpis/backend %h/.local/share/oralb-kpis/oralb-kpis.db
@@ -80,7 +84,7 @@ InaccessiblePaths=-%h/.config/diego-os/tenaz-sshd
 InaccessiblePaths=-/run/tailscale -/run/dbus -/run/ssh-unix-local
 
 CPUQuota=50%
-MemoryMax=400M
+MemoryMax=600M
 MemorySwapMax=0
 LimitCORE=0
 TasksMax=96

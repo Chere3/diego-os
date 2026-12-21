@@ -1,4 +1,4 @@
-import { Activity, AlarmClock, BookOpen, Briefcase, Home, LogOut, MapPin, Moon, MoonStar, Plug, Sun, Wallet } from "lucide-react";
+import { Activity, AlarmClock, BookOpen, Bot, Briefcase, FolderGit2, Home, LogOut, MapPin, Monitor, Moon, MoonStar, Plug, Sun, Wallet } from "lucide-react";
 import { Component, type ComponentType, lazy, type ReactNode, Suspense, useCallback, useEffect, useState } from "react";
 import { Brand } from "@/components/Brand";
 import { GapPatternDefs } from "@/components/ui/chart-tokens";
@@ -25,6 +25,9 @@ const LAZY = {
   learning: lazyView(() => import("@/views/Learning").then((m) => m.Learning)),
   career: lazyView(() => import("@/views/Career").then((m) => m.Career)),
   "sleep-tenaz": lazyView(() => import("@/views/SleepTenaz").then((m) => m.SleepTenaz)),
+  attention: lazyView(() => import("@/views/Attention").then((m) => m.Attention)),
+  agents: lazyView(() => import("@/views/Agents").then((m) => m.Agents)),
+  projects: lazyView(() => import("@/views/Projects").then((m) => m.Projects)),
 };
 const preloadView = (id: string): Promise<unknown> =>
   (LAZY[id as keyof typeof LAZY]?.preload() ?? Promise.resolve()).catch(() => { /* retried when opened */ });
@@ -60,6 +63,9 @@ const NAV = [
   { id: "finance", label: "Finance", icon: Wallet },
   { id: "home", label: "Home", icon: Plug },
   { id: "routine", label: "Routine", icon: AlarmClock },
+  { id: "attention", label: "Attention", icon: Monitor },
+  { id: "agents", label: "Agents", icon: Bot },
+  { id: "projects", label: "Projects", icon: FolderGit2 },
   { id: "places", label: "Places", icon: MapPin },
   { id: "learning", label: "Learning", icon: BookOpen },
   { id: "career", label: "Career & social", icon: Briefcase },
@@ -70,7 +76,7 @@ type ViewId = (typeof NAV)[number]["id"];
 // Old Spanish hashes (bookmarks, the Mac app's start URL, docs) still open the right view.
 const LEGACY: Record<string, ViewId> = {
   inicio: "overview", salud: "health", finanzas: "finance", hogar: "home", rutina: "routine",
-  lugares: "places", aprendizaje: "learning", carrera: "career", cruce: "sleep-tenaz",
+  lugares: "places", aprendizaje: "learning", carrera: "career", cruce: "sleep-tenaz", atencion: "attention",
 };
 
 function currentView(): ViewId {

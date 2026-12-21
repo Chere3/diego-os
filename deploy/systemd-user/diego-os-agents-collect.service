@@ -1,0 +1,90 @@
+# Diego OS: agents collector (`diego-os agents collect`). The ONLY process that touches agent credentials and raw agent logs:
+# it scans Claude Code / Codex session logs (token counts only), asks Anthropic and OpenAI for the limit windows, reads Hermes'
+# usage counters, T3 Code's state, git and GitHub, and writes two SANITIZED snapshots (usage.json, projects.json) that the
+# `usage` and `projects` read-only MCPs serve. It listens on nothing and exposes no tool: see docs/diego-os/17-agents.md.
+#
+# Credentials: a first step OUTSIDE the sandbox (ExecStartPre=+) copies only the 3-4 fields needed (the Claude and Codex OAuth
+# access tokens, a fine-grained read-only GitHub token from 1Password) into this unit's runtime folder (tmpfs, 0600, gone when the
+# run ends). The sandboxed collector never sees ~/.claude/.credentials.json (which also holds every MCP server's OAuth token),
+# ~/.codex/auth.json, the 1Password token or Connect. It never refreshes a token (that would rotate the CLI's refresh token).
+#
+# Install (once, as diego): mkdir -p -m 700 ~/.local/state/diego-os/agents ~/.cache/diego-os/agents
+#   cp deploy/systemd-user/diego-os-agents-collect.{service,timer} ~/.config/systemd/user/ && systemctl --user daemon-reload
+#   systemctl --user start diego-os-agents-collect.service       # one run, to check
+#   systemctl --user enable --now diego-os-agents-collect.timer
+# GitHub (optional): Diego creates a FINE-GRAINED token (Metadata, Pull requests, Issues, Actions: all Read-only) and a 1Password
+# item in "Hermes Automation"; put its reference in the Environment= line below. Without it the projects view has no GitHub data.
+[Unit]
+Description=Diego OS: agents collector (usage limits, session logs, git, GitHub, T3 Code)
+Documentation=file:///home/user/proyectos/diego-os/docs/diego-os/17-agents.md
+After=op-connect.pod.service
+
+[Service]
+Type=oneshot
+UMask=0077
+Nice=10
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=DIEGO_OS_GITHUB_TOKEN_OP_REF=
+# Or an encrypted credential in ~/.config/credstore.encrypted/diego-os.github-token (systemd-creds --user encrypt); optional.
+ImportCredential=diego-os.github-token
+RuntimeDirectory=diego-os-agents
+RuntimeDirectoryMode=0700
+# Step 1, outside the sandbox (`+`): reads the agents' credential files and 1Password, writes ONLY the minimized file.
+ExecStartPre=+/home/user/proyectos/diego-os/.venv/bin/diego-os agents mint-credentials
+# Step 2, sandboxed: Landlock + seccomp from the same launcher as the gateway's children. TCP connect() only to 443 (the
+# providers, GitHub) and 53 (DNS over TCP); no listeners; no abstract UNIX sockets or foreign signals. UDP stays (DNS).
+ExecStart=/usr/bin/python3 -I /home/user/proyectos/diego-os/deploy/launchers/landlock_exec.py \
+    --connect-tcp 53,443 --bind-tcp none --scope --no-dbus --no-unix-socket -- \
+    /home/user/proyectos/diego-os/.venv/bin/diego-os agents collect
+TimeoutStartSec=300
+
+# --- Filesystem: ALLOW list (everything else of $HOME does not exist for the collector) ---
+ProtectHome=tmpfs
+# Write: only its two folders (the snapshots the MCPs read, and its private cache). Created once, see Install.
+BindPaths=%h/.local/state/diego-os/agents %h/.cache/diego-os/agents
+# Read: Diego OS (venv, src, launchers) and its base Python.
+BindReadOnlyPaths=%h/proyectos/diego-os/.venv %h/proyectos/diego-os/src %h/proyectos/diego-os/deploy/launchers
+BindReadOnlyPaths=%h/.pyenv/versions/3.12.12
+# Read: what the agents leave (token counts are extracted, nothing else is kept). Claude Code and Codex sessions:
+BindReadOnlyPaths=-%h/.claude/projects -%h/.codex/sessions -%h/.codex/archived_sessions
+# T3 Code: its state database (+ WAL), usage cache, price table and provider logs (for the rate-limit events). NOT its
+# secrets, auth tokens, provider homes or attachments.
+BindReadOnlyPaths=-%h/.t3/userdata
+# A denylist (the files are replaced by rename or recreated, so exact-file binds would go stale): everything T3 keeps there
+# that is not read by the collector. Review this list when T3 Code is updated.
+InaccessiblePaths=-%h/.t3/userdata/secrets -%h/.t3/userdata/providers -%h/.t3/userdata/attachments -%h/.t3/userdata/bin -%h/.t3/userdata/logs/terminals -%h/.t3/userdata/server-runtime.json
+InaccessiblePaths=-%h/.t3/userdata/server-owner.sqlite -%h/.t3/userdata/server-owner.sqlite-journal -%h/.t3/userdata/server-browser -%h/.t3/userdata/provider-processes -%h/.t3/userdata/antigravity-tmp
+InaccessiblePaths=-%h/.t3/userdata/settings.json -%h/.t3/userdata/anonymous-id -%h/.t3/userdata/environment-id -%h/.t3/userdata/themes -%h/.t3/userdata/logs/server.trace.ndjson -%h/.t3/userdata/logs/event-loop-stalls.ndjson
+# Hermes' own usage counters (only the session_model_usage table is ever read; never messages).
+BindReadOnlyPaths=-%h/.hermes/state.db -%h/.hermes/state.db-wal -%h/.hermes/state.db-shm
+# Repositories (git status/log, read only) and T3 project folders.
+BindReadOnlyPaths=-%h/proyectos -%h/.t3/projects -%h/system
+# Optional private settings (github_owners, project_aliases): ~/.config/diego-os/agents.toml
+BindReadOnlyPaths=-%h/.config/diego-os/agents.toml
+InaccessiblePaths=-/run/tailscale -/run/dbus -/run/ssh-unix-local
+
+CPUQuota=80%
+MemoryMax=1G
+MemorySwapMax=0
+LimitCORE=0
+TasksMax=64
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

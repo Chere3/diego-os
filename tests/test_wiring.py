@@ -14,7 +14,7 @@ from diego_os.adapters.base import Event, RunStats, upsert_events
 from diego_os.adapters.fitbit import day_start
 
 NEW_SOURCES = ("diego_money_balances", "oralb", "kasa_energy", "smart_wake", "bedroom_ops", "hidro", "career_ops",
-               "linkedin", "whatsapp_bot", "cuadra", "uag_canvas")
+               "linkedin", "whatsapp_bot", "cuadra", "uag_canvas", "tivra")
 
 
 def test_every_registered_source_has_a_row_label_and_window(dsns):

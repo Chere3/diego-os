@@ -18,7 +18,7 @@
 # --bind-tcp ones, and --scope isolates it: no abstract UNIX sockets and no signals outside its domain. What Landlock
 # does not see (TCP Fast Open, MPTCP, SCTP, AF_SMC and other families, io_uring) is denied by the same launcher's
 # seccomp filter, which also checks everything before running. Ports: 15432 Postgres (dos_reader), 18882 Diego Money
-# RO, 18787 Alexa, 1143 Bridge (the gateway's IMAP proxy; no longer the proton child), 8642/8644 Hermes /health; 443
+# RO, 18787 Alexa, 4251 Tivra (loopback MCP; claude.ai reads it with its OWN token, bearer_op_ref_remote), 1143 Bridge (the gateway's IMAP proxy; no longer the proton child), 8642/8644 Hermes /health; 443
 # (and TCP 53, in case a DNS response arrives truncated) ONLY for `op read`
 # at startup. serve() opens its two listeners, reads from 1Password every secret it will use, shuts down the
 # `op daemon` op leaves running (and kills any other process in this cgroup) and adds a second layer before creating
@@ -49,7 +49,7 @@ Conflicts=hermes-mcp.service
 [Service]
 Type=exec
 ExecStart=/usr/bin/python3 -I /home/user/proyectos/diego-os/deploy/launchers/landlock_exec.py \
-    --connect-tcp 53,443,1143,8642,8644,15432,18787,18882,18883 --bind-tcp 18798,18799 --scope -- \
+    --connect-tcp 53,443,1143,4251,8642,8644,15432,18787,18882,18883 --bind-tcp 18798,18799 --scope -- \
     /home/user/proyectos/diego-os/.venv/bin/python -m diego_os.remote serve --config /home/user/proyectos/diego-os/deploy/remote.toml
 # Approval page: only serves root's sockets (EXACTLY uid 0). Inside this unit (user namespace with uid_map
 # "1000 1000 1") a /proc/net/tcp opened here shows root and any other uid (other accounts, and diego's subuids
@@ -116,6 +116,10 @@ BindReadOnlyPaths=-%h/.local/state/diego-os/attest
 # Teams SESSION health (teams-session-refresh's status.json: times and error classes, no tokens) for
 # gateway_status and get_source_status. Separate from attest/ on purpose. Optional: without it, teams_session "unavailable".
 BindReadOnlyPaths=-%h/.local/state/diego-os/teams-session
+# Agents module (docs/diego-os/17-agents.md): the `usage` and `projects_lite` stdio children read ONLY the collector's sanitized
+# snapshot folder (usage.json, projects.json: numbers and labels, no credentials, no raw logs). A FOLDER bind: the
+# files are replaced by rename. Optional ("-"): without it both namespaces answer {"error":"no_snapshot"}.
+BindReadOnlyPaths=-%h/.local/state/diego-os/agents
 # oralb-kpis-mcp: its backend + venv, its base Python (uv) and ONLY its SQLite (classic journal, modified in place:
 # same inode). NEVER the folder: session.json (Oral-B cloud refresh token) and discovery.json are replaced by
 # rename, and an InaccessiblePaths= on a file replaced that way unmounts itself (the new one would be visible).
@@ -144,7 +148,7 @@ InaccessiblePaths=-/run/tailscale -/run/dbus -/run/ssh-unix-local
 
 # Resources (proton-mcp and hermes-mcp had 50 % / 300M / 64 tasks each; their children count here too).
 CPUQuota=50%
-MemoryMax=400M
+MemoryMax=600M
 # What is in memory (tokens, results) never goes to swap or to a core dump readable later.
 MemorySwapMax=0
 LimitCORE=0

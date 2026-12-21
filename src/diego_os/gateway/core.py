@@ -368,7 +368,7 @@ class Gateway:
         except RemoteRpcError as exc:
             return _json_result({"error": "remote_error", "namespace": namespace, "code": exc.code},
                                 error=True), "remote_error"
-        return self._wrap_remote(remote, raw)
+        return self._wrap_remote(remote, raw, tool, self.via)
 
     async def _remote_call(self, remote: RemoteServer, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """remote.call on a thread of THAT remote (its CapacityLimiter): waiting in the queue is async and does not
@@ -388,7 +388,8 @@ class Gateway:
         return _json_result({"error": "source_unavailable", "namespace": namespace, "reason": reason}, error=True)
 
     @staticmethod
-    def _wrap_remote(remote: RemoteServer, raw: dict[str, Any]) -> tuple[CallToolResult, str]:
+    def _wrap_remote(remote: RemoteServer, raw: dict[str, Any], tool: str = "",
+                     via: str = "") -> tuple[CallToolResult, str]:
         namespace = remote.namespace
         payload: dict[str, Any]
         if remote.drop:
@@ -402,6 +403,13 @@ class Gateway:
                        "isError": raw.get("isError") is True}
             if isinstance(raw.get("structuredContent"), dict):
                 payload["structuredContent"] = raw["structuredContent"]
+        if via not in ("stdio", "api") and remote.allow:
+            # Everything that is not Hermes (stdio) or the dashboard (api) is a claude.ai surface: the per-tool key
+            # allowlist runs on what is already cleaned; a key outside it withholds. An unknown `via` fails closed.
+            try:
+                remote.allow.check(tool, payload)
+            except Withheld:
+                return _json_result({"error": "withheld", "namespace": namespace}, error=True), "withheld"
         try:
             result = CallToolResult.model_validate(payload)
         except ValidationError:

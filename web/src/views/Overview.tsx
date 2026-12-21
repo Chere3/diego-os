@@ -5,6 +5,10 @@ import { Empty, ErrorBox, Kpi, LiveCard, LiveLabel, Loading, MonthlyCardView, Pa
 import { type DayRow, type DebtHistory, type FinanceMonthly, type HealthDaily, type MonthlyCard, type Source, type TenazDay, useApi, useEventsAll, useLive } from "@/lib/api";
 import { arr, bool, clip, num, obj, type Obj, str } from "@/lib/data";
 import { deskWattsNow } from "@/lib/desk";
+import { useKey } from "@/lib/agents";
+import { read } from "@/lib/tivra";
+import { AttentionCard } from "@/views/OverviewAttention";
+import { AgentsCard } from "@/views/OverviewAgents";
 import { OVERVIEW_LIVE, overviewQueries, loadOverviewCharts } from "@/views/overviewPaths";
 import { daysAgo, dtf, EXERCISE_LABEL, fmtDateTime, fmtDay, fmtMoney, fmtMoneyOrDash, fmtN, fmtN1, hm, monthName, SOURCE_LABEL, STATUS_LABEL, toMinutes } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -43,6 +47,19 @@ export function Overview({ onAuthError }: { onAuthError: () => void }) {
   const brushing = useEventsAll(q.brushing, onAuthError, 1);
   const debt = useApi<DebtHistory>(q.debt, onAuthError);
   const tenaz = useApi<{ days: TenazDay[] }>(q.tenaz, onAuthError);
+  // Tivra (cheap keys only). Owner only: the family door answers 404 and the card is simply not drawn.
+  const attHealth = read(useLive<Obj>("tivra_health", onAuthError));
+  const attDay = read(useLive<Obj>("tivra_adherence_day", onAuthError, daysAgo(0)));
+  const attWeek = read(useLive<Obj>("tivra_adherence_week", onAuthError));
+
+  // Drawn only once Tivra answered (data or a named gap): a 404/503 for this viewer, or still loading, shows nothing.
+  const showAttention = attHealth.kind === "data" || attHealth.kind === "gap";
+  // Agents (usage_status + projects_attention), owner only like Tivra: drawn once the usage snapshot answered, data or
+  // the collector's own error word. The family door answers 404 and gets nothing.
+  const agentsStatus = useKey("usage_status", onAuthError);
+  const agentsAttention = useKey("projects_attention", onAuthError);
+  const showAgents = agentsStatus.kind === "data" || agentsStatus.kind === "error";
+  const sourcesSpan = showAttention && showAgents ? 3 : showAttention || showAgents ? 2 : 3;
 
   const title = todayTitle();
   const err = health.error || sources.error || finance.error;
@@ -174,9 +191,12 @@ export function Overview({ onAuthError }: { onAuthError: () => void }) {
           {(d) => <GatewayLine data={d} />}
         </LiveCard>
 
-        <Card className="xl:col-span-3">
+        {showAttention ? <AttentionCard health={attHealth} dayRead={attDay} weekRead={attWeek} today={daysAgo(0)} /> : null}
+        {showAgents ? <AgentsCard status={agentsStatus} attention={agentsAttention} wide={showAttention} className={showAttention ? "xl:col-span-2" : undefined} /> : null}
+
+        <Card className={sourcesSpan === 3 ? "xl:col-span-3" : "xl:col-span-2"}>
           <CardHeader><CardTitle>Sources</CardTitle><CardDescription>Only flags something when it stops arriving</CardDescription></CardHeader>
-          <CardContent className="grid gap-x-8 sm:grid-cols-2 xl:grid-cols-3">
+          <CardContent className={cn("grid gap-x-8 sm:grid-cols-2", sourcesSpan === 3 ? "xl:grid-cols-3" : "xl:grid-cols-2")}>
             {sources.data.sources.map((s) => (
               <div key={s.source} className="min-w-0 border-b py-2">
                 <div className="flex items-center gap-2 text-[13px] leading-5">

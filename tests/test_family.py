@@ -103,7 +103,9 @@ def clients(dsns):
     seed()
     extra = [Event("diego_money", "finanzas", "transaction", "t-x", day_start(date(2026, 11, 15)), TXN),
              Event("diego_money_balances", "finanzas", "budget_status", "bud-x:per-x", day_start(date(2026, 11, 15)),
-                   BUDGET)]
+                   BUDGET),
+             Event("tivra", "atencion", "attention_day", "2026-11-15", day_start(date(2026, 11, 15)),
+                   {"screen_minutes": 111, "minutes_by_category": {"SECRET-ATTENTION": 5}})]
     with db.connect("dos_writer") as conn, conn.transaction():
         upsert_events(conn, extra, RunStats(), {})
     cashflow = {"summary": {"current": {"budgets": [{"budget_id": "bud-x", "budget_period_id": "per-x",
@@ -152,6 +154,38 @@ def test_family_sees_everything_but_the_censored_category(clients, monkeypatch):
     assert set(txn["data"]) == {"amount_minor", "currency", "category", "category_type", "description", "account"}
     assert {c for _n, _a, c in gw.calls} == {"dashboard", "family"}         # the audit log tells the roles apart
     assert ("money.get_monthly_savings", {}, "family") in gw.calls
+
+
+ATTENTION_PATHS = ["/api/events?domain=atencion", "/api/events?source=tivra", "/os/api/events?type=attention_day",
+                   "/api/events?limit=500", "/api/timeline/2026-11-15", "/api/sources"]
+
+
+def test_family_never_sees_tivra_history_in_any_route(clients):
+    """The attention history (domain atencion, source tivra) is Diego's alone: not as an event, not in the day's
+    timeline, not as a source row. Diego sees it."""
+    owner, fam, _gw = clients
+    assert "SECRET-ATTENTION" in owner.get("/api/events?domain=atencion").text
+    assert "attention_day" in owner.get("/api/events?source=tivra").text
+    assert any(r["source"] == "tivra" for r in owner.get("/api/sources").json()["sources"])
+    for path in ATTENTION_PATHS:
+        theirs = fam.get(path)
+        assert theirs.status_code == 200, path
+        text = theirs.text.casefold()
+        assert "secret-attention" not in text and "attention_day" not in text and "atencion" not in text, path
+        assert '"tivra"' not in text, path
+    assert fam.get("/api/events?domain=atencion").json()["events"] == []
+
+
+def test_censor_drops_hidden_domain_and_source_at_any_depth():
+    rules = family.Rules.build(ids=["cat-x"], phrases=[])
+    event = {"id": "e1", "domain": "atencion", "source": "tivra", "type": "attention_day", "data": {"screen_minutes": 5}}
+    kept = {"id": "e2", "domain": "salud", "source": "fitbit", "type": "steps_day", "data": {"steps": 3}}
+    out = rules.censor({"events": [event, kept], "domains": {"atencion": [event], "salud": [kept]},
+                        "sources": [{"source": "tivra", "status": "ok"}, {"source": "fitbit", "status": "ok"}],
+                        "names": ["Atencion", "salud"], "one": event})
+    assert out == {"events": [kept], "domains": {"salud": [kept]}, "sources": [{"source": "fitbit", "status": "ok"}],
+                   "names": ["salud"], "one": {}}
+    assert rules.censor(event) == {}
 
 
 def test_family_never_gets_a_non_json_body(clients):
@@ -276,3 +310,22 @@ def test_family_port_needs_gateway_and_its_own_port():
     for argv in (["--family-port", "18797"], ["--gateway", "x.toml", "--port", "18797", "--family-port", "18797"]):
         with pytest.raises(SystemExit):
             api.main(argv)
+
+
+def test_family_pagination_never_hints_at_hidden_rows(clients):
+    """next_cursor used to survive censoring: following it listed the days that have a Tivra row. Now the hidden rows
+    are excluded in SQL, so the family's pages and cursors are exactly as if they did not exist."""
+    owner, fam, _gw = clients
+    every = owner.get("/api/events?limit=500").json()["events"]
+    assert any(e["source"] == "tivra" for e in every)
+    seen, cursor = [], None
+    for _ in range(60):
+        r = fam.get("/api/events?limit=1" + (f"&cursor={cursor}" if cursor else "")).json()
+        seen += r["events"]
+        cursor = r["next_cursor"]
+        if cursor is None:
+            break
+    assert cursor is None and len(seen) == len([e for e in every if e["source"] != "tivra"])
+    assert all(e["source"] != "tivra" and e["domain"] != "atencion" for e in seen)
+    assert fam.get("/api/events?source=tivra&limit=1").json() == {"events": [], "next_cursor": None}
+    assert "atencion" not in fam.get("/api/timeline/2026-11-15").json()["domains"]
