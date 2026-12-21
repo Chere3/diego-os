@@ -1,4 +1,4 @@
-import { Activity, AlarmClock, BookOpen, Bot, Briefcase, FolderGit2, Home, LogOut, MapPin, Monitor, Moon, MoonStar, Plug, Sun, Wallet } from "lucide-react";
+import { Activity, AlarmClock, BookOpen, Bot, Briefcase, FolderGit2, Home, LogOut, MapPin, Monitor, Moon, Plug, Sun, Wallet } from "lucide-react";
 import { Component, type ComponentType, lazy, type ReactNode, Suspense, useCallback, useEffect, useState } from "react";
 import { Brand } from "@/components/Brand";
 import { GapPatternDefs } from "@/components/ui/chart-tokens";
@@ -57,21 +57,30 @@ class ViewBoundary extends Component<{ children: ReactNode; view: string }, { fa
   }
 }
 
-const NAV = [
-  { id: "overview", label: "Overview", icon: Home },
-  { id: "health", label: "Health", icon: Activity },
-  { id: "finance", label: "Finance", icon: Wallet },
-  { id: "home", label: "Home", icon: Plug },
-  { id: "routine", label: "Routine", icon: AlarmClock },
-  { id: "attention", label: "Attention", icon: Monitor },
-  { id: "agents", label: "Agents", icon: Bot },
-  { id: "projects", label: "Projects", icon: FolderGit2 },
-  { id: "places", label: "Places", icon: MapPin },
-  { id: "learning", label: "Learning", icon: BookOpen },
-  { id: "career", label: "Career & social", icon: Briefcase },
-  { id: "sleep-tenaz", label: "Sleep × Tenaz", icon: MoonStar },
+// The sidebar in blocks of five or fewer; the first one has no heading.
+const GROUPS = [
+  { label: null, items: [{ id: "overview", label: "Overview", icon: Home }] },
+  { label: "Life", items: [
+    { id: "health", label: "Health", icon: Activity },
+    { id: "routine", label: "Routine", icon: AlarmClock },
+    { id: "finance", label: "Finance", icon: Wallet },
+    { id: "home", label: "Home", icon: Plug },
+    { id: "places", label: "Places", icon: MapPin },
+  ] },
+  { label: "Work", items: [
+    { id: "agents", label: "Agents", icon: Bot },
+    { id: "projects", label: "Projects", icon: FolderGit2 },
+    { id: "attention", label: "Attention", icon: Monitor },
+  ] },
+  { label: "Growth", items: [
+    { id: "learning", label: "Learning", icon: BookOpen },
+    { id: "career", label: "Career & social", icon: Briefcase },
+  ] },
 ] as const;
-type ViewId = (typeof NAV)[number]["id"];
+// Views without a sidebar entry of their own: a tab of another one, with the same hash as before.
+const HEALTH_TABS = [{ id: "health", label: "Health" }, { id: "sleep-tenaz", label: "Sleep × Tenaz" }] as const;
+type ViewId = (typeof GROUPS)[number]["items"][number]["id"] | "sleep-tenaz";
+const VIEW_IDS: readonly string[] = [...GROUPS.flatMap((g) => g.items.map((i) => i.id)), "sleep-tenaz"];
 
 // Old Spanish hashes (bookmarks, the Mac app's start URL, docs) still open the right view.
 const LEGACY: Record<string, ViewId> = {
@@ -88,7 +97,7 @@ function currentView(): ViewId {
     history.replaceState(history.state, "", `${location.pathname}${location.search}#/${alias}${query}`);
     return alias;
   }
-  return (NAV.find((n) => n.id === id)?.id ?? "overview") as ViewId;
+  return (VIEW_IDS.includes(id) ? id : "overview") as ViewId;
 }
 
 export function App() {
@@ -113,6 +122,7 @@ export function App() {
   if (!authed) return <Login onDone={() => setAuthed(true)} />;
 
   const View: ComponentType<ViewProps> = view === "overview" ? Overview : LAZY[view];
+  const navId = view === "sleep-tenaz" ? "health" : view;
   const row = "flex h-9 items-center gap-3 whitespace-nowrap rounded-md px-3 text-sm transition-colors duration-150";
   return (
     <div className="min-h-screen lg:grid lg:grid-cols-[240px_1fr]">
@@ -129,16 +139,22 @@ export function App() {
             </button>
           </div>
         </div>
-        <nav className="flex gap-0.5 overflow-x-auto px-2 pb-2 lg:flex-1 lg:flex-col lg:overflow-visible lg:p-0">
-          {NAV.map(({ id, label, icon: Icon }) => (
-            <a key={id} href={`#/${id}`} title={label} aria-label={label} aria-current={view === id ? "page" : undefined}
-              onPointerEnter={() => void preloadView(id)} onFocus={() => void preloadView(id)} onTouchStart={() => void preloadView(id)}
-              className={cn(row, "shrink-0", view === id
-                ? "bg-raised text-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_0_0_1px_hsl(var(--border))]"
-                : "text-subtle hover:bg-raised/60 hover:text-foreground")}>
-              <Icon className={cn("h-4 w-4 shrink-0", view === id ? "text-foreground" : "text-muted-foreground")} strokeWidth={1.5} />
-              <span className="hidden sm:inline">{label}</span>
-            </a>
+        <nav className="flex gap-0.5 overflow-x-auto px-2 pb-2 lg:min-h-0 lg:flex-1 lg:flex-col lg:gap-4 lg:overflow-y-auto lg:p-0">
+          {GROUPS.map((group) => (
+            <div key={group.label ?? "top"} role="group" aria-label={group.label ?? undefined}
+              className="flex shrink-0 gap-0.5 border-l pl-0.5 first:border-l-0 first:pl-0 lg:flex-col lg:border-l-0 lg:pl-0">
+              {group.label ? <div aria-hidden="true" className="hidden px-3 pb-1 text-xs text-muted-foreground lg:block">{group.label}</div> : null}
+              {group.items.map(({ id, label, icon: Icon }) => (
+                <a key={id} href={`#/${id}`} title={label} aria-label={label} aria-current={navId === id ? "page" : undefined}
+                  onPointerEnter={() => void preloadView(id)} onFocus={() => void preloadView(id)} onTouchStart={() => void preloadView(id)}
+                  className={cn(row, "shrink-0", navId === id
+                    ? "bg-raised text-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_0_0_1px_hsl(var(--border))]"
+                    : "text-subtle hover:bg-raised/60 hover:text-foreground")}>
+                  <Icon className={cn("h-4 w-4 shrink-0", navId === id ? "text-foreground" : "text-muted-foreground")} strokeWidth={1.5} />
+                  <span className="hidden sm:inline">{label}</span>
+                </a>
+              ))}
+            </div>
           ))}
         </nav>
         <div className="hidden flex-col gap-0.5 lg:flex">
@@ -152,6 +168,18 @@ export function App() {
         </div>
       </aside>
       <main className="mx-auto w-full min-w-0 max-w-[1440px] px-4 py-8 sm:px-6 lg:px-8">
+        {navId === "health" ? (
+          <nav aria-label="Health sections" className="mb-6 flex gap-4 border-b">
+            {HEALTH_TABS.map(({ id, label }) => (
+              <a key={id} href={`#/${id}`} aria-current={view === id ? "page" : undefined}
+                onPointerEnter={() => void preloadView(id)} onFocus={() => void preloadView(id)}
+                className={cn("-mb-px border-b-2 pb-2 text-sm transition-colors duration-150",
+                  view === id ? "border-foreground text-foreground" : "border-transparent text-subtle hover:text-foreground")}>
+                {label}
+              </a>
+            ))}
+          </nav>
+        ) : null}
         <ViewBoundary view={view}><Suspense fallback={null}><View onAuthError={onAuthError} /></Suspense></ViewBoundary>
       </main>
     </div>
